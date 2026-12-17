@@ -212,16 +212,19 @@ bool fmdsp_render(FmdspVoice *voice, const FmdspLive *live,
 {
     if (!voice || !live || !voice->sample_rate || (!out && frames))
         return false;
+    // C11 as first published takes a non-const pointer for atomic loads
+    // (const came with DR 459 in C17); a load never writes, so this is safe.
+    FmdspLive *shared = (FmdspLive *)live;
     int32_t ratio[FMDSP_OPS], level[FMDSP_OPS];
     for (unsigned op = 0; op < FMDSP_OPS; op++) {
         ratio[op] = clamp_ratio(atomic_load_explicit(
-            &live->params[op * 2], memory_order_relaxed));
+            &shared->params[op * 2], memory_order_relaxed));
         level[op] = clamp_level(atomic_load_explicit(
-            &live->params[op * 2 + 1], memory_order_relaxed));
+            &shared->params[op * 2 + 1], memory_order_relaxed));
     }
-    int32_t attack = atomic_load_explicit(&live->attack_frames,
+    int32_t attack = atomic_load_explicit(&shared->attack_frames,
                                           memory_order_relaxed);
-    int32_t release = atomic_load_explicit(&live->release_frames,
+    int32_t release = atomic_load_explicit(&shared->release_frames,
                                            memory_order_relaxed);
     if (attack < 0)
         attack = 0;

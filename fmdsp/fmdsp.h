@@ -4,8 +4,14 @@
 // Lock-free parameter hand-off. Only relaxed loads/stores of aligned int32
 // are used, which every supported CPU performs single-copy atomically, so
 // compilers without <stdatomic.h> (C99, gcc < 4.9) fall back to volatile.
+// Some C11 compilers ship without the header (clang 3.4 on FreeBSD 9).
+#if defined(__has_include)
+#if !__has_include(<stdatomic.h>)
+#define FMDSP_NO_STDATOMIC_H 1
+#endif
+#endif
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L &&        \
-    !defined(__STDC_NO_ATOMICS__) &&                                   \
+    !defined(__STDC_NO_ATOMICS__) && !defined(FMDSP_NO_STDATOMIC_H) &&  \
     (defined(__clang__) || !defined(__GNUC__) ||                       \
      __GNUC__ * 100 + __GNUC_MINOR__ >= 409)
 #define FMDSP_ATOMIC _Atomic

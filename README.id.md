@@ -77,6 +77,8 @@ Matriks yang **sudah diverifikasi** (17 Desember 2026, setelah perubahan kode te
 | Debian 12 (Raspberry Pi OS) | aarch64 | gcc 12.2, glibc 2.36 | ✅ | ✅ | ✅ | ✅ fuse3, v9fs (9P) |
 | FreeBSD 15.1 | amd64 | clang 19.1 | ✅ | ✅ | ✅ | ✅ fusefs |
 | FreeBSD 15.1 (lib32) | i386 | clang 19.1 `-m32` | ✅ | - | - | - |
+| Userland FreeBSD 10.4, 2017 (chroot) | amd64 | clang 3.4.1 | ✅ | ✅ | - | - |
+| Userland FreeBSD 9.3, 2014 (chroot) | amd64 | gcc 4.2.1, clang 3.4.1 | ✅ clang | ✅ gcc, clang | - | - |
 | Debian 12 (container) | aarch64 | gcc 12.2, glibc 2.36 | ✅ | ✅ | - | - |
 | Alpine 3.25 (container) | aarch64 | gcc 15.2, **musl** | ✅ | ✅ | - | - |
 | Alpine 3.25 (QEMU) | x86_64 | gcc 15.2, musl | ✅ | ✅ | - | - |
@@ -95,7 +97,7 @@ Dengan `-Werror` di semua baris. gcc 4.8 tidak punya `<stdatomic.h>`: fmdsp otom
 |---|---|---|
 | Mac OS X 10.6 Snow Leopard (Xcode 3.2, gcc 4.2 / clang 1.x) | `make test STD=-std=c99` | Tanpa `clock_gettime` (baru ada di 10.12): otomatis memakai `mach_absolute_time`. FUSE: OSXFUSE lama tidak menyediakan fuse3, jadi pakai 9P |
 | Linux lebih lama, glibc < 2.11 (CentOS 5, kernel 2.6.18) | `make test STD=-std=c99 LDLIBS=-lrt` | `-lrt` untuk `clock_gettime`. glibc 2.11 dengan gcc 4.4 sudah diverifikasi (Debian 6 di atas); gcc 4.1 seharusnya bisa dengan C99, tetapi belum diuji |
-| FreeBSD lama (≥ 8) | `make test` (clang) atau `STD=-std=c99` (gcc 4.2 base) | API yang dipakai (`poll`, `pread`, `writev`, `fcntl` lock, `getaddrinfo`, `CLOCK_MONOTONIC`) sudah ada sejak FreeBSD 7 |
+| Kernel FreeBSD lama (8 sampai 10) | `make test` (clang) atau `STD=-std=c99` (gcc 4.2 base) | Userland 9.3 dan 10.4 (libc, compiler) sudah diverifikasi di atas, tetapi di chroot pada kernel 15.1; kernel lamanya sendiri belum diuji. API yang dipakai (`poll`, `pread`, `writev`, `fcntl` lock, `getaddrinfo`, `CLOCK_MONOTONIC`) sudah ada sejak FreeBSD 7 |
 | OpenBSD lama | `make test STD=-std=c99` (gcc 4.2.1 base di rilis lama) | Sama dengan FreeBSD. `make` BSD didukung |
 | Windows XP | Cygwin 2.5.2 (rilis terakhir untuk XP) + `make test` | Windows tidak POSIX secara native. Cygwin menyediakan `fcntl` lock, `poll`, `AF_UNIX`, `pread`/`writev`. Tanpa FUSE |
 | Windows 10/11 | WSL2 (direkomendasikan) atau Cygwin/MSYS2 | - |
