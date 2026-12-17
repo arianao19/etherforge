@@ -52,7 +52,7 @@ Semantics:
 - The writer only appends records at the end of the file; `next_seq = last_seq + 1`.
 - `seq` is the local log number, not the `wirebus` packet number.
 - `sf_wal_open` holds a POSIX write lock (`fcntl F_SETLK`) over the whole file, so a second process (e.g. `chrono --wal` while `semfsd` is running) fails closed. Within one process, a dev/inode registry rejects a second `SfWal` before `open()`, because a POSIX lock is released when *any* fd to that file is closed.
-- `sf_wal_read` keeps up to `SF_WAL_CURSORS` (16) (seq, offset) cursors and resumes from the nearest one at or before the requested seq, so each sync link and resend reads sequentially in O(1) amortized even when links sit at different positions. Append writes header+key+value with a single `writev`; replay reads the log through a 320 KiB window, one `pread` per window.
+- `sf_wal_read` keeps up to `SF_WAL_CURSORS` (16) (seq, offset) cursors and resumes from the nearest one at or before the requested seq, so each sync link and resend reads sequentially in O(1) amortized even when links sit at different positions. Append writes header+key+value with a single `writev` at the file offset, which open, truncate and a failed append leave at `valid_end` (no `lseek` per record); replay reads the log through a 320 KiB window, and `sf_wal_read` through its own 128 KiB window, one `pread` per window. Bytes below `valid_end` never change, and open, truncate and close drop the window.
 - `fsync`: user writes (`sf_index_write`, used by 9P/FUSE) are flushed before success is returned, via `sf_wal_durable`: `F_FULLFSYNC` on Darwin (`fsync` there does not empty the disk cache; Apple's man fsync(2)), `fsync` on other systems. Records from peers are not fsynced per record, but `semfsd` fsyncs the WAL before any packet (record or heartbeat) is sent, so a crash never takes back a dot or Lamport value a peer has already seen.
 - `DELETE` is written as a tombstone with an empty value.
 - Replay validates magic, version, lengths, seq order, and CRC before calling the callback.
@@ -155,6 +155,21 @@ The maximum fragment payload is 1020 bytes, which fits in the `wirebus` payload 
 
 **Packing.** `semfsd` sends one payload per 2.5 ms slot, so one record per payload capped sync at 400 records/s. A payload therefore carries either one fragment of a split record, or several whole records back to back, each as a one-fragment frame (`frag_count` 1, header + `total_len` bytes), up to 1020 bytes. The receiver applies the frames in order and stops at the first one that is neither merged nor a duplicate (a gap or an invalid frame); records before it stay merged. A frame with `frag_count` > 1 is only valid alone. Measured on localhost with 316-byte records: 122 KB/s before, 363 KB/s after.
 
+**Catch-up over TCP.** The 2.5 ms slot keeps live latency low but caps a link near 400 KB/s, so a long backlog (a new node, a node back after a week offline) took minutes. Guidance for bulk data over UDP is congestion control (RFC 8085 §3.1), and replicated systems split the two jobs: Raft has AppendEntries and InstallSnapshot, PostgreSQL streams WAL over TCP. So with `--sync-key`, a sender more than 1000 records (`BULK_MIN`) ahead on a link opens one TCP connection to the peer's sync address (same port number as UDP) and sends the backlog there; the kernel's congestion control paces it.
+
+Each TCP frame is `len[2]` (big-endian) + one sealed message as on UDP (`epoch[4] counter[8] ciphertext tag[16]`). Its keys come from the same derivation with channel byte `b` in place of `0` (see Sync security), so the TCP counter, which also starts at 0, never shares a (key, nonce) pair with UDP.
+
+1. Sender → receiver: hello, plaintext `'S' 'B' 1 seq[8]` with seq 0.
+2. Receiver → sender: hello with seq = `agreed + 1` for that link. The stream starts exactly there: no gap, nothing sent twice.
+3. Sender → receiver: payloads of up to 16 KiB laid out as in Packing (one fragment, or whole one-fragment records), durable records only.
+4. The sender closes once its whole log is sent. The receiver then asks for `agreed + 1` once on `wirebus`, and live records continue there.
+
+While a stream runs, the receiver ignores record payloads from that peer on `wirebus` (heartbeats and gossip still count), and the sender sends only heartbeats there and ignores resend requests. A daemon runs one stream in each direction; another sender is refused and retries after 2 s. Timeouts: 2 s for the hello, 5 s without progress. Any failure (refused, timeout, a frame that fails verification, a gap) closes the stream, and `wirebus` carries on from `agreed + 1`: TCP makes catch-up faster but never decides what is merged. A node does not stream back to a peer that is streaming to it, since that would be the peer's own records; it follows afterward. Each side handles about 256 KiB per loop pass, so the 2.5 ms slots of other links stay on time.
+
+`make_durable` runs only when a record that is not on disk yet is about to leave. Before, it ran every slot, so a node merging a stream called `F_FULLFSYNC` 400 times a second.
+
+Measured on localhost (macOS arm64): 100,000 records of 316 B, 0.363 MB/s on `wirebus` alone, 86 MB/s over TCP; 30,000 records of 2 KB, 99 MB/s; in a chain A-B-C, C has all 100,000 records 0.71 s after A starts. Profile of the receiver at that rate: HMAC-SHA256 and one `writev` per merged record. `test_daemon.c` runs 3000 records over TCP and again with a listener that never answers (wirebus only), and checks the same final state both times.
+
 ### N-node replication (version vector + LWW)
 
 Free topology: every daemon has 1..`SF_SYNC_PEERS_MAX` (default 8) peers, and records are forwarded, so any connected graph (mesh, chain, star) converges. The design follows established literature:
@@ -207,6 +222,7 @@ A node that is dead for good never sends a new snapshot, so H stops rising (the 
 
 - Out-of-order fragments or a bad magic/version/length/CRC are rejected with `SF_SYNC_INVALID` without mutation. A peer record rejected by merge is logged to stderr and the link stops there (fail-closed).
 - `sf_sync_send_wal` reads local records in order through `sf_wal_read` and splits them into the emit callback.
+- **Catch-up hello (`SB`):** 11-byte payload `SB` + version 1 + `seq` u64, only on the TCP catch-up stream (see Catch-up over TCP).
 - **Resend (`SR`):** 11-byte payload `SR` + version 1 + `seq` u64. On a GAP, a `wirebus` playout gap, or a heartbeat showing the peer has records not yet merged (`tip > agreed + 1`), the receiver requests `agreed + 1` (at most once per 20 ms per link); the sender resets that link's cursor.
 - **Heartbeat (`SH`):** `SH` + `tip` u64 + `count` u8 + `count` × (`origin` u32, `n` u64, `lamport` u64), at most `SF_INDEX_ORIGINS_MAX + 1` entries (static assert: fits in one payload). The old 2- and 10-byte formats are still accepted.
 
@@ -218,11 +234,11 @@ A node that is dead for good never sends a new snapshot, so H stops rising (the 
 epoch[4] counter[8] ciphertext[n] tag[16]      (28-byte overhead, MTU 1200 → 1228)
 ```
 
-- Keys per (sender, receiver) pair: `enc = HMAC(psk, "sfe\0" || sender_be32 || receiver_be32)`, `mac = HMAC(psk, "sfm\0" || sender_be32 || receiver_be32)`. A node with several peers uses the same epoch and a counter starting at 0 on each link; because keys differ per link, the keystream never repeats, and a packet sealed for one peer fails verification at another peer. Every node holding the PSK is trusted: forwarded records are not authenticated per origin.
+- Keys per (sender, receiver) pair: `enc = HMAC(psk, "sfe\0" || sender_be32 || receiver_be32)`, `mac = HMAC(psk, "sfm\0" || sender_be32 || receiver_be32)`. The TCP catch-up stream uses `"sfeb"` and `"sfmb"` in place of `"sfe\0"` and `"sfm\0"`. A node with several peers uses the same epoch and a counter starting at 0 on each link; because keys differ per link, the keystream never repeats, and a packet sealed for one peer fails verification at another peer. Every node holding the PSK is trusted: forwarded records are not authenticated per origin.
 - ChaCha20 encryption (RFC 8439) with nonce `epoch || counter`, then HMAC-SHA256 over header + ciphertext, truncated to 16 bytes (*encrypt-then-MAC*). Tag verification uses a constant-time comparison before decryption.
 - `epoch` is read from `WAL.epoch`, incremented, written in place (fixed-width 22-byte lines: line 0 is the own epoch, then one `session epoch` line per peer; old single-peer files are still readable) and fsynced (plus a directory `fsync` when the file is newly created) before the first packet is sent. The highest authentic peer epoch is stored too, so packets from an old epoch (recordings of a previous session) are rejected, also after a restart. The file is rewritten whole and `ftruncate`d, so old peer lines are not read back; if a session appears twice, the highest epoch is used. Within one epoch, a 64-packet sliding window over `counter` (RFC 4303 §3.4.3) rejects replayed packets, including after the `wirebus` stream is reopened.
 - Packets that fail verification are dropped silently, the same as lost packets; recovery still goes through SACK/resend.
-- Tested with SHA-256 vectors, HMAC RFC 4231 (cases 2 and 6), ChaCha20 RFC 8439 §2.4.2, plus tamper, wrong key, reflection, epoch replay, in-epoch replay (sliding window), and inter-link key isolation (`test_auth.c`), and end to end in `test_daemon.c`.
+- Tested with SHA-256 vectors, HMAC RFC 4231 (cases 2 and 6), ChaCha20 RFC 8439 §2.4.2, plus tamper, wrong key, reflection, epoch replay, in-epoch replay (sliding window), inter-link key isolation and TCP/UDP channel key isolation (`test_auth.c`), and end to end in `test_daemon.c`.
 
 ## `semfsd` daemon/CLI
 
@@ -240,7 +256,7 @@ Example arguments:
 
 - `--wal` opens/creates the WAL with `repair_tail=true`, then the index is rebuilt through replay.
 - `--socket` opens the local 9P listener; connections are served nonblocking alongside the sync loop in `SF_DAEMON_CLIENTS` fixed slots (default 4, changeable through `CPPFLAGS`) (each with its own request/response buffers and `SfP9Session`, no heap). When the slots are full, new connections wait in the listener backlog until a slot frees up.
-- Sync flags are optional; when used, `--sync-port`, `--sync-session`, and at least one `--sync-peer` + `--sync-peer-session` pair are required (paired in order, max `SF_SYNC_PEERS_MAX`; all ids distinct; one address family). `--sync-peer` accepts `IPv4:PORT`, `[IPv6]:PORT`, or `hostname:PORT` (resolved once at start through `getaddrinfo`). `--wifi` enables the `wirebus` Wi-Fi profile.
+- Sync flags are optional; when used, `--sync-port`, `--sync-session`, and at least one `--sync-peer` + `--sync-peer-session` pair are required (paired in order, max `SF_SYNC_PEERS_MAX`; all ids distinct; one address family). `--sync-peer` accepts `IPv4:PORT`, `[IPv6]:PORT`, or `hostname:PORT` (resolved once at start through `getaddrinfo`). `--wifi` enables the `wirebus` Wi-Fi profile. With `--sync-key`, `semfsd` also listens on TCP at the `--sync-port` number for catch-up; if that fails it warns and syncs over UDP only.
 - When idle, the sync sender sends an `SH` heartbeat payload every 2.5 ms so the `wirebus` DATA sequence stays contiguous and is not treated as a gap by the receiver; WAL fragments are only sent on the same tick and are not interleaved with heartbeats. The heartbeat carries the sender's WAL tip and origin snapshots (format under Fragments and control). A receiver that has not merged up to that tip (`tip > agreed + 1`) requests a resend from `agreed + 1` (at most once per 20 ms). This closes the stall case where the **last** record or the resend request itself is lost: previously no following record triggered gap detection. If a peer is silent for more than 1 second (process paused, network down, host overloaded), `wirebus` closes the receive stream permanently; `semfsd` reopens it and requests a resend from `agreed + 1`. Without this, sync stopped forever after a short pause (found on the Pi; tested with a 1.5-second SIGSTOP in `test_daemon.c`). The same path recovers when the sender's non-wrapping `wirebus` seq runs out (after about 124 days at 400 packets/s): the sender starts a fresh stream, the receiver closes the old one after 1 s and reopens.
 - The per-link sync cursor starts from WAL seq 1 on every start; duplicates at the peer are ignored per dot. Concurrent writers on any node are safe (see N-node replication).
 - Offline admin (without `--socket`): `--members` prints every origin, its write count (`vv`), and its status (`self`/`active`/`retired`); `--retire ORIGIN` writes a RETIRE record and exits (fails for an unknown origin, self, or when this node has already been retired).
@@ -270,14 +286,15 @@ The mount layer only translates filesystem operations into the core API; a mount
 - `sync.h`, `sync.c`: WAL record fragmentation/reassembly on top of the `wirebus` v2 payload + duplicate/gap guard.
 - `semfsd.c`: unified daemon/CLI for WAL + index + AF_UNIX 9P + wirebus sync.
 - `auth.c` / `auth.h`: SHA-256, HMAC-SHA256, ChaCha20, and sync packet seal/open.
-- `test_auth.c`: official crypto vectors, tamper, wrong key, reflection, epoch replay, in-epoch replay window, per-link key isolation, in-place open.
-- `test_wal.c`: tests replay, re-append, torn tail (also a torn record followed by zeros), damaged CRC, locks, v1/v2 records.
+- `test_auth.c`: official crypto vectors, tamper, wrong key, reflection, epoch replay, in-epoch replay window, per-link and per-channel key isolation, in-place open.
+- `test_wal.c`: tests replay, re-append, torn tail (also a torn record followed by zeros), damaged CRC, locks, v1/v2 records, the read window after truncate and reopen, and a failed append (file size limit) that leaves no bytes behind.
 - `test_index.c`: tests index reconstruction, tombstones, directory listing, tags, edges/backlinks, duplicate seq, create/remove/rename, and churn past the slot limit.
 - `test_p9.c`: tests the 9P protocol (version, attach, walk, open, create, read, write, stat, wstat, remove, clunk, error) and the fallback adapter.
 - `test_p9_server.c`: runs the real `semfsd` and tests its socket: `0600` mode, refusal to replace a non-socket, split frames, disconnect, short/oversized frames, create/remove, and WAL persistence after shutdown.
 - `test_mount.c`: tests `SfMount` info/read/list/write and WAL persistence after reopen.
 - `test_sync.c`: tests large-record fragmentation, idempotent replay, gap/resend, out-of-order fragments, invalid magic, and cross-node transfer over the `wirebus` transport.
 - `test_daemon.c`: end-to-end test of two `semfsd` instances: several concurrent 9P sessions on node A, 9P write on node A → `wirebus` sync → 9P read on node B, write back on node B → sync back → 9P read on node A, graceful shutdown, and verification of WAL persistence after restart. It also runs `chrono run --wal` on node A, syncs the `p/chrono/<start_seconds>-<pid>` record to node B, reads the event over 9P on node B, then verifies the WAL/index after stop. This pair uses `--sync-key` (encrypted) and checks the contents of `WAL.epoch`; a key with mode `0644` is rejected.
+- `test_fuzz.c`: fuzzes every parser that takes bytes from a peer or a 9P client (`wirebus` frames, SACK, parity, sealed packets, WAL records and files, sync fragments, 9P requests) with mutated valid input and well-formed input with hostile fields; checks output bounds, forgery and replay, no trailing bytes in a record, and that the merged WAL replays the same. Deterministic per seed (`./test_fuzz ITERATIONS SEED`).
 - `Makefile`: `make test` with no external dependencies; `WB_DIR` points to the `wirebus` sources (default `../wirebus`), `CHRONO_DIR` points to the `chrono` module for the trace integration test (default `../chrono`).
 
 ## Criteria for moving to the next stage

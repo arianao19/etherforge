@@ -69,7 +69,7 @@ Module dependencies: `semfs` uses `wirebus` (transport and `monotime.h`), `chron
 
 The code uses C11 + POSIX.1-2008, with a C99 + POSIX.1-2001 fallback for old systems. Byte order is always serialized explicitly, so nothing depends on endianness, and 64-bit `off_t` is forced through `-D_FILE_OFFSET_BITS=64`. The only non-POSIX part is the FUSE adapter (optional).
 
-**Verified** matrix (17 December 2026; every row ran on the final code):
+**Verified** matrix (18 December 2026; every row ran on the final code):
 
 | OS | Architecture | Compiler / libc | `make test` C11 | C99 (`STD=-std=c99`) | ASan + UBSan | Real FUSE |
 |---|---|---|---|---|---|---|
@@ -151,15 +151,16 @@ for m in wirebus semfs chrono fmdsp; do (cd "$m" && make clean && make test CFLA
 
 | Test | Contents |
 |---|---|
-| `test_wal` | Replay, torn tail (including a torn record followed by zeros), corrupt CRC, inter-process and in-process locks, mixed v1/v2 records, meta records (NOOP/IDENT/HORIZON), CRC-protected stamps |
+| `test_wal` | Replay, torn tail (including a torn record followed by zeros), corrupt CRC, inter-process and in-process locks, mixed v1/v2 records, meta records (NOOP/IDENT/HORIZON), CRC-protected stamps, read window after truncate and reopen, failed append (file size limit) leaves no bytes |
 | `test_index` | Arena and slot compaction, capacity preflight, `pwrite`/truncate semantics, create/remove/rename, tags/edges move on rename and are deleted on unlink |
 | `test_gc` | 8-slot index: tombstones hold back new keys, the horizon drops exactly the stable tombstones, `HORIZON` records make replay identical, unknown origins below the watermark are rejected, a horizon without peers does not pass Lamport, a full origin table is rejected before reaching the WAL |
 | `test_converge` | Random property test against an oracle: 4 nodes, random writes/deletes/sends (including duplicates), restarts (replay), GC. After each round all nodes must match the oracle `max(lamport, origin)` per key. Deterministic per seed: `./test_converge SEED_COUNT STEPS` |
 | `test_sync` | Fragments, gap/resend, duplicates, LWW with origin tie-break, relay through a third node, zombie loses to tombstone, rejections (origin gap, own origin, unknown origin below the watermark), retire (maximum cut under concurrency, writes before the cut still arrive, a retired node becomes read-only, replay) |
 | `test_p9`, `test_p9_server` | `msize` limits, directory listing in whole entries, `OTRUNC`, `create`/`remove`/`wstat`; `test_p9_server` drives the socket of a real `semfsd` (split and oversized frames, disconnects, `0600` mode) |
-| `test_auth` | SHA-256 vectors, HMAC RFC 4231, ChaCha20 RFC 8439, tampering, wrong key, reflection, epoch replay, replay within an epoch (window of 64), key isolation between links |
-| `test_daemon` | End to end over encrypted UDP: 2 nodes, IPv6 when available, convergence of concurrent writes, peer paused for 1.5 seconds, 3-node chain A-B-C (two-way relay), `--retire` via CLI then synced to other nodes, loose key rejected, `chrono` rejected while the WAL is held |
+| `test_auth` | SHA-256 vectors, HMAC RFC 4231, ChaCha20 RFC 8439, tampering, wrong key, reflection, epoch replay, replay within an epoch (window of 64), key isolation between links, TCP and UDP channel keys kept apart |
+| `test_daemon` | End to end over encrypted UDP: 2 nodes, IPv6 when available, convergence of concurrent writes, peer paused for 1.5 seconds, 3-node chain A-B-C (two-way relay), `--retire` via CLI then synced to other nodes, loose key rejected, `chrono` rejected while the WAL is held, catch-up of 3000 records over TCP and again with TCP blocked (`wirebus` only, same final state) |
 | `test_mount`, `test_fuse_mount.sh`, `test_9p_mount.sh` | Mount adapter, real FUSE mount, real Linux 9P mount |
+| `test_fuzz` | Every parser that reads peer or client bytes (`wirebus` frames, SACK and parity, sealed packets, WAL records and whole WAL files, sync fragments and packed payloads, 9P requests), fed mutated valid input and well-formed input with hostile fields. Checks: outputs in bounds, no forged or replayed packet opens, a parsed record has no trailing bytes, the merged WAL replays to the same version vector. Standard library only; deterministic per seed: `./test_fuzz ITERATIONS SEED`, best under the sanitizers above |
 | `test_frame`, `test_transport` | Datagram format, jitter buffer, SACK, parity; fallback clock (Snow Leopard/`gettimeofday` path), sequence exhaustion and stream restart |
 
 The semfs suite has also been run with large capacity (`SF_WAL_VALUE_MAX=1 MiB`, 32 MiB index, 16384 entries).
@@ -171,9 +172,10 @@ The semfs suite has also been run with large capacity (`SF_WAL_VALUE_MAX=1 MiB`,
 | create / rewrite | 3.8 / 3.8 ms | 1.1 / 1.2 ms | 0.81 / 0.82 ms |
 | random lookup (includes `snprintf` of the name) | 0.15 µs | 0.67 µs | 0.55 µs |
 | WAL replay at startup | 0.44 µs/record | 1.25 µs/record | 1.21 µs/record |
-| sync, 316-byte records, 2 nodes on localhost | 363 KB/s | - | - |
+| live sync on `wirebus`, 316-byte records, 2 nodes on localhost | 363 KB/s | - | - |
+| catch-up over TCP, 100,000 records of 316 B (31 MB), localhost | 86 MB/s | 18.5 MB/s | 36.8 MB/s |
 
-Write time is the physical cost of flushing the disk cache (without `F_FULLFSYNC`, macOS records 16 µs, but the data is still in cache and can be lost on power failure). Apart from the flush, CPU per write is about 16 µs. Lookup uses FNV-1a open addressing hashing, replay uses slicing-by-8 CRC and reads the log through a 320 KiB window (before: two `pread` calls per record, 3.4x to 5.6x slower), and the write path does one `writev` per record. Sync sends one payload per 2.5 ms slot and packs small records into it, so a link carries at most about 400 KB/s; that is the `wirebus` pacing, not CPU.
+Write time is the physical cost of flushing the disk cache (without `F_FULLFSYNC`, macOS records 16 µs, but the data is still in cache and can be lost on power failure). Apart from the flush, CPU per write is about 16 µs. Lookup uses FNV-1a open addressing hashing, replay uses slicing-by-8 CRC and reads the log through a 320 KiB window (before: two `pread` calls per record, 3.4x to 5.6x slower), and the write path does one `writev` per record. Live sync sends one payload per 2.5 ms slot and packs small records into it, so a link carries at most about 400 KB/s; that is the `wirebus` pacing, not CPU. A peer more than 1000 records behind gets the backlog over one TCP stream instead, where the limit is CPU (HMAC-SHA256, and one `writev` per merged record). The 3000-record test in `test_daemon` takes 0.05 s over TCP and 2.5 s on `wirebus` alone.
 
 ## Usage
 
@@ -226,7 +228,7 @@ Run it on a node that has caught up (that origin's `writes` column is the same o
 |---|---|
 | `--wal PATH` | WAL file (created if missing). Only one process may hold it |
 | `--socket PATH` | 9P `AF_UNIX` socket, mode `0600`. Max 103 bytes on macOS/BSD, 107 on Linux |
-| `--sync-port PORT` | Local UDP port |
+| `--sync-port PORT` | Local UDP port. With `--sync-key`, also a TCP port with the same number, for catch-up (open both in a firewall) |
 | `--sync-peer ADDR` | `IPv4:PORT`, `[IPv6]:PORT`, or `hostname:PORT`. Can be repeated (max. 8) |
 | `--sync-session ID` | This node's `wirebus` session id |
 | `--sync-peer-session ID` | Peer session id, paired with `--sync-peer` in order. All ids must be distinct |
@@ -315,7 +317,8 @@ How to read the results, and measurement baselines, are in [wirebus/DESIGN.md](w
 | Capacity | Fixed at compile time (defaults below). Writes that exceed the limit are rejected before reaching the WAL | Heap-free arena. Raise it through `CPPFLAGS`, see [Capacity](#capacity) |
 | Large files in sync | A record is sent whole. If one fragment is lost, the whole record is resent | With a large `SF_WAL_VALUE_MAX` on a network that drops packets often, sync gets slower (data stays correct) |
 | N-node sync | Max. 8 direct peers and 32 origins (writer nodes) over the WAL's lifetime. Records from a 33rd origin are rejected before reaching the WAL (the WAL can still be replayed); retired origins keep their slot | Fixed arena limit; raise `SF_SYNC_PEERS_MAX`/`SF_INDEX_ORIGINS_MAX` through `CPPFLAGS` |
-| Sync throughput | About 400 KB/s per link: one 1020-byte payload per 2.5 ms slot (small records are packed) | `wirebus` is an isochronous stream sized for latency, not bulk transfer. Bulk transfer would need several payloads per slot (not implemented) |
+| Sync throughput | Live records: about 400 KB/s per link (one 1020-byte payload per 2.5 ms slot, small records packed). A backlog of more than 1000 records goes over TCP (86 MB/s on localhost); one catch-up stream in each direction per daemon, other peers wait their turn | `wirebus` is paced for latency. Without `--sync-key`, or with the TCP port blocked, catch-up stays on `wirebus`: same result, slower |
+| Echo | A link replays the sender's whole log, including records the receiver wrote itself; they are dropped as duplicates on arrival | Each link replays the log in order (Bayou anti-entropy). Skipping them needs a skip frame in the protocol (not implemented). The TCP echo runs after a catch-up, never alongside it |
 | Nodes gone for good | Hold back tombstone GC until the operator runs `semfsd --retire` (see [semfsd](#semfsd-filesystem--sync)). Retire is only safe if that node is really dead and all its writes have spread (the `writes` count in `--members` is the same on all nodes) | Same as Cassandra's `removenode`. A node that turns out to be alive becomes read-only; it rejoins with a new WAL |
 | Conflicts | Last-writer-wins per key: losing concurrent writes are not visible (they remain in the WAL as NOOP) | Deliberate choice; file contents are not merged at the byte level |
 | Concurrent rename | Rename = write new name + delete old name. Two nodes renaming the same file at the same time can produce two copies | Data is never lost (Kleppmann et al. 2022 discuss an atomic *move* operation) |
@@ -350,9 +353,10 @@ The process's static memory is roughly `SF_INDEX_VALUE_BYTES + SF_INDEX_KEY_BYTE
 - **Do not delete `WAL.epoch` or restore an older copy of it** while the key is still in use. If that file is lost, create a new key, because the epoch will start from 1 again and nonces can repeat.
 - The key file must be a regular file with mode `0600` (like an SSH key). A key readable by other users is rejected and the daemon does not start.
 - Without `--sync-key`, sync runs in plaintext without authentication (compatible with old versions) and the daemon shows a warning. Use it only on a trusted LAN or over a tunnel (WireGuard/Tailscale).
+- **TCP catch-up** (only with `--sync-key`): the daemon listens on TCP at the sync port number. A connection must send an authenticated hello within 2 seconds and is closed at the first frame that fails verification. Its keys come from a separate derivation (channel `b`), so TCP and UDP never share a (key, nonce) pair. One stream is served at a time and extra connections are closed at once, so a connection flood can only push catch-up back to `wirebus`; it cannot stop sync or reach the merge code.
 - The cryptography is implemented in-house without dependencies and tested against official vectors (FIPS 180-4, RFC 4231, RFC 8439), but **has not been audited by a third party**. For sensitive data, still run it over WireGuard.
 - The 9P socket is created with mode `0600`, so only the owning user can connect. The daemon refuses to overwrite a socket path that is not a socket.
-- All network and protocol input is validated for length and range. Unknown or corrupt messages are rejected (*fail-closed*).
+- All network and protocol input is validated for length and range. Unknown or corrupt messages are rejected (*fail-closed*). `semfs/test_fuzz` feeds every such parser mutated and hostile input; run it under ASan/UBSan for a long session with `./test_fuzz 2000000 SEED`.
 - No command in this repo changes system configuration or the firewall, or installs packages.
 
 ## Repository layout
@@ -371,6 +375,7 @@ etherforge/
 │   ├── wal.[ch]         SFW1 format, lock, read cursor, truncate
 │   ├── index.[ch]       index arena, compaction, commit/write/truncate/create/remove/rename
 │   ├── test_converge.c  N-node property test against an oracle (make stress)
+│   ├── test_fuzz.c      stdlib fuzzer for every network and 9P parser
 │   ├── bench.c          index + WAL benchmark (make benchmark)
 │   ├── auth.[ch]        SHA-256, HMAC, ChaCha20, sync packet sealing
 │   ├── p9.[ch]          9P2000 handler

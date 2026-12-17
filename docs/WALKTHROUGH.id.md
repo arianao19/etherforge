@@ -98,7 +98,7 @@ Setiap node menjalankan loop yang sama untuk setiap peer (sebuah *link*).
 
 **Mengirim** (`tx_step`, setiap 2,5 ms):
 
-1. `make_durable`: tidak ada yang keluar dari node sebelum tersimpan di disk, jadi crash tidak bisa menarik kembali stempel yang sudah dilihat peer.
+1. `make_durable`, bila record berikutnya belum tersimpan di disk: tidak ada yang keluar dari node sebelum tersimpan, jadi crash tidak bisa menarik kembali stempel yang sudah dilihat peer.
 2. `sf_wal_read` mengambil record berikutnya untuk link ini (`link->next_seq`), dan `sf_sync_pack_fragment` memotongnya menjadi fragmen berisi paling banyak 1000 byte record ditambah header 20 byte, satu fragmen per tick. Bila tidak ada yang dikirim, payload-nya heartbeat (`encode_heartbeat`: ujung WAL ditambah satu snapshot `(origin, n, lamport)` per origin yang dikenal, dipakai untuk GC).
 3. `link_send` → `wb_send` menambah header `wirebus` dan, setiap K paket, satu paket paritas XOR. Bila sequence 32-bit habis, stream baru dimulai.
 4. `send_udp` → `sf_auth_seal`: ChaCha20 dengan nonce `epoch || counter`, lalu HMAC-SHA256, kunci diturunkan per (pengirim, penerima).
@@ -113,6 +113,8 @@ Setiap node menjalankan loop yang sama untuk setiap peer (sebuah *link*).
    - menerapkan record bila `(lamport, origin)` lebih baru dari stempel key saat ini, selain itu mencatatnya sebagai NOOP agar version vector tetap tanpa gap;
    - menambahkannya ke WAL lokal dengan stempel asli, sehingga record itu diteruskan ke link lain (dengan cara inilah C mendapat tulisan A lewat B).
 5. Saat ada gap, lubang playout, atau heartbeat yang menunjukkan record yang belum di-merge, `request_resend` meminta peer memulai ulang link itu di `agreed + 1`.
+
+**Catch-up** (`bulk_connect`, `bulk_send`, `bulk_receive`). Bila satu link tertinggal lebih dari 1000 record dan kedua node berbagi kunci, pengirim membuka koneksi TCP ke nomor port yang sama. Penerima menjawab hello dengan `agreed + 1`, pengirim men-stream payload tersegel mulai dari sana, dan setiap payload melewati `merge_payload` yang sama dengan payload `wirebus`. Saat stream selesai atau gagal, `bulk_close` memanggil `request_resend` dan `wirebus` mengambil alih. Latihan yang bagus: jalankan `test_catch_up` di `test_daemon.c` dan baca dua angka waktu yang dicetaknya.
 
 **Garbage collection.** Key yang dihapus meninggalkan tombstone. `update_horizon` menghitung H, nilai Lamport tertua yang diketahui sudah dilewati semua node, dari snapshot yang disebar lewat gossip. Tombstone yang lebih tua dari H boleh dibuang. H yang dipakai dicatat lebih dulu sebagai record `HORIZON`, jadi replay membuang tombstone yang persis sama. Node yang mati menahan H sampai operator menjalankan `semfsd --retire` (bagian "Retire" di [semfs/DESIGN.id.md](../semfs/DESIGN.id.md)).
 
@@ -146,6 +148,7 @@ Setiap node menjalankan loop yang sama untuk setiap peer (sebuah *link*).
 | Semua node berakhir dengan isi yang sama | Last-writer-wins atas `(lamport, origin)` adalah urutan total | `test_converge.c` (oracle), `make stress` |
 | Tombstone hanya dibuang di bawah horizon yang sudah dilewati semua node | Tulisan lama yang terlambat tidak boleh menghidupkan kembali key | `test_gc.c`, `test_converge.c` |
 | Tidak ada dua link yang berbagi kunci/nonce; replay ditolak | Pemakaian ulang keystream ChaCha20 membocorkan plaintext | `test_auth.c` |
+| Byte dari peer atau klien 9P tidak pernah menyebabkan akses di luar batas atau undefined behaviour | Semua input jaringan tidak dipercaya, termasuk dari peer yang memegang kunci | `test_fuzz.c` di bawah ASan/UBSan |
 | Replay WAL yang sama menghasilkan index yang sama | Index hanyalah cache dari WAL | setiap tes yang membuka ulang WAL |
 
 ## 9. Lab lainnya

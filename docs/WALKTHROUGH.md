@@ -98,7 +98,7 @@ Every node runs the same loop for each peer (a *link*).
 
 **Sending** (`tx_step`, every 2.5 ms):
 
-1. `make_durable`: nothing leaves the node before it is on disk, so a crash cannot take back a stamp a peer has seen.
+1. `make_durable`, when the next record is not on disk yet: nothing leaves the node before it is, so a crash cannot take back a stamp a peer has seen.
 2. `sf_wal_read` gets the next record for this link (`link->next_seq`), and `sf_sync_pack_fragment` cuts it into fragments of at most 1000 record bytes plus a 20-byte header, one fragment per tick. With nothing to send, the payload is a heartbeat (`encode_heartbeat`: WAL tip plus one `(origin, n, lamport)` snapshot per known origin, used for GC).
 3. `link_send` → `wb_send` adds the `wirebus` header and, every K packets, an XOR parity packet. If the 32-bit sequence ran out, a fresh stream is started.
 4. `send_udp` → `sf_auth_seal`: ChaCha20 with nonce `epoch || counter`, then HMAC-SHA256, keys derived per (sender, receiver).
@@ -113,6 +113,8 @@ Every node runs the same loop for each peer (a *link*).
    - applies the record if `(lamport, origin)` is newer than the key's current stamp, otherwise logs it as a NOOP so the version vector stays gap-free;
    - appends it to the local WAL with the original stamp, so it is forwarded to the other links (this is how C gets A's writes through B).
 5. On a gap, a playout hole, or a heartbeat showing records not merged yet, `request_resend` asks the peer to restart that link at `agreed + 1`.
+
+**Catch-up** (`bulk_connect`, `bulk_send`, `bulk_receive`). When a link is more than 1000 records behind and the nodes share a key, the sender opens a TCP connection to the same port number. The receiver answers the hello with `agreed + 1`, the sender streams sealed payloads from there, and each one goes through the same `merge_payload` as a `wirebus` payload. When the stream ends or fails, `bulk_close` calls `request_resend` and `wirebus` takes over. A good exercise: run `test_catch_up` in `test_daemon.c` and read the two timings it prints.
 
 **Garbage collection.** A deleted key leaves a tombstone. `update_horizon` computes H, the oldest Lamport value every node is known to have passed, from the gossiped snapshots. Tombstones older than H can be dropped. The H in use is logged as a `HORIZON` record first, so a replay drops exactly the same tombstones. A dead node holds H back until an operator runs `semfsd --retire` (section "Retire" in [semfs/DESIGN.md](../semfs/DESIGN.md)).
 
@@ -146,6 +148,7 @@ Every node runs the same loop for each peer (a *link*).
 | All nodes end with the same content | Last-writer-wins on `(lamport, origin)` is a total order | `test_converge.c` (oracle), `make stress` |
 | A tombstone is dropped only below a horizon all nodes passed | A late older write must not resurrect a key | `test_gc.c`, `test_converge.c` |
 | No two links share a key/nonce; replays are rejected | ChaCha20 keystream reuse leaks plaintext | `test_auth.c` |
+| Bytes from a peer or a 9P client never cause out-of-bounds access or undefined behaviour | Every network input is untrusted, including from a peer that holds the key | `test_fuzz.c` under ASan/UBSan |
 | Replay of the same WAL gives the same index | The index is only a cache of the WAL | every test that reopens a WAL |
 
 ## 9. More labs

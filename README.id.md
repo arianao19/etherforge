@@ -69,7 +69,7 @@ Dependensi antarmodul: `semfs` memakai `wirebus` (transport dan `monotime.h`), `
 
 Kode memakai C11 + POSIX.1-2008, dengan fallback C99 + POSIX.1-2001 untuk sistem lama. Byte order selalu diserialisasi eksplisit, jadi tidak bergantung pada endianness, dan `off_t` 64-bit dipaksa lewat `-D_FILE_OFFSET_BITS=64`. Satu-satunya bagian non-POSIX adalah adapter FUSE (opsional).
 
-Matriks yang **sudah diverifikasi** (17 Desember 2026; semua baris dijalankan pada kode final):
+Matriks yang **sudah diverifikasi** (18 Desember 2026; semua baris dijalankan pada kode final):
 
 | OS | Arsitektur | Kompiler / libc | `make test` C11 | C99 (`STD=-std=c99`) | ASan + UBSan | FUSE nyata |
 |---|---|---|---|---|---|---|
@@ -151,15 +151,16 @@ for m in wirebus semfs chrono fmdsp; do (cd "$m" && make clean && make test CFLA
 
 | Tes | Isi |
 |---|---|
-| `test_wal` | Replay, torn tail (termasuk record robek diikuti nol), CRC rusak, lock antarproses dan dalam proses, campuran record v1/v2, record meta (NOOP/IDENT/HORIZON), stempel terlindungi CRC |
+| `test_wal` | Replay, torn tail (termasuk record robek diikuti nol), CRC rusak, lock antarproses dan dalam proses, campuran record v1/v2, record meta (NOOP/IDENT/HORIZON), stempel terlindungi CRC, window baca setelah truncate dan buka ulang, append gagal (batas ukuran file) tidak meninggalkan byte |
 | `test_index` | Compaction arena dan slot, preflight kapasitas, semantik `pwrite`/truncate, create/remove/rename, tag/edge ikut pindah saat rename dan ikut terhapus saat unlink |
 | `test_gc` | Index 8 slot: tombstone menahan key baru, horizon membuang tepat tombstone yang stabil, record `HORIZON` membuat replay identik, origin tak dikenal di bawah watermark ditolak, horizon tanpa peer tidak melebihi Lamport, tabel origin penuh ditolak sebelum masuk WAL |
 | `test_converge` | Uji properti acak terhadap oracle: 4 node, tulis/hapus/kirim acak (termasuk duplikat), restart (replay), GC. Setelah tiap ronde semua node harus sama dengan oracle `max(lamport, origin)` per key. Deterministik per seed: `./test_converge SEED_COUNT STEPS` |
 | `test_sync` | Fragmen, gap/resend, duplikat, LWW dengan tie-break origin, relay lewat node ketiga, zombie kalah dari tombstone, penolakan (gap origin, origin sendiri, origin tak dikenal di bawah watermark), retire (cut maksimum saat konkuren, tulisan sebelum cut tetap sampai, node yang di-retire jadi baca-saja, replay) |
 | `test_p9`, `test_p9_server` | Batas `msize`, listing direktori per entri utuh, `OTRUNC`, `create`/`remove`/`wstat`; `test_p9_server` menguji socket `semfsd` sungguhan (frame terpecah dan oversized, disconnect, mode `0600`) |
-| `test_auth` | Vektor SHA-256, HMAC RFC 4231, ChaCha20 RFC 8439, tamper, kunci salah, refleksi, replay epoch, replay di dalam epoch (jendela 64), isolasi kunci antar-link |
-| `test_daemon` | End-to-end lewat UDP terenkripsi: 2 node, IPv6 bila tersedia, konvergensi tulisan konkuren, peer dijeda 1,5 detik, rantai 3 node A-B-C (relay dua arah), `--retire` lewat CLI lalu tersinkron ke node lain, key longgar ditolak, `chrono` ditolak saat WAL dipegang |
+| `test_auth` | Vektor SHA-256, HMAC RFC 4231, ChaCha20 RFC 8439, tamper, kunci salah, refleksi, replay epoch, replay di dalam epoch (jendela 64), isolasi kunci antar-link, kunci channel TCP dan UDP terpisah |
+| `test_daemon` | End-to-end lewat UDP terenkripsi: 2 node, IPv6 bila tersedia, konvergensi tulisan konkuren, peer dijeda 1,5 detik, rantai 3 node A-B-C (relay dua arah), `--retire` lewat CLI lalu tersinkron ke node lain, key longgar ditolak, `chrono` ditolak saat WAL dipegang, catch-up 3000 record lewat TCP dan sekali lagi dengan TCP diblokir (hanya `wirebus`, keadaan akhir sama) |
 | `test_mount`, `test_fuse_mount.sh`, `test_9p_mount.sh` | Adapter mount, mount FUSE nyata, mount 9P Linux nyata |
+| `test_fuzz` | Semua parser yang membaca byte dari peer atau klien (frame `wirebus`, SACK dan parity, paket tersegel, record WAL dan file WAL utuh, fragmen sync dan payload terkemas, request 9P), diberi input valid yang dimutasi dan input berformat benar dengan field bermusuhan. Cek: output dalam batas, paket palsu atau replay tidak pernah terbuka, record yang lolos parse tidak punya byte sisa, WAL hasil merge di-replay ke version vector yang sama. Hanya library standar; deterministik per seed: `./test_fuzz ITERASI SEED`, paling baik di bawah sanitizer di atas |
 | `test_frame`, `test_transport` | Format datagram, jitter buffer, SACK, paritas; jam fallback (jalur Snow Leopard/`gettimeofday`), seq habis dan restart stream |
 
 Suite semfs juga pernah dijalankan dengan kapasitas besar (`SF_WAL_VALUE_MAX=1 MiB`, index 32 MiB, 16384 entri).
@@ -171,9 +172,10 @@ Suite semfs juga pernah dijalankan dengan kapasitas besar (`SF_WAL_VALUE_MAX=1 M
 | create / rewrite | 3,8 / 3,8 ms | 1,1 / 1,2 ms | 0,81 / 0,82 ms |
 | lookup acak (termasuk `snprintf` nama) | 0,15 µs | 0,67 µs | 0,55 µs |
 | replay WAL saat start | 0,44 µs/record | 1,25 µs/record | 1,21 µs/record |
-| sync, record 316 byte, 2 node di localhost | 363 KB/s | - | - |
+| sync live lewat `wirebus`, record 316 byte, 2 node di localhost | 363 KB/s | - | - |
+| catch-up lewat TCP, 100.000 record 316 B (31 MB), localhost | 86 MB/s | 18,5 MB/s | 36,8 MB/s |
 
-Waktu tulis adalah biaya fisik flush cache disk (tanpa `F_FULLFSYNC`, macOS mencatat 16 µs, tetapi data masih di cache dan bisa hilang saat listrik padam). Di luar flush, CPU per tulisan sekitar 16 µs. Lookup memakai hash FNV-1a open addressing, replay memakai CRC slicing-by-8 dan membaca log lewat window 320 KiB (sebelumnya dua `pread` per record, 3,4x sampai 5,6x lebih lambat), dan jalur tulis satu `writev` per record. Sync mengirim satu payload per slot 2,5 ms dan mengemas record kecil ke dalamnya, jadi satu link membawa paling banyak sekitar 400 KB/s; itu batas pacing `wirebus`, bukan CPU.
+Waktu tulis adalah biaya fisik flush cache disk (tanpa `F_FULLFSYNC`, macOS mencatat 16 µs, tetapi data masih di cache dan bisa hilang saat listrik padam). Di luar flush, CPU per tulisan sekitar 16 µs. Lookup memakai hash FNV-1a open addressing, replay memakai CRC slicing-by-8 dan membaca log lewat window 320 KiB (sebelumnya dua `pread` per record, 3,4x sampai 5,6x lebih lambat), dan jalur tulis satu `writev` per record. Sync live mengirim satu payload per slot 2,5 ms dan mengemas record kecil ke dalamnya, jadi satu link membawa paling banyak sekitar 400 KB/s; itu batas pacing `wirebus`, bukan CPU. Peer yang tertinggal lebih dari 1000 record menerima backlog-nya lewat satu stream TCP, dan di sana batasnya CPU (HMAC-SHA256, dan satu `writev` per record yang di-merge). Tes 3000 record di `test_daemon` selesai dalam 0,05 detik lewat TCP dan 2,5 detik dengan `wirebus` saja.
 
 ## Pemakaian
 
@@ -226,7 +228,7 @@ Jalankan di node yang sudah tersusul (kolom `writes` origin itu sama di semua no
 |---|---|
 | `--wal PATH` | File WAL (dibuat bila belum ada). Hanya satu proses boleh memegangnya |
 | `--socket PATH` | Socket 9P `AF_UNIX`, mode `0600`. Maks 103 byte di macOS/BSD, 107 di Linux |
-| `--sync-port PORT` | Port UDP lokal |
+| `--sync-port PORT` | Port UDP lokal. Dengan `--sync-key`, juga port TCP bernomor sama untuk catch-up (buka keduanya di firewall) |
 | `--sync-peer ADDR` | `IPv4:PORT`, `[IPv6]:PORT`, atau `hostname:PORT`. Boleh diulang (maks. 8) |
 | `--sync-session ID` | Id sesi `wirebus` node ini |
 | `--sync-peer-session ID` | Id sesi peer, dipasangkan dengan `--sync-peer` sesuai urutan. Semua id wajib berbeda |
@@ -315,7 +317,8 @@ Cara membaca hasil dan baseline pengukuran ada di [wirebus/DESIGN.id.md](wirebus
 | Kapasitas | Tetap saat compile (default di bawah). Penulisan yang melebihi batas ditolak sebelum masuk WAL | Arena tanpa heap. Naikkan lewat `CPPFLAGS`, lihat [Kapasitas](#kapasitas) |
 | File besar di sync | Satu record dikirim utuh. Bila satu fragmen hilang, seluruh record dikirim ulang | Dengan `SF_WAL_VALUE_MAX` besar di jaringan yang sering drop paket, sync jadi lebih lambat (data tetap benar) |
 | Sync N node | Maks. 8 peer langsung dan 32 origin (node penulis) seumur WAL. Record dari origin ke-33 ditolak sebelum masuk WAL (WAL tetap bisa di-replay); origin yang sudah di-retire tetap menempati slot | Batas arena tetap; naikkan `SF_SYNC_PEERS_MAX`/`SF_INDEX_ORIGINS_MAX` lewat `CPPFLAGS` |
-| Throughput sync | Sekitar 400 KB/s per link: satu payload 1020 byte per slot 2,5 ms (record kecil dikemas) | `wirebus` adalah stream isokron yang dirancang untuk latensi, bukan transfer massal. Transfer massal butuh beberapa payload per slot (belum diimplementasikan) |
+| Throughput sync | Record live: sekitar 400 KB/s per link (satu payload 1020 byte per slot 2,5 ms, record kecil dikemas). Backlog lebih dari 1000 record lewat TCP (86 MB/s di localhost); satu stream catch-up ke tiap arah per daemon, peer lain menunggu giliran | `wirebus` diatur untuk latensi. Tanpa `--sync-key`, atau bila port TCP diblokir, catch-up tetap lewat `wirebus`: hasil sama, lebih lambat |
+| Echo | Satu link memutar ulang seluruh log pengirim, termasuk record yang ditulis penerima sendiri; record itu dibuang sebagai duplikat saat tiba | Setiap link memutar ulang log secara berurutan (anti-entropy Bayou). Melewatinya butuh frame skip di protokol (belum diimplementasikan). Echo lewat TCP berjalan setelah catch-up, tidak pernah bersamaan |
 | Node yang hilang selamanya | Menahan GC tombstone sampai operator menjalankan `semfsd --retire` (lihat [semfsd](#semfsd-filesystem--sync)). Retire hanya aman bila node itu benar-benar mati dan semua tulisannya sudah tersebar (jumlah `writes` di `--members` sama di semua node) | Sama dengan `removenode` Cassandra. Node yang ternyata masih hidup menjadi baca-saja; bergabung lagi dengan WAL baru |
 | Konflik | Last-writer-wins per key: tulisan konkuren yang kalah tidak terlihat (tetap ada di WAL sebagai NOOP) | Pilihan sengaja; merge isi file tidak dikenal di level byte |
 | Rename konkuren | Rename = tulis nama baru + hapus nama lama. Dua node me-rename file yang sama secara bersamaan bisa menghasilkan dua salinan | Tidak pernah kehilangan data (Kleppmann dkk. 2022 membahas operasi *move* atomik) |
@@ -350,9 +353,10 @@ Memori statis proses kira-kira `SF_INDEX_VALUE_BYTES + SF_INDEX_KEY_BYTES + 48 �
 - **Jangan hapus `WAL.epoch` atau memulihkan salinan lamanya** selama kunci masih dipakai. Kalau file itu hilang, buat kunci baru, karena epoch akan mulai dari 1 lagi dan nonce bisa terulang.
 - File kunci harus berupa file biasa dengan mode `0600` (seperti kunci SSH). Kunci yang bisa dibaca user lain ditolak dan daemon tidak start.
 - Tanpa `--sync-key`, sync berjalan plaintext tanpa autentikasi (kompatibel dengan versi lama) dan daemon menampilkan peringatan. Gunakan hanya di LAN tepercaya atau di atas tunnel (WireGuard/Tailscale).
+- **Catch-up TCP** (hanya dengan `--sync-key`): daemon mendengarkan TCP di nomor port sync. Koneksi wajib mengirim hello terautentikasi dalam 2 detik dan ditutup pada frame pertama yang gagal verifikasi. Kuncinya berasal dari derivasi terpisah (channel `b`), jadi TCP dan UDP tidak pernah berbagi pasangan (kunci, nonce). Hanya satu stream dilayani pada satu waktu dan koneksi tambahan langsung ditutup, jadi banjir koneksi hanya bisa mengembalikan catch-up ke `wirebus`; banjir itu tidak bisa menghentikan sync atau mencapai kode merge.
 - Kriptografi diimplementasikan sendiri tanpa dependensi dan diuji terhadap vektor resmi (FIPS 180-4, RFC 4231, RFC 8439), tetapi **belum diaudit pihak ketiga**. Untuk data sensitif, tetap jalankan di atas WireGuard.
 - Socket 9P dibuat dengan mode `0600`, hanya user pemilik yang bisa terhubung. Daemon menolak menimpa path socket yang bukan socket.
-- Semua input jaringan dan protokol divalidasi panjang dan rentangnya. Message yang tidak dikenal atau rusak ditolak (*fail-closed*).
+- Semua input jaringan dan protokol divalidasi panjang dan rentangnya. Message yang tidak dikenal atau rusak ditolak (*fail-closed*). `semfs/test_fuzz` memberi setiap parser tersebut input termutasi dan bermusuhan; jalankan di bawah ASan/UBSan untuk sesi panjang dengan `./test_fuzz 2000000 SEED`.
 - Tidak ada perintah di repo ini yang mengubah konfigurasi sistem, firewall, atau memasang paket.
 
 ## Struktur repositori
@@ -371,6 +375,7 @@ etherforge/
 │   ├── wal.[ch]         format SFW1, lock, cursor baca, truncate
 │   ├── index.[ch]       arena index, compaction, commit/write/truncate/create/remove/rename
 │   ├── test_converge.c  uji properti N node terhadap oracle (make stress)
+│   ├── test_fuzz.c      fuzzer library standar untuk semua parser jaringan dan 9P
 │   ├── bench.c          benchmark index + WAL (make benchmark)
 │   ├── auth.[ch]        SHA-256, HMAC, ChaCha20, segel paket sync
 │   ├── p9.[ch]          handler 9P2000
