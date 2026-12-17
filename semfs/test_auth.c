@@ -24,7 +24,7 @@ static void expect_digest(const uint8_t got[32], const char *want)
 
 int main(void)
 {
-    // Vectors: Python hashlib/hmac, RFC 4231 case 2 and 6, RFC 8439 2.4.2.
+    // Vectors: Python hashlib/hmac (incl. the length sweep), RFC 4231 case 2 and 6, RFC 8439 2.4.2.
     uint8_t digest[32];
     sf_sha256("abc", 3, digest);
     expect_digest(digest, "ba7816bf8f01cfea414140de5dae2223"
@@ -34,6 +34,17 @@ int main(void)
     sf_sha256(many, sizeof many, digest);
     expect_digest(digest, "41edece42d63e8d9bf515a9ba6932e1c"
                           "20cbc9f5a5d134645adb5db1b9737ea3");
+    // Every length 0..199 (all padding boundaries: 55, 56, 63, 64, ...):
+    // hash each message, then hash the concatenated digests.
+    static uint8_t chain[200 * 32];
+    for (unsigned n = 0; n < 200; n++) {
+        for (unsigned i = 0; i < n; i++)
+            many[i] = (uint8_t)(i * 7 + n);
+        sf_sha256(many, n, chain + 32 * n);
+    }
+    sf_sha256(chain, sizeof chain, digest);
+    expect_digest(digest, "8c7c9ff69da76fc28823a1cb97268672"
+                          "663e628e1ea955868b16db46bab0545d");
     const char *jefe = "what do ya want for nothing?";
     sf_hmac_sha256((const uint8_t *)"Jefe", 4, jefe, strlen(jefe), digest);
     expect_digest(digest, "5bdcc146bf60754e6a042426089575c7"

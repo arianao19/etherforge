@@ -114,15 +114,16 @@ static void sha_update(Sha256 *s, const void *data, size_t len)
 static void sha_final(Sha256 *s, uint8_t out[32])
 {
     uint64_t bits = s->total * 8;
-    uint8_t pad = 0x80;
-    sha_update(s, &pad, 1);
-    pad = 0;
-    while (s->used != 56)
-        sha_update(s, &pad, 1);
-    uint8_t length[8];
-    put_be32(length, (uint32_t)(bits >> 32));
-    put_be32(length + 4, (uint32_t)bits);
-    sha_update(s, length, 8);
+    s->block[s->used++] = 0x80; // used < 64 here: update compresses full blocks
+    if (s->used > 56) {
+        memset(s->block + s->used, 0, 64 - s->used);
+        sha_compress(s, s->block);
+        s->used = 0;
+    }
+    memset(s->block + s->used, 0, 56 - s->used);
+    put_be32(s->block + 56, (uint32_t)(bits >> 32));
+    put_be32(s->block + 60, (uint32_t)bits);
+    sha_compress(s, s->block);
     for (int i = 0; i < 8; i++)
         put_be32(out + 4 * i, s->h[i]);
 }
