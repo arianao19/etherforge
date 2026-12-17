@@ -167,11 +167,11 @@ static enum SfSyncResult apply_record(SfSyncRx *rx, SfWal *wal,
     return merged == SF_INDEX_REMOTE_APPLIED ? SF_SYNC_OK : SF_SYNC_DUPLICATE;
 }
 
-enum SfSyncResult sf_sync_rx_apply(SfSyncRx *rx, SfWal *wal, SfIndex *index,
-                                  const uint8_t *payload, size_t len,
-                                  uint64_t *seq_out)
+static enum SfSyncResult apply_frame(SfSyncRx *rx, SfWal *wal, SfIndex *index,
+                                     const uint8_t *payload, size_t len,
+                                     uint64_t *seq_out)
 {
-    if (!rx || !wal || !index || !payload || len < SF_SYNC_HEADER ||
+    if (len < SF_SYNC_HEADER ||
         payload[0] != 'S' || payload[1] != 'S' || payload[2] != 1 ||
         payload[3] != 0)
         return SF_SYNC_INVALID;
@@ -215,4 +215,31 @@ enum SfSyncResult sf_sync_rx_apply(SfSyncRx *rx, SfWal *wal, SfIndex *index,
     if (rx->next_frag != rx->frag_count)
         return SF_SYNC_INVALID;
     return apply_record(rx, wal, index, seq_out);
+}
+
+// A payload holds one fragment of a large record, or several whole records
+// back to back (each a one-fragment frame), so small records do not cost a
+// 2.5 ms slot each. Stops at the first frame that is not merged or a duplicate.
+enum SfSyncResult sf_sync_rx_apply(SfSyncRx *rx, SfWal *wal, SfIndex *index,
+                                  const uint8_t *payload, size_t len,
+                                  uint64_t *seq_out)
+{
+    if (!rx || !wal || !index || !payload)
+        return SF_SYNC_INVALID;
+    enum SfSyncResult result = SF_SYNC_INVALID;
+    bool merged = false;
+    size_t at = 0;
+    do {
+        size_t frame = len - at;
+        if (frame >= SF_SYNC_HEADER && get16(payload + at + 18) == 1 &&
+            get32(payload + at + 12) < frame - SF_SYNC_HEADER)
+            frame = SF_SYNC_HEADER + get32(payload + at + 12);
+        else if (at && (frame < SF_SYNC_HEADER || get16(payload + at + 18) != 1))
+            return SF_SYNC_INVALID; // only whole records are packed
+        result = apply_frame(rx, wal, index, payload + at, frame, seq_out);
+        merged |= result == SF_SYNC_OK;
+        at += frame;
+    } while (at < len &&
+             (result == SF_SYNC_OK || result == SF_SYNC_DUPLICATE));
+    return merged && result == SF_SYNC_DUPLICATE ? SF_SYNC_OK : result;
 }

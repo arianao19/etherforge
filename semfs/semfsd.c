@@ -878,12 +878,30 @@ static void tx_step(Daemon *daemon, Link *link, uint64_t now)
             }
         }
     }
+    uint64_t last_seq = link->active_seq;
     if (link->active) {
         if (!sf_sync_pack_fragment(link->active_seq, link->record,
                                    link->record_len, link->frag_index, payload,
                                    sizeof payload, &payload_len)) {
             link->active = false;
             return;
+        }
+        // One record per 2.5 ms slot capped sync at 400 records/s: fill the
+        // rest of the slot with the next whole records that fit.
+        uint8_t next[SF_SYNC_CHUNK];
+        size_t next_len = 0;
+        while (link->frag_count == 1 && last_seq < UINT64_MAX &&
+               payload_len + SF_SYNC_HEADER + SF_WAL_HEADER <= sizeof payload &&
+               sf_wal_read(&daemon->wal, last_seq + 1, next,
+                           sizeof payload - payload_len - SF_SYNC_HEADER,
+                           &next_len)) {
+            size_t added = 0;
+            if (!sf_sync_pack_fragment(last_seq + 1, next, next_len, 0,
+                                       payload + payload_len,
+                                       sizeof payload - payload_len, &added))
+                break;
+            payload_len += added;
+            last_seq++;
         }
     } else {
         // Idle: our WAL tip (a peer that lost our last record asks again)
@@ -900,8 +918,8 @@ static void tx_step(Daemon *daemon, Link *link, uint64_t now)
         link->frag_index++;
         if (link->frag_index == link->frag_count) {
             link->active = false;
-            if (link->next_seq < UINT64_MAX)
-                link->next_seq++;
+            if (last_seq < UINT64_MAX)
+                link->next_seq = last_seq + 1;
         }
     }
 }
@@ -969,8 +987,10 @@ static void sync_rx_play(Daemon *daemon, Link *link, uint64_t now)
             fprintf(stderr, "semfsd: rejected record %" PRIu64
                             " from peer session %" PRIu32 "\n",
                     seq, link->session);
-        if (applied == SF_SYNC_OK) {
+        // A packed payload may merge records and then stop at a gap.
+        if (applied != SF_SYNC_INCOMPLETE)
             update_horizon(daemon);
+        if (applied == SF_SYNC_OK) {
             static bool told;
             if (!told && sf_index_retired(&daemon->index, daemon->index.self,
                                           NULL)) {

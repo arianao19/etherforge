@@ -36,6 +36,29 @@ static bool collect(void *ctx, const uint8_t *payload, size_t len)
     return true;
 }
 
+static SfWal dest; // shared with the packed-payload helper below
+static SfIndex dest_index;
+static struct {
+    uint8_t bytes[2 * (SF_SYNC_HEADER + SF_SYNC_CHUNK)]; // room for bad mixes
+    size_t len;
+} packed;
+
+// Concatenates frames into one payload and applies it to dest.
+static enum SfSyncResult pack(const Fragment *frames, const unsigned *pick,
+                              unsigned count)
+{
+    packed.len = 0;
+    for (unsigned i = 0; i < count; i++) {
+        const Fragment *frame = &frames[pick[i]];
+        assert(packed.len + frame->len <= sizeof packed.bytes);
+        memcpy(packed.bytes + packed.len, frame->bytes, frame->len);
+        packed.len += frame->len;
+    }
+    uint64_t seq = 0;
+    return sf_sync_rx_apply(&sync_rx, &dest, &dest_index, packed.bytes,
+                            packed.len, &seq);
+}
+
 static void fresh_file(char *path)
 {
     strcpy(path, "/tmp/semfs-sync-XXXXXX");
@@ -336,8 +359,7 @@ int main(void)
     char source_path[64], dest_path[64];
     fresh_file(source_path);
     fresh_file(dest_path);
-    SfWal source, dest;
-    static SfIndex dest_index;
+    SfWal source;
     assert(sf_wal_open(&source, source_path, true, true));
     assert(sf_wal_open(&dest, dest_path, true, true));
     assert(sf_index_load(&dest_index, &dest));
@@ -500,6 +522,38 @@ int main(void)
     assert(sf_sync_rx_apply(&sync_rx, &dest, &dest_index, bad.bytes,
                             bad.len, &seq) == SF_SYNC_INVALID);
     assert(dest.next_seq == 10);
+
+    // Packed payloads: whole one-fragment records back to back.
+    append_path(&source, SF_WAL_PUT, "/pack/a", "a", 1, 10);
+    append_path(&source, SF_WAL_PUT, "/pack/b", "b", 1, 11);
+    append_path(&source, SF_WAL_PUT, "/pack/c", "c", 1, 12);
+    append_path(&source, SF_WAL_PUT, "/pack/d", "d", 1, 13);
+    append_path(&source, SF_WAL_PUT, "/pack/e", "e", 1, 14);
+    append_path(&source, SF_WAL_PUT, "/pack/big", filled, sizeof filled, 15);
+    second_inbox.count = 0;
+    assert(sf_sync_send_wal(&source, 10, collect, &second_inbox, &through));
+    assert(through == 15 && second_inbox.count == 7);
+    const Fragment *f = second_inbox.items; // f[i]: seq 10 + i; f[5..6]: big
+    assert(pack(f, (unsigned[]){0, 2}, 2) == SF_SYNC_GAP); // 10 merges, 12 gaps
+    assert(dest.next_seq == 11);
+    assert(pack(f, (unsigned[]){1, 2}, 2) == SF_SYNC_OK);
+    assert(dest.next_seq == 13);
+    assert(pack(f, (unsigned[]){1, 2}, 2) == SF_SYNC_DUPLICATE);
+    assert(pack(f, (unsigned[]){2, 3}, 2) == SF_SYNC_OK); // duplicate, then new
+    assert(dest.next_seq == 14);
+    assert(pack(f, (unsigned[]){3, 4}, 2) == SF_SYNC_OK);
+    assert(dest.next_seq == 15);
+    packed.len--; // trailing frame truncated: rejected after the duplicate
+    assert(sf_sync_rx_apply(&sync_rx, &dest, &dest_index, packed.bytes,
+                            packed.len, &seq) == SF_SYNC_INVALID);
+    // A fragment of a split record never rides behind a packed record.
+    assert(pack(f, (unsigned[]){4, 5}, 2) == SF_SYNC_INVALID);
+    assert(dest.next_seq == 15);
+    assert(sf_sync_rx_apply(&sync_rx, &dest, &dest_index, f[5].bytes,
+                            f[5].len, &seq) == SF_SYNC_INCOMPLETE);
+    assert(sf_sync_rx_apply(&sync_rx, &dest, &dest_index, f[6].bytes,
+                            f[6].len, &seq) == SF_SYNC_OK);
+    assert(dest.next_seq == 16);
 
     assert(sf_wal_close(&source));
     assert(sf_wal_close(&dest));
