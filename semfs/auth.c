@@ -217,9 +217,9 @@ void sf_chacha20(const uint8_t key[32], const uint8_t nonce[12],
 // one PSK, one epoch and counters that all start at 0 must never reuse a
 // ChaCha20 key/nonce, and a packet sealed for one peer must fail at another.
 static void derive(const uint8_t *psk, size_t psk_len, uint32_t sender,
-                   uint32_t receiver, SfAuthKeys *keys)
+                   uint32_t receiver, uint8_t channel, SfAuthKeys *keys)
 {
-    uint8_t label[12] = {'s', 'f', 'e', 0};
+    uint8_t label[12] = {'s', 'f', 'e', channel};
     put_be32(label + 4, sender);
     put_be32(label + 8, receiver);
     sf_hmac_sha256(psk, psk_len, label, sizeof label, keys->enc);
@@ -231,12 +231,20 @@ bool sf_auth_init(SfAuth *auth, const uint8_t *psk, size_t psk_len,
                   uint32_t session, uint32_t peer_session, uint32_t epoch,
                   uint32_t peer_epoch)
 {
+    return sf_auth_init_channel(auth, psk, psk_len, session, peer_session,
+                                epoch, peer_epoch, 0);
+}
+
+bool sf_auth_init_channel(SfAuth *auth, const uint8_t *psk, size_t psk_len,
+                          uint32_t session, uint32_t peer_session,
+                          uint32_t epoch, uint32_t peer_epoch, uint8_t channel)
+{
     if (!auth || !psk || psk_len < SF_AUTH_KEY_MIN || session == peer_session ||
         !epoch)
         return false;
     memset(auth, 0, sizeof *auth);
-    derive(psk, psk_len, session, peer_session, &auth->out);
-    derive(psk, psk_len, peer_session, session, &auth->in);
+    derive(psk, psk_len, session, peer_session, channel, &auth->out);
+    derive(psk, psk_len, peer_session, session, channel, &auth->in);
     auth->epoch = epoch;
     auth->peer_epoch = peer_epoch;
     return true;

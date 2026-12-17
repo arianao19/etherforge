@@ -83,7 +83,36 @@ typedef struct {
     bool active;
     bool resend_pending;
     uint64_t resend_seq, last_resend;
+    SfAuth bulk_auth;    // TCP catch-up keys: own channel, own counter
+    bool bulk_in;        // the peer streams its log to us over TCP
+    uint64_t bulk_retry; // no outgoing catch-up to this peer before then
 } Link;
+
+// TCP catch-up. wirebus plays one packet per 2.5 ms slot, ~400 KB/s, which
+// keeps live latency low but makes a long backlog slow; a far-behind peer
+// gets it over TCP instead (kernel congestion control, RFC 8085 3.1), in the
+// same sealed sync frames. Live records stay on wirebus. One stream each way.
+enum {
+    BULK_PAYLOAD = 16384,
+    BULK_FRAME = 2 + SF_AUTH_OVERHEAD + BULK_PAYLOAD,
+    BULK_MIN = 1000, // records behind before a catch-up stream is worth it
+    BULK_HELLO = 11, // 'S' 'B' 1 seq[8]
+    BULK_HELLO_WIRE = 2 + SF_AUTH_OVERHEAD + BULK_HELLO
+};
+
+typedef struct {
+    int fd;            // -1: idle
+    Link *link;        // NULL until the hello authenticates
+    bool ready;        // hello exchanged
+    uint64_t seq;      // sender: next record to stream
+    uint64_t since;    // last progress, for the timeouts
+    size_t len, off;   // pending bytes are buf[off, len)
+    size_t rec_len;    // sender: bulk_rec holds record seq when nonzero
+    uint16_t frag;     // sender: next fragment of that record
+    size_t hello_len;
+    uint8_t hello[BULK_HELLO_WIRE];
+    uint8_t buf[4 * BULK_FRAME];
+} Bulk;
 
 // Latest snapshot (n = origin's own oseq, L = its lamport then) per node,
 // gossiped in heartbeats; drives tombstone GC (Wuu & Bernstein 1984).
@@ -108,6 +137,8 @@ typedef struct {
     uint32_t epoch;  // ours, bumped and persisted at every start
     int epoch_fd;    // <wal>.epoch, fixed 22-byte lines rewritten in place
     DaemonClient clients[SF_DAEMON_CLIENTS];
+    int bulk_listen;
+    Bulk bulk_out, bulk_in;
 } Daemon;
 
 static Daemon daemon_state;
@@ -413,7 +444,10 @@ static bool open_auth(Daemon *daemon, const Options *options)
     for (unsigned i = 0; ok && i < options->peer_count; i++)
         ok = sf_auth_init(&daemon->links[i].auth, key, key_len,
                           options->session, options->peers[i].session,
-                          daemon->epoch, peer_epoch[i]);
+                          daemon->epoch, peer_epoch[i]) &&
+             sf_auth_init_channel(&daemon->links[i].bulk_auth, key, key_len,
+                                  options->session, options->peers[i].session,
+                                  daemon->epoch, peer_epoch[i], 'b');
     daemon->link_count = options->peer_count; // save_epochs walks the links
     for (unsigned i = 0; ok && i < options->peer_count; i++)
         daemon->links[i].session = options->peers[i].session;
@@ -489,6 +523,19 @@ static bool open_sync(Daemon *daemon, const Options *options)
     daemon->link_count = options->peer_count;
     daemon->sync_fd = fd;
     daemon->sync_on = true;
+    // Catch-up only with keys: unauthenticated sync gets no new listener.
+    int tcp = daemon->auth_on ? socket(family, SOCK_STREAM, 0) : -1;
+    if (tcp >= 0 &&
+        (setsockopt(tcp, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one) != 0 ||
+         bind(tcp, (const struct sockaddr *)&local, local_len) != 0 ||
+         listen(tcp, 4) != 0 || !set_nonblocking(tcp))) {
+        close(tcp);
+        tcp = -1;
+    }
+    if (daemon->auth_on && tcp < 0)
+        fprintf(stderr, "semfsd: warning: no TCP catch-up on port %d; "
+                        "UDP sync only\n", options->sync_port);
+    daemon->bulk_listen = tcp;
     return true;
 }
 
@@ -500,6 +547,7 @@ static bool daemon_init(Daemon *daemon, const Options *options)
     daemon->sync_fd = -1;
     daemon->listen_fd = -1;
     daemon->epoch_fd = -1;
+    daemon->bulk_listen = daemon->bulk_out.fd = daemon->bulk_in.fd = -1;
     if (!sf_wal_open(&daemon->wal, options->wal_path, true, true))
         return false;
     bool fresh = daemon->wal.next_seq == 1;
@@ -532,7 +580,9 @@ static bool daemon_init(Daemon *daemon, const Options *options)
             close(daemon->sync_fd);
         if (daemon->epoch_fd >= 0)
             close(daemon->epoch_fd);
-        daemon->sync_fd = daemon->epoch_fd = -1;
+        if (daemon->bulk_listen >= 0)
+            close(daemon->bulk_listen);
+        daemon->sync_fd = daemon->epoch_fd = daemon->bulk_listen = -1;
         sf_wal_close(&daemon->wal);
         return false;
     }
@@ -560,11 +610,19 @@ static void daemon_stop(Daemon *daemon)
     if (daemon->epoch_fd >= 0)
         close(daemon->epoch_fd);
     daemon->epoch_fd = -1;
+    int fds[] = {daemon->bulk_listen, daemon->bulk_out.fd, daemon->bulk_in.fd};
+    for (unsigned i = 0; i < sizeof fds / sizeof fds[0]; i++)
+        if (fds[i] >= 0)
+            close(fds[i]);
+    daemon->bulk_listen = daemon->bulk_out.fd = daemon->bulk_in.fd = -1;
     // Session keys must not outlive the daemon in a core dump or swap; the
     // volatile stores cannot be dropped as dead like a plain memset.
     for (unsigned i = 0; i < SF_SYNC_PEERS_MAX; i++) {
         volatile uint8_t *bytes = (volatile uint8_t *)&daemon->links[i].auth;
         for (size_t j = 0; j < sizeof daemon->links[i].auth; j++)
+            bytes[j] = 0;
+        bytes = (volatile uint8_t *)&daemon->links[i].bulk_auth;
+        for (size_t j = 0; j < sizeof daemon->links[i].bulk_auth; j++)
             bytes[j] = 0;
     }
     (void)sf_wal_sync(&daemon->wal);
@@ -840,6 +898,11 @@ static bool link_send(Link *link, uint64_t now, const uint8_t *payload,
     return false;
 }
 
+static bool bulk_sending(const Daemon *daemon, const Link *link)
+{
+    return daemon->bulk_out.ready && daemon->bulk_out.link == link;
+}
+
 static void tx_step(Daemon *daemon, Link *link, uint64_t now)
 {
     link->next_send += 2500;
@@ -859,9 +922,12 @@ static void tx_step(Daemon *daemon, Link *link, uint64_t now)
             return;
         }
     }
-    if (!make_durable(daemon))
+    // fsync only for a record about to leave: older ones are durable, and a
+    // receiver merging a stream would otherwise flush every 2.5 ms slot.
+    if (link->next_seq > daemon->durable_seq && !make_durable(daemon))
         return;
-    if (!link->active) {
+    // While TCP carries the log, wirebus keeps heartbeats (tip + gossip).
+    if (!link->active && !bulk_sending(daemon, link)) {
         size_t len = 0;
         if (sf_wal_read(&daemon->wal, link->next_seq, link->record,
                         sizeof link->record, &len)) {
@@ -890,7 +956,7 @@ static void tx_step(Daemon *daemon, Link *link, uint64_t now)
         // rest of the slot with the next whole records that fit.
         uint8_t next[SF_SYNC_CHUNK];
         size_t next_len = 0;
-        while (link->frag_count == 1 && last_seq < UINT64_MAX &&
+        while (link->frag_count == 1 && last_seq < daemon->durable_seq &&
                payload_len + SF_SYNC_HEADER + SF_WAL_HEADER <= sizeof payload &&
                sf_wal_read(&daemon->wal, last_seq + 1, next,
                            sizeof payload - payload_len - SF_SYNC_HEADER,
@@ -926,9 +992,39 @@ static void tx_step(Daemon *daemon, Link *link, uint64_t now)
 
 static void request_resend(Link *link)
 {
+    if (link->bulk_in)
+        return; // the TCP stream is in order; asked once when it ends
     // Resume right after the peer's last record merged here.
     link->resend_seq = link->rx.agreed + 1;
     link->resend_pending = true;
+}
+
+// One sync payload from the link's peer, over UDP or TCP.
+static enum SfSyncResult merge_payload(Daemon *daemon, Link *link,
+                                       const uint8_t *bytes, size_t len)
+{
+    uint64_t seq = 0;
+    enum SfSyncResult applied = sf_sync_rx_apply(
+        &link->rx, &daemon->wal, &daemon->index, bytes, len, &seq);
+    if (applied == SF_SYNC_GAP)
+        request_resend(link);
+    else if (applied == SF_SYNC_INVALID && seq)
+        fprintf(stderr, "semfsd: rejected record %" PRIu64
+                        " from peer session %" PRIu32 "\n",
+                seq, link->session);
+    // A packed payload may merge records and then stop at a gap.
+    if (applied != SF_SYNC_INCOMPLETE)
+        update_horizon(daemon);
+    if (applied == SF_SYNC_OK) {
+        static bool told;
+        if (!told && sf_index_retired(&daemon->index, daemon->index.self,
+                                      NULL)) {
+            told = true; // local writes now fail; rejoin with a new WAL
+            fprintf(stderr, "semfsd: this node was retired by a peer; "
+                            "local writes are refused\n");
+        }
+    }
+    return applied;
 }
 
 static void sync_rx_play(Daemon *daemon, Link *link, uint64_t now)
@@ -971,35 +1067,300 @@ static void sync_rx_play(Daemon *daemon, Link *link, uint64_t now)
         }
         uint64_t requested = 0;
         if (sf_sync_decode_resend(data.bytes, data.len, &requested)) {
-            if (requested <= daemon->wal.next_seq) {
+            // The stream's end sets next_seq; the peer asks again after it.
+            if (requested <= daemon->wal.next_seq &&
+                !bulk_sending(daemon, link)) {
                 link->next_seq = requested;
                 link->active = false;
             }
             continue;
         }
-        uint64_t seq = 0;
-        enum SfSyncResult applied = sf_sync_rx_apply(
-            &link->rx, &daemon->wal, &daemon->index, data.bytes, data.len,
-            &seq);
-        if (applied == SF_SYNC_GAP)
-            request_resend(link);
-        else if (applied == SF_SYNC_INVALID && seq)
-            fprintf(stderr, "semfsd: rejected record %" PRIu64
-                            " from peer session %" PRIu32 "\n",
-                    seq, link->session);
-        // A packed payload may merge records and then stop at a gap.
-        if (applied != SF_SYNC_INCOMPLETE)
-            update_horizon(daemon);
-        if (applied == SF_SYNC_OK) {
-            static bool told;
-            if (!told && sf_index_retired(&daemon->index, daemon->index.self,
-                                          NULL)) {
-                told = true; // local writes now fail; rejoin with a new WAL
-                fprintf(stderr, "semfsd: this node was retired by a peer; "
-                                "local writes are refused\n");
+        if (!link->bulk_in) // else TCP delivers these records in order
+            (void)merge_payload(daemon, link, data.bytes, data.len);
+    }
+}
+
+static void bulk_close(Daemon *daemon, Bulk *bulk, uint64_t now)
+{
+    if (bulk->fd >= 0)
+        close(bulk->fd);
+    Link *link = bulk->link;
+    if (link && bulk == &daemon->bulk_in && link->bulk_in) {
+        link->bulk_in = false;
+        request_resend(link); // wirebus resumes after the last merged record
+    }
+    if (link && bulk == &daemon->bulk_out) {
+        if (bulk->ready) {
+            link->next_seq = bulk->seq; // the peer's resend corrects a loss
+            link->active = false;
+        }
+        link->bulk_retry = now + 2000000;
+    }
+    bulk->fd = -1;
+    bulk->link = NULL;
+    bulk->ready = false;
+    bulk->len = bulk->off = bulk->rec_len = bulk->hello_len = 0;
+    bulk->frag = 0;
+}
+
+static bool bulk_queue(Bulk *bulk, SfAuth *auth, const uint8_t *payload,
+                       size_t len)
+{
+    size_t room = sizeof bulk->buf - bulk->len, sealed = 0;
+    if (room < 2 + SF_AUTH_OVERHEAD + len ||
+        !sf_auth_seal(auth, payload, len, bulk->buf + bulk->len + 2, room - 2,
+                      &sealed))
+        return false;
+    put_be(bulk->buf + bulk->len, sealed, 2);
+    bulk->len += 2 + sealed;
+    return true;
+}
+
+// False when the stream failed; pending bytes stay queued on EAGAIN.
+static bool bulk_flush(Bulk *bulk, uint64_t now)
+{
+    while (bulk->off < bulk->len) {
+        ssize_t sent = send(bulk->fd, bulk->buf + bulk->off,
+                            bulk->len - bulk->off, 0);
+        if (sent < 0 && errno == EINTR)
+            continue;
+        if (sent < 0) // ENOTCONN: a nonblocking connect still in progress
+            return errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOTCONN;
+        bulk->off += (size_t)sent;
+        bulk->since = now;
+    }
+    bulk->off = bulk->len = 0;
+    return true;
+}
+
+// 1: hello read and authentic under auth, 0: not yet, -1: failed.
+static int bulk_read_hello(Bulk *bulk)
+{
+    while (bulk->hello_len < BULK_HELLO_WIRE) {
+        ssize_t got = recv(bulk->fd, bulk->hello + bulk->hello_len,
+                           BULK_HELLO_WIRE - bulk->hello_len, 0);
+        if (got < 0 && errno == EINTR)
+            continue;
+        if (got < 0)
+            return errno == EAGAIN || errno == EWOULDBLOCK ||
+                           errno == ENOTCONN
+                       ? 0
+                       : -1;
+        if (got == 0)
+            return -1;
+        bulk->hello_len += (size_t)got;
+    }
+    return 1;
+}
+
+static bool bulk_open_hello(Bulk *bulk, SfAuth *auth, uint64_t *seq)
+{
+    uint8_t plain[BULK_HELLO_WIRE];
+    size_t len = 0;
+    bool advanced = false;
+    if (get_be(bulk->hello, 2) != BULK_HELLO_WIRE - 2 ||
+        !sf_auth_open(auth, bulk->hello + 2, BULK_HELLO_WIRE - 2, plain,
+                      sizeof plain, &len, &advanced) ||
+        len != BULK_HELLO || plain[0] != 'S' || plain[1] != 'B' ||
+        plain[2] != 1)
+        return false;
+    *seq = get_be(plain + 3, 8);
+    return true;
+}
+
+static bool bulk_queue_hello(Bulk *bulk, SfAuth *auth, uint64_t seq)
+{
+    uint8_t hello[BULK_HELLO] = {'S', 'B', 1};
+    put_be(hello + 3, seq, 8);
+    return bulk_queue(bulk, auth, hello, sizeof hello);
+}
+
+static uint8_t bulk_rec[SF_WAL_RECORD_MAX]; // one outgoing stream per daemon
+
+// Next payload of durable records: one fragment of a large record, or whole
+// one-fragment records back to back (the layout sf_sync_rx_apply takes).
+static size_t bulk_payload(Daemon *daemon, Bulk *bulk, uint8_t *payload)
+{
+    size_t len = 0, added = 0;
+    while (bulk->seq <= daemon->durable_seq) {
+        if (!bulk->rec_len &&
+            !sf_wal_read(&daemon->wal, bulk->seq, bulk_rec, sizeof bulk_rec,
+                         &bulk->rec_len)) {
+            bulk->rec_len = 0;
+            break;
+        }
+        size_t frags = (bulk->rec_len + SF_SYNC_CHUNK - 1) / SF_SYNC_CHUNK;
+        if (frags > 1 ? len != 0
+                      : len + SF_SYNC_HEADER + bulk->rec_len > BULK_PAYLOAD)
+            break;
+        if (!sf_sync_pack_fragment(bulk->seq, bulk_rec, bulk->rec_len,
+                                   bulk->frag, payload + len,
+                                   BULK_PAYLOAD - len, &added)) {
+            bulk->rec_len = 0;
+            break;
+        }
+        len += added;
+        if (++bulk->frag < frags)
+            break; // the next fragment goes in the next payload
+        bulk->frag = 0;
+        bulk->rec_len = 0;
+        bulk->seq++;
+        if (frags > 1)
+            break;
+    }
+    return len;
+}
+
+static void bulk_connect(Daemon *daemon, Link *link, uint64_t now)
+{
+    Bulk *bulk = &daemon->bulk_out;
+    link->bulk_retry = now + 2000000;
+    int fd = socket(link->addr.ss_family, SOCK_STREAM, 0);
+    if (fd < 0)
+        return;
+    if (!set_nonblocking(fd) ||
+        (connect(fd, (const struct sockaddr *)&link->addr, link->addr_len) <
+             0 &&
+         errno != EINPROGRESS)) {
+        close(fd);
+        return;
+    }
+    bulk->fd = fd;
+    bulk->link = link;
+    bulk->since = now;
+    if (!bulk_queue_hello(bulk, &link->bulk_auth, 0))
+        bulk_close(daemon, bulk, now);
+}
+
+static void bulk_send(Daemon *daemon, uint64_t now)
+{
+    static uint8_t payload[BULK_PAYLOAD];
+    Bulk *bulk = &daemon->bulk_out;
+    Link *link = bulk->link;
+    if (!bulk_flush(bulk, now) || now - bulk->since > 5000000) {
+        bulk_close(daemon, bulk, now);
+        return;
+    }
+    if (!bulk->ready) {
+        uint64_t from = 0;
+        int got = bulk_read_hello(bulk);
+        if (got > 0 && (!bulk_open_hello(bulk, &link->bulk_auth, &from) ||
+                        !from || from > daemon->wal.next_seq))
+            got = -1;
+        if (got < 0)
+            bulk_close(daemon, bulk, now);
+        if (got <= 0)
+            return;
+        bulk->ready = true; // tx_step now leaves this link's log to us
+        bulk->seq = from;
+        bulk->since = now;
+        link->active = false;
+    }
+    if (bulk->seq > daemon->durable_seq && !make_durable(daemon))
+        return;
+    // ~256 KiB of sealing per pass keeps the 2.5 ms wirebus slots on time.
+    for (unsigned pass = 0; pass < 4; pass++) {
+        while (sizeof bulk->buf - bulk->len >= BULK_FRAME) {
+            size_t len = bulk_payload(daemon, bulk, payload);
+            if (!len)
+                break;
+            if (!bulk_queue(bulk, &link->bulk_auth, payload, len)) {
+                bulk_close(daemon, bulk, now);
+                return;
             }
         }
+        if (!bulk->len) { // caught up: live records go back to wirebus
+            bulk_close(daemon, bulk, now);
+            return;
+        }
+        if (!bulk_flush(bulk, now)) {
+            bulk_close(daemon, bulk, now);
+            return;
+        }
+        if (bulk->len)
+            return; // socket full
     }
+}
+
+static void bulk_receive(Daemon *daemon, uint64_t now)
+{
+    Bulk *bulk = &daemon->bulk_in;
+    while (daemon->bulk_listen >= 0) {
+        int fd = accept(daemon->bulk_listen, NULL, NULL);
+        if (fd < 0)
+            break;
+        // One stream at a time; a refused sender retries later.
+        if (bulk->fd >= 0 || !set_nonblocking(fd)) {
+            close(fd);
+            continue;
+        }
+        bulk->fd = fd;
+        bulk->since = now;
+    }
+    if (bulk->fd < 0)
+        return;
+    if (!bulk->link) {
+        int got = bulk_read_hello(bulk);
+        uint64_t ignored = 0;
+        Link *link = NULL;
+        for (unsigned i = 0; got > 0 && !link && i < daemon->link_count; i++)
+            if (bulk_open_hello(bulk, &daemon->links[i].bulk_auth, &ignored))
+                link = &daemon->links[i];
+        // Reply with where to start: no gap, nothing merged twice.
+        if (got > 0 && (!link || !bulk_queue_hello(bulk, &link->bulk_auth,
+                                                   link->rx.agreed + 1) ||
+                        !bulk_flush(bulk, now) || bulk->len))
+            got = -1;
+        if (got < 0 || (!got && now - bulk->since > 2000000))
+            bulk_close(daemon, bulk, now);
+        if (got <= 0)
+            return;
+        bulk->link = link;
+        bulk->since = now;
+        link->bulk_in = true;
+        link->resend_pending = false;
+    }
+    Link *link = bulk->link;
+    for (unsigned pass = 0; pass < 4; pass++) { // ~256 KiB, as bulk_send
+        ssize_t got = recv(bulk->fd, bulk->buf + bulk->len,
+                           sizeof bulk->buf - bulk->len, 0);
+        if (got < 0 && errno == EINTR)
+            continue;
+        if (got < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+            break;
+        if (got <= 0) { // the sender caught us up, or the stream broke
+            bulk_close(daemon, bulk, now);
+            return;
+        }
+        bulk->len += (size_t)got;
+        bulk->since = now;
+        size_t at = 0;
+        while (bulk->len - at >= 2) {
+            size_t frame = (size_t)get_be(bulk->buf + at, 2), plain = 0;
+            bool advanced = false;
+            if (frame < SF_AUTH_OVERHEAD || frame > BULK_FRAME - 2) {
+                bulk_close(daemon, bulk, now);
+                return;
+            }
+            if (bulk->len - at < 2 + frame)
+                break;
+            uint8_t *body = bulk->buf + at + 2;
+            enum SfSyncResult applied = SF_SYNC_INVALID;
+            if (sf_auth_open(&link->bulk_auth, body, frame, body, frame,
+                             &plain, &advanced))
+                applied = merge_payload(daemon, link, body, plain);
+            if (applied != SF_SYNC_OK && applied != SF_SYNC_DUPLICATE &&
+                applied != SF_SYNC_INCOMPLETE) {
+                bulk_close(daemon, bulk, now); // wirebus takes over
+                return;
+            }
+            at += 2 + frame;
+        }
+        memmove(bulk->buf, bulk->buf + at, bulk->len - at);
+        bulk->len -= at;
+    }
+    if (now - bulk->since > 5000000)
+        bulk_close(daemon, bulk, now);
 }
 
 static void sync_service(Daemon *daemon)
@@ -1016,6 +1377,12 @@ static void sync_service(Daemon *daemon)
             tx_step(daemon, link, now);
         if (now >= link->next_send)
             link->next_send = now + 2500;
+        // Not back to a peer mid-stream: that echo is its own log, which
+        // would halve both sides' catch-up rate; it follows the stream.
+        if (daemon->bulk_out.fd < 0 && daemon->auth_on && !link->bulk_in &&
+            now >= link->bulk_retry &&
+            daemon->wal.next_seq > link->next_seq + BULK_MIN)
+            bulk_connect(daemon, link, now);
         WbPacket packet;
         while (wb_retry(&link->out_tx, now, &packet)) {
             if (!send_udp(daemon, link, &packet))
@@ -1027,6 +1394,9 @@ static void sync_service(Daemon *daemon)
                 break;
         }
     }
+    if (daemon->bulk_out.fd >= 0)
+        bulk_send(daemon, now);
+    bulk_receive(daemon, now);
 }
 
 static void handle_udp(Daemon *daemon)
@@ -1073,10 +1443,22 @@ static void run_daemon(Daemon *daemon)
 {
     while (!stop_flag) {
         sync_service(daemon);
-        struct pollfd fds[SF_DAEMON_CLIENTS + 2];
-        int kinds[SF_DAEMON_CLIENTS + 2];
-        int clients[SF_DAEMON_CLIENTS + 2];
+        struct pollfd fds[SF_DAEMON_CLIENTS + 5];
+        int kinds[SF_DAEMON_CLIENTS + 5];
+        int clients[SF_DAEMON_CLIENTS + 5];
         nfds_t count = 0;
+        // Catch-up sockets only wake poll; sync_service does their I/O.
+        const Bulk *out = &daemon->bulk_out;
+        int wake[] = {daemon->bulk_listen, daemon->bulk_in.fd, out->fd};
+        for (unsigned i = 0; i < 3; i++) {
+            if (wake[i] < 0)
+                continue;
+            short events = i == 2 && out->off < out->len ? POLLOUT : POLLIN;
+            fds[count] = (struct pollfd){wake[i], events, 0};
+            kinds[count] = 3;
+            clients[count] = -1;
+            count++;
+        }
         if (free_client(daemon)) {
             fds[count] = (struct pollfd){daemon->listen_fd, POLLIN, 0};
             kinds[count] = 0;
@@ -1111,7 +1493,9 @@ static void run_daemon(Daemon *daemon)
         for (nfds_t i = 0; i < count; i++) {
             if (!fds[i].revents)
                 continue;
-            if (kinds[i] == 0) {
+            if (kinds[i] == 3) {
+                continue;
+            } else if (kinds[i] == 0) {
                 if (fds[i].revents & POLLIN)
                     accept_clients(daemon);
             } else if (kinds[i] == 1) {

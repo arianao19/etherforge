@@ -21,6 +21,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "monotime.h"
+
 static uint8_t request[SF_P9_MAX_MSG];
 static uint8_t response[SF_P9_MAX_MSG];
 
@@ -257,22 +259,47 @@ static void client_write(int fd, uint32_t fid, const char *text, uint16_t tag)
     assert(client_try_write(fd, fid, text, tag));
 }
 
-static uint16_t free_port(void)
+static int bind_tcp(uint16_t port)
 {
-    int fd = socket(AF_INET, SOCK_DGRAM, 0);
-    assert(fd >= 0);
+    int fd = socket(AF_INET, SOCK_STREAM, 0), on = 1;
     struct sockaddr_in address;
     memset(&address, 0, sizeof address);
     address.sin_family = AF_INET;
     address.sin_addr.s_addr = htonl(UINT32_C(0x7f000001));
-    address.sin_port = 0;
-    assert(bind(fd, (const struct sockaddr *)&address,
-                sizeof address) == 0);
-    socklen_t len = sizeof address;
-    assert(getsockname(fd, (struct sockaddr *)&address, &len) == 0);
-    uint16_t port = ntohs(address.sin_port);
-    close(fd);
-    return port;
+    address.sin_port = htons(port);
+    // Like semfsd: a TIME_WAIT left by an earlier catch-up must not block it.
+    if (fd >= 0 &&
+        (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on) != 0 ||
+         bind(fd, (const struct sockaddr *)&address, sizeof address) != 0)) {
+        close(fd);
+        fd = -1;
+    }
+    return fd;
+}
+
+// Free for UDP sync and for TCP catch-up, which uses the same number.
+static uint16_t free_port(void)
+{
+    for (;;) {
+        int fd = socket(AF_INET, SOCK_DGRAM, 0);
+        assert(fd >= 0);
+        struct sockaddr_in address;
+        memset(&address, 0, sizeof address);
+        address.sin_family = AF_INET;
+        address.sin_addr.s_addr = htonl(UINT32_C(0x7f000001));
+        address.sin_port = 0;
+        assert(bind(fd, (const struct sockaddr *)&address,
+                    sizeof address) == 0);
+        socklen_t len = sizeof address;
+        assert(getsockname(fd, (struct sockaddr *)&address, &len) == 0);
+        uint16_t port = ntohs(address.sin_port);
+        int tcp = bind_tcp(port);
+        close(fd);
+        if (tcp >= 0) {
+            close(tcp);
+            return port;
+        }
+    }
 }
 
 static const char *peer_host = "127.0.0.1";
@@ -770,6 +797,109 @@ static void stop_daemon(pid_t pid)
 }
 
 // Chain a - b - c: a and c never talk, so every record relays through b.
+// A peer more than 1000 records behind gets them over TCP. With TCP held by
+// a listener that never answers, wirebus alone must still get it there.
+// Returns the seconds from start to the last record merged.
+static double catch_up(const char *key_path, bool block_tcp)
+{
+    char wal_a[] = "/tmp/semfsd-ua-XXXXXX";
+    char wal_b[] = "/tmp/semfsd-ub-XXXXXX";
+    char sock_a[] = "/tmp/semfsd-ua-XXXXXX.sock";
+    char sock_b[] = "/tmp/semfsd-ub-XXXXXX.sock";
+    int fd = mkstemp(wal_a);
+    assert(fd >= 0 && close(fd) == 0 && unlink(wal_a) == 0);
+    fd = mkstemp(wal_b);
+    assert(fd >= 0 && close(fd) == 0 && unlink(wal_b) == 0);
+    unlink(sock_a);
+    unlink(sock_b);
+    static SfIndex ia, ib;
+    SfWal wa, wb;
+    assert(sf_wal_open(&wa, wal_a, true, true) && sf_index_load(&ia, &wa) &&
+           sf_index_ensure_self(&ia, &wa));
+    uint32_t origin = ia.self;
+    uint8_t value[200];
+    char key[16];
+    for (unsigned i = 0; i < 3000; i++) { // commit: no fsync per record
+        int n = snprintf(key, sizeof key, "p/n%u", i % 50);
+        memset(value, (int)(i & 0xff), sizeof value);
+        assert(sf_index_commit(&ia, &wa, SF_WAL_PUT, (const uint8_t *)key,
+                               (size_t)n, value, sizeof value, NULL));
+    }
+    assert(sf_index_write(&ia, &wa, "/done", 0, "Y", 1, NULL)); // syncs
+    assert(sf_wal_close(&wa));
+
+    uint16_t port_a = free_port(), port_b = free_port();
+    while (port_b == port_a)
+        port_b = free_port();
+    int blocker = -1;
+    if (block_tcp) { // accepts nothing: the hello is never answered
+        blocker = bind_tcp(port_b);
+        assert(blocker >= 0 && listen(blocker, 4) == 0);
+    }
+    sync_key = key_path;
+    pid_t pid_b = spawn_daemon(wal_b, sock_b, port_b, port_a, 502, 501);
+    close(connect_retry(sock_b));
+    uint64_t start = wb_monotonic_ns();
+    pid_t pid_a = spawn_daemon(wal_a, sock_a, port_a, port_b, 501, 502);
+    bool done = false;
+    for (unsigned attempt = 0; attempt < 6000 && !done; attempt++) {
+        done = read_named(sock_b, "done", "Y", 1);
+        if (!done)
+            sleep_ms(5);
+    }
+    double seconds = (double)(wb_monotonic_ns() - start) / 1e9;
+    assert(done);
+    stop_daemon(pid_a);
+    stop_daemon(pid_b);
+    if (blocker >= 0)
+        close(blocker);
+    sync_key = NULL;
+
+    // Every record of A, in order, and the same value for every key.
+    assert(sf_wal_open(&wa, wal_a, false, false) &&
+           sf_wal_open(&wb, wal_b, false, false));
+    assert(sf_index_load(&ia, &wa) && sf_index_load(&ib, &wb));
+    assert(sf_index_vv(&ib, origin) == 3001 &&
+           sf_index_vv(&ia, origin) == 3001);
+    for (unsigned i = 0; i < 50; i++) {
+        const uint8_t *va = NULL, *vb = NULL;
+        size_t la = 0, lb = 0;
+        snprintf(key, sizeof key, "/n%u", i);
+        assert(sf_index_lookup(&ia, key, &va, &la) &&
+               sf_index_lookup(&ib, key, &vb, &lb) && la == lb &&
+               la == sizeof value && !memcmp(va, vb, la));
+    }
+    assert(sf_wal_close(&wa) && sf_wal_close(&wb));
+    assert(unlink(wal_a) == 0 && unlink(wal_b) == 0);
+    if (key_path) { // --sync-key keeps the nonce epoch next to the WAL
+        char epoch[sizeof wal_a + 6];
+        snprintf(epoch, sizeof epoch, "%s.epoch", wal_a);
+        assert(unlink(epoch) == 0);
+        snprintf(epoch, sizeof epoch, "%s.epoch", wal_b);
+        assert(unlink(epoch) == 0);
+    }
+    return seconds;
+}
+
+static void test_catch_up(void)
+{
+    char key_path[] = "/tmp/semfsd-ukey-XXXXXX";
+    int fd = mkstemp(key_path);
+    assert(fd >= 0);
+    uint8_t key[32];
+    for (unsigned i = 0; i < sizeof key; i++)
+        key[i] = (uint8_t)(i * 53 + 5);
+    assert(write(fd, key, sizeof key) == (ssize_t)sizeof key &&
+           close(fd) == 0);
+    double udp = catch_up(key_path, true);
+    double tcp = catch_up(key_path, false);
+    // wirebus is paced: 3000 records of ~250 B fill 1000 payloads of 2.5 ms
+    // slots, 2.5 s on any machine. TCP only needs the CPU.
+    printf("catch-up of 3000 records: tcp %.2f s, udp only %.2f s\n", tcp, udp);
+    assert(udp > 1.5 && tcp < udp / 2);
+    assert(unlink(key_path) == 0);
+}
+
 static void test_three_node_chain(void)
 {
     char wal[3][32], sock[3][sizeof wal[0] + 5];
@@ -981,6 +1111,7 @@ int main(int argc, char **argv)
     test_trace_sync(chrono_path);
     test_conflict_converges();
     test_three_node_chain();
+    test_catch_up();
     puts("daemon tests passed");
     return 0;
 }

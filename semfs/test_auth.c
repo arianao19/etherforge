@@ -145,6 +145,21 @@ int main(void)
                         &for2_len));
     assert(!sf_auth_open(&at3, for2, for2_len, plain, sizeof plain,
                          &plain_len, &advanced));
+    // The TCP channel starts its counter at 0 too: its keys must differ, and
+    // its packets must open only on the same channel.
+    SfAuth bulk2, bulk_at2;
+    assert(sf_auth_init_channel(&bulk2, psk, sizeof psk, 1, 2, 9, 0, 'b'));
+    assert(sf_auth_init_channel(&bulk_at2, psk, sizeof psk, 2, 1, 1, 0, 'b'));
+    assert(memcmp(bulk2.out.enc, to2.out.enc, 32) &&
+           memcmp(bulk2.out.mac, to2.out.mac, 32));
+    assert(sf_auth_seal(&bulk2, (const uint8_t *)"bulk", 4, for2, sizeof for2,
+                        &for2_len));
+    SfAuth udp_at2 = b;
+    assert(!sf_auth_open(&udp_at2, for2, for2_len, plain, sizeof plain,
+                         &plain_len, &advanced));
+    assert(sf_auth_open(&bulk_at2, for2, for2_len, plain, sizeof plain,
+                        &plain_len, &advanced) &&
+           plain_len == 4 && !memcmp(plain, "bulk", 4));
     // In-place open (out aliases in) still decrypts.
     assert(sf_auth_seal(&a2, (const uint8_t *)"again", 5, fresh,
                         sizeof fresh, &fresh_len));

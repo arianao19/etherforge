@@ -33,6 +33,11 @@ bool sf_auth_init(SfAuth *auth, const uint8_t *psk, size_t psk_len,
                   uint32_t peer_epoch);
 bool sf_auth_seal(SfAuth *auth, const uint8_t *in, size_t len, uint8_t *out,
                   size_t capacity, size_t *out_len);
+// Same, with keys of another channel (0 is the UDP one): each channel has its
+// own counter, so distinct keys keep every (key, nonce) pair unique.
+bool sf_auth_init_channel(SfAuth *auth, const uint8_t *psk, size_t psk_len,
+                          uint32_t session, uint32_t peer_session,
+                          uint32_t epoch, uint32_t peer_epoch, uint8_t channel);
 // False for forged, malformed or old-epoch packets; *advanced when the peer restarted.
 bool sf_auth_open(SfAuth *auth, const uint8_t *in, size_t len, uint8_t *out,
                   size_t capacity, size_t *out_len, bool *advanced);
