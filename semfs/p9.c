@@ -572,7 +572,9 @@ static bool handle_read(SfP9Session *session, Reader *r, uint8_t *out,
     size_t pos = 0;
     if (!reply_start(out, cap, SF_P9_RREAD, tag, &pos) ||
         !put32(out, cap, &pos, (uint32_t)data_len) ||
-        !put_bytes(out, cap, &pos, value + (size_t)offset, data_len))
+        // offset past the end: no pointer at all (value + offset would be UB).
+        !put_bytes(out, cap, &pos, data_len ? value + (size_t)offset : NULL,
+                   data_len))
         return false;
     return reply_done(out, &pos, out_len);
 }

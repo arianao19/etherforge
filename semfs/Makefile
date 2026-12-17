@@ -41,6 +41,9 @@ test_daemon: test_daemon.c semfsd p9.h p9_server.h index.h wal.h $(WB_DIR)/trans
 test_converge: test_converge.c index.c wal.c index.h wal.h
 	$(CC) $(CFLAGS) -o $@ test_converge.c index.c wal.c $(LDLIBS)
 
+test_fuzz: test_fuzz.c auth.c sync.c p9.c index.c wal.c auth.h sync.h p9.h index.h wal.h $(WB_DIR)/transport.c $(WB_DIR)/transport.h $(WB_DIR)/frame.h
+	$(CC) $(CFLAGS) -o $@ test_fuzz.c auth.c sync.c p9.c index.c wal.c $(WB_DIR)/transport.c $(LDLIBS)
+
 # Tiny index so tombstone GC and capacity limits are actually exercised.
 test_gc: test_gc.c index.c wal.c index.h wal.h
 	$(CC) $(CFLAGS) -DSF_INDEX_MAX_ENTRIES=8 -o $@ test_gc.c index.c wal.c $(LDLIBS)
@@ -59,7 +62,7 @@ semfs_fuse: semfs_fuse.c fallback.c index.c wal.c fallback.h index.h wal.h
 	fi
 
 .PHONY: test stress benchmark
-test: test_auth test_wal test_index test_gc test_converge test_p9 test_p9_server test_sync test_daemon test_mount chrono
+test: test_auth test_wal test_index test_gc test_converge test_p9 test_p9_server test_sync test_daemon test_mount test_fuzz chrono
 	./test_auth
 	./test_wal
 	./test_index
@@ -70,6 +73,7 @@ test: test_auth test_wal test_index test_gc test_converge test_p9 test_p9_server
 	./test_sync
 	./test_daemon $(CHRONO_DIR)/chrono
 	./test_mount
+	./test_fuzz
 
 # Long randomized runs: 2000 seeds x 1000 steps of N-node merge (~2 min).
 stress: test_converge
@@ -81,5 +85,5 @@ benchmark: bench
 
 .PHONY: clean
 clean:
-	rm -f test_auth test_wal test_index test_p9 test_p9_server test_sync test_daemon test_mount test_gc test_converge bench semfsd semfs_fuse
+	rm -f test_auth test_wal test_index test_p9 test_p9_server test_sync test_daemon test_mount test_gc test_converge test_fuzz bench semfsd semfs_fuse
 	rm -rf *.dSYM
