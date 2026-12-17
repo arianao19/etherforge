@@ -69,7 +69,7 @@ Module dependencies: `semfs` uses `wirebus` (transport and `monotime.h`), `chron
 
 The code uses C11 + POSIX.1-2008, with a C99 + POSIX.1-2001 fallback for old systems. Byte order is always serialized explicitly, so nothing depends on endianness, and 64-bit `off_t` is forced through `-D_FILE_OFFSET_BITS=64`. The only non-POSIX part is the FUSE adapter (optional).
 
-**Verified** matrix (17 December 2026). Rows marked † ran on an earlier revision (before the Cygwin, coarse-timer and sync-performance changes) and were not rerun; the rest ran on the final code:
+**Verified** matrix (17 December 2026; every row ran on the final code):
 
 | OS | Architecture | Compiler / libc | `make test` C11 | C99 (`STD=-std=c99`) | ASan + UBSan | Real FUSE |
 |---|---|---|---|---|---|---|
@@ -79,19 +79,19 @@ The code uses C11 + POSIX.1-2008, with a C99 + POSIX.1-2001 fallback for old sys
 | FreeBSD 15.1 (lib32) | i386 | clang 19.1 `-m32` | ✅ | - | - | - |
 | FreeBSD 13.0 (UTM VM) | arm64 | clang 11.0.1 | ✅ | ✅ | - | - |
 | OpenBSD 8.0 (UTM VM) | arm64 | clang 22.1.6 | ✅ | ✅ | - (no ASan on this target) | - |
-| Mac OS X 10.6.8 Snow Leopard (UTM VM) † | x86_64 | clang with the 10.6 SDK, built on macOS 27 | ✅ | ✅ | - | - |
-| Windows XP + Cygwin 2.5.2 (UTM VM) † | i386 | gcc 5.4.0, newlib | ✅ | ✅ | - | - |
-| FreeBSD 10.4 userland, 2017 (chroot) † | amd64 | clang 3.4.1 | ✅ | ✅ | - | - |
-| FreeBSD 9.3 userland, 2014 (chroot) † | amd64 | gcc 4.2.1, clang 3.4.1 | ✅ clang | ✅ gcc, clang | - | - |
+| Mac OS X 10.6.8 Snow Leopard (UTM VM) | x86_64 | clang with the 10.6 SDK, built on macOS 27 | ✅ | ✅ | - | - |
+| Windows XP + Cygwin 2.5.2 (UTM VM) | i386 | gcc 5.4.0, newlib | ✅ | ✅ | - | - |
+| FreeBSD 10.4 userland, 2017 (chroot) | amd64 | clang 3.4.1 | ✅ | ✅ | - | - |
+| FreeBSD 9.3 userland, 2014 (chroot) | amd64 | gcc 4.2.1, clang 3.4.1 | ✅ clang | ✅ gcc, clang | - | - |
 | Debian 12 (container) | aarch64 | gcc 12.2, glibc 2.36 | ✅ | ✅ | - | - |
 | Alpine 3.25 (container) | aarch64 | gcc 15.2, **musl** | ✅ | ✅ | - | - |
-| Alpine 3.25 (QEMU) † | x86_64 | gcc 15.2, musl | ✅ | ✅ | - | - |
-| Alpine 3.25 (QEMU) † | **s390x big-endian** | gcc 15.2, musl | ✅ | ✅ | - | - |
+| Alpine 3.25 (QEMU) | x86_64 | gcc 15.2, musl | ✅ | ✅ | - | - |
+| Alpine 3.25 (QEMU) | **s390x big-endian** | gcc 15.2, musl | ✅ | ✅ | - | - |
 | Debian 8 jessie, 2015 (container) | aarch64 | gcc 4.9.2, glibc 2.19 | ✅ | ✅ | - | - |
 | Ubuntu 14.04, 2014 (container) | aarch64 | gcc 4.8.4, glibc 2.19 | ✅ | ✅ | - | - |
 | CentOS 7, 2014 (container) | aarch64 | gcc 4.8.5, glibc 2.17 | ✅ | ✅ | - | - |
-| Debian 7 wheezy, 2013 (QEMU, `LDLIBS=-lrt`) † | i386 | gcc 4.7.2, glibc 2.13 | ✅ | ✅ | - | - |
-| Debian 6 squeeze, 2011 (QEMU, `LDLIBS=-lrt`) † | i386 | gcc 4.4.5, glibc 2.11 | - (no C11) | ✅ | - | - |
+| Debian 7 wheezy, 2013 (QEMU, `LDLIBS=-lrt`) | i386 | gcc 4.7.2, glibc 2.13 | ✅ | ✅ | - | - |
+| Debian 6 squeeze, 2011 (QEMU, `LDLIBS=-lrt`) | i386 | gcc 4.4.5, glibc 2.11 | - (no C11) | ✅ | - | - |
 
 All rows use `-Werror`. gcc 4.8 has no `<stdatomic.h>`: fmdsp automatically uses a `volatile` fallback (safe because it only does relaxed loads/stores of aligned int32). The old Darwin clock path (`mach_absolute_time`) is exercised in `test_frame` with `CLOCK_MONOTONIC` hidden. The Snow Leopard binaries were cross-built on macOS 27 (deployment target 10.6, so the `mach_absolute_time` clock path) and run on a real 10.6.8 install. XP needs Cygwin packages `gcc-core`, `make` and `diffutils`. Property and stress tests: see [Build and test](#build-and-test).
 

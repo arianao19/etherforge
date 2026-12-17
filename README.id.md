@@ -69,7 +69,7 @@ Dependensi antarmodul: `semfs` memakai `wirebus` (transport dan `monotime.h`), `
 
 Kode memakai C11 + POSIX.1-2008, dengan fallback C99 + POSIX.1-2001 untuk sistem lama. Byte order selalu diserialisasi eksplisit, jadi tidak bergantung pada endianness, dan `off_t` 64-bit dipaksa lewat `-D_FILE_OFFSET_BITS=64`. Satu-satunya bagian non-POSIX adalah adapter FUSE (opsional).
 
-Matriks yang **sudah diverifikasi** (17 Desember 2026). Baris bertanda † dijalankan pada revisi sebelumnya (sebelum perubahan Cygwin, timer kasar, dan performa sync) dan belum diulang; sisanya dijalankan pada kode final:
+Matriks yang **sudah diverifikasi** (17 Desember 2026; semua baris dijalankan pada kode final):
 
 | OS | Arsitektur | Kompiler / libc | `make test` C11 | C99 (`STD=-std=c99`) | ASan + UBSan | FUSE nyata |
 |---|---|---|---|---|---|---|
@@ -79,19 +79,19 @@ Matriks yang **sudah diverifikasi** (17 Desember 2026). Baris bertanda † dijal
 | FreeBSD 15.1 (lib32) | i386 | clang 19.1 `-m32` | ✅ | - | - | - |
 | FreeBSD 13.0 (VM UTM) | arm64 | clang 11.0.1 | ✅ | ✅ | - | - |
 | OpenBSD 8.0 (VM UTM) | arm64 | clang 22.1.6 | ✅ | ✅ | - (tidak ada ASan di target ini) | - |
-| Mac OS X 10.6.8 Snow Leopard (VM UTM) † | x86_64 | clang dengan SDK 10.6, di-build di macOS 27 | ✅ | ✅ | - | - |
-| Windows XP + Cygwin 2.5.2 (VM UTM) † | i386 | gcc 5.4.0, newlib | ✅ | ✅ | - | - |
-| Userland FreeBSD 10.4, 2017 (chroot) † | amd64 | clang 3.4.1 | ✅ | ✅ | - | - |
-| Userland FreeBSD 9.3, 2014 (chroot) † | amd64 | gcc 4.2.1, clang 3.4.1 | ✅ clang | ✅ gcc, clang | - | - |
+| Mac OS X 10.6.8 Snow Leopard (VM UTM) | x86_64 | clang dengan SDK 10.6, di-build di macOS 27 | ✅ | ✅ | - | - |
+| Windows XP + Cygwin 2.5.2 (VM UTM) | i386 | gcc 5.4.0, newlib | ✅ | ✅ | - | - |
+| Userland FreeBSD 10.4, 2017 (chroot) | amd64 | clang 3.4.1 | ✅ | ✅ | - | - |
+| Userland FreeBSD 9.3, 2014 (chroot) | amd64 | gcc 4.2.1, clang 3.4.1 | ✅ clang | ✅ gcc, clang | - | - |
 | Debian 12 (container) | aarch64 | gcc 12.2, glibc 2.36 | ✅ | ✅ | - | - |
 | Alpine 3.25 (container) | aarch64 | gcc 15.2, **musl** | ✅ | ✅ | - | - |
-| Alpine 3.25 (QEMU) † | x86_64 | gcc 15.2, musl | ✅ | ✅ | - | - |
-| Alpine 3.25 (QEMU) † | **s390x big-endian** | gcc 15.2, musl | ✅ | ✅ | - | - |
+| Alpine 3.25 (QEMU) | x86_64 | gcc 15.2, musl | ✅ | ✅ | - | - |
+| Alpine 3.25 (QEMU) | **s390x big-endian** | gcc 15.2, musl | ✅ | ✅ | - | - |
 | Debian 8 jessie, 2015 (container) | aarch64 | gcc 4.9.2, glibc 2.19 | ✅ | ✅ | - | - |
 | Ubuntu 14.04, 2014 (container) | aarch64 | gcc 4.8.4, glibc 2.19 | ✅ | ✅ | - | - |
 | CentOS 7, 2014 (container) | aarch64 | gcc 4.8.5, glibc 2.17 | ✅ | ✅ | - | - |
-| Debian 7 wheezy, 2013 (QEMU, `LDLIBS=-lrt`) † | i386 | gcc 4.7.2, glibc 2.13 | ✅ | ✅ | - | - |
-| Debian 6 squeeze, 2011 (QEMU, `LDLIBS=-lrt`) † | i386 | gcc 4.4.5, glibc 2.11 | - (tanpa C11) | ✅ | - | - |
+| Debian 7 wheezy, 2013 (QEMU, `LDLIBS=-lrt`) | i386 | gcc 4.7.2, glibc 2.13 | ✅ | ✅ | - | - |
+| Debian 6 squeeze, 2011 (QEMU, `LDLIBS=-lrt`) | i386 | gcc 4.4.5, glibc 2.11 | - (tanpa C11) | ✅ | - | - |
 
 Dengan `-Werror` di semua baris. gcc 4.8 tidak punya `<stdatomic.h>`: fmdsp otomatis memakai fallback `volatile` (aman karena hanya load/store relaxed int32 selaras). Jalur jam Darwin lama (`mach_absolute_time`) dijalankan di `test_frame` dengan `CLOCK_MONOTONIC` disembunyikan. Binary Snow Leopard di-cross-build di macOS 27 (target deployment 10.6, jadi memakai jalur jam `mach_absolute_time`) lalu dijalankan di instalasi 10.6.8 asli. XP butuh paket Cygwin `gcc-core`, `make`, dan `diffutils`. Tes properti dan stress: lihat [Build dan tes](#build-dan-tes).
 
