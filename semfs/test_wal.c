@@ -143,8 +143,70 @@ static void test_v2(void)
     assert(unlink(path) == 0);
 }
 
+static bool check_big(void *ctx, unsigned op, uint64_t seq, const SfStamp *stamp,
+                      const uint8_t *key, size_t key_len, const uint8_t *value,
+                      size_t value_len)
+{
+    (void)stamp;
+    unsigned *count = ctx;
+    assert(op == SF_WAL_PUT && seq == ++*count && key_len == 1 && *key == 'b');
+    assert(value_len == SF_WAL_VALUE_MAX - 777 * seq);
+    for (size_t i = 0; i < value_len; i++)
+        assert(value[i] == (uint8_t)(i * 7 + seq));
+    return true;
+}
+
+// Replay reads through a window of a few hundred KiB: records of odd sizes
+// cross its edge, and a torn tail far past it must still be found.
+static void test_window(void)
+{
+    char path[] = "/tmp/semfs-walw-XXXXXX";
+    int fd = mkstemp(path);
+    assert(fd >= 0 && close(fd) == 0 && unlink(path) == 0);
+    static uint8_t value[SF_WAL_VALUE_MAX];
+    SfWal wal;
+    assert(sf_wal_open(&wal, path, true, true));
+    for (uint64_t seq = 1; seq <= 20; seq++) {
+        size_t len = SF_WAL_VALUE_MAX - 777 * (size_t)seq;
+        for (size_t i = 0; i < len; i++)
+            value[i] = (uint8_t)(i * 7 + seq);
+        uint64_t got = 0;
+        assert(sf_wal_append(&wal, SF_WAL_PUT, "b", 1, value, len, &got) &&
+               got == seq);
+    }
+    uint64_t good_size = wal.valid_end;
+    assert(sf_wal_close(&wal));
+    // Crash zero-fill after the last record: torn, so repair cuts it off.
+    memset(value, 0, 40);
+    int raw = open(path, O_WRONLY | O_APPEND);
+    assert(raw >= 0 && write(raw, value, 40) == 40 && close(raw) == 0);
+    assert(!sf_wal_open(&wal, path, false, false));
+    assert(sf_wal_open(&wal, path, false, true) && wal.valid_end == good_size);
+    unsigned count = 0;
+    assert(sf_wal_scan(&wal, check_big, &count) && count == 20);
+    // Readers at different seqs, interleaved (each sync link has a cursor),
+    // then a truncate that must drop every cursor past the cut.
+    static uint8_t record[SF_WAL_RECORD_MAX];
+    size_t len = 0;
+    uint64_t seq = 0;
+    for (uint64_t i = 1; i <= 20; i++)
+        for (unsigned r = 0; r < 3; r++) {
+            uint64_t want = r == 0 ? i : r == 1 ? 21 - i : 1 + (i * 7) % 20;
+            assert(sf_wal_read(&wal, want, record, sizeof record, &len));
+            assert(sf_wal_parse_record(record, len, NULL, &seq, NULL, NULL,
+                                       NULL, NULL) && seq == want);
+        }
+    assert(sf_wal_truncate(&wal, 11) && wal.next_seq == 11);
+    assert(!sf_wal_read(&wal, 15, record, sizeof record, &len));
+    assert(sf_wal_read(&wal, 10, record, sizeof record, &len) &&
+           sf_wal_parse_record(record, len, NULL, &seq, NULL, NULL, NULL,
+                               NULL) && seq == 10);
+    assert(sf_wal_close(&wal) && unlink(path) == 0);
+}
+
 int main(void)
 {
+    test_window();
     char path[] = "/tmp/semfs-wal-XXXXXX";
     int fd = mkstemp(path);
     assert(fd >= 0);

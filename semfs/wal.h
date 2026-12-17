@@ -25,7 +25,8 @@ enum {
     SF_WAL_HEADER = 28,
     SF_WAL_HEADER_V2 = 48,
     SF_WAL_KEY_MAX = 1024,
-    SF_WAL_RECORD_MAX = SF_WAL_HEADER_V2 + SF_WAL_KEY_MAX + SF_WAL_VALUE_MAX
+    SF_WAL_RECORD_MAX = SF_WAL_HEADER_V2 + SF_WAL_KEY_MAX + SF_WAL_VALUE_MAX,
+    SF_WAL_CURSORS = 16 // sf_wal_read positions kept: sync links + resends
 };
 
 enum SfWalOp {
@@ -49,7 +50,8 @@ typedef struct {
     int fd;
     uint64_t next_seq;
     uint64_t valid_end;
-    uint64_t read_seq, read_off; // sf_wal_read cursor
+    uint64_t read_seq[SF_WAL_CURSORS], read_off[SF_WAL_CURSORS];
+    unsigned read_next; // cursor slot to replace when none is behind seq
 } SfWal;
 
 typedef bool (*SfWalApply)(void *ctx, unsigned op, uint64_t seq,

@@ -203,6 +203,26 @@ static bool all_zero(int fd, uint64_t offset, uint64_t size)
     return true;
 }
 
+// Replay reads the log through one window: a pread per record cost 80% of
+// replay time (two syscalls per record), so refill only when a record leaves it.
+enum { SCAN_WINDOW = SF_WAL_RECORD_MAX + 256 * 1024 };
+
+// Returns len bytes at offset; the caller has checked offset + len <= size.
+static const uint8_t *scan_fetch(int fd, uint8_t *win, uint64_t *win_off,
+                                 size_t *win_len, uint64_t size,
+                                 uint64_t offset, size_t len)
+{
+    if (offset < *win_off || offset + len > *win_off + *win_len) {
+        size_t want = size - offset < SCAN_WINDOW ? (size_t)(size - offset)
+                                                  : SCAN_WINDOW;
+        if (!read_at(fd, win, want, offset))
+            return NULL;
+        *win_off = offset;
+        *win_len = want;
+    }
+    return win + (offset - *win_off);
+}
+
 // torn_out: the bad bytes can only be an interrupted append (they reach EOF
 // or are crash zero-fill). Anything else is corruption and is never truncated.
 static bool scan_fd(int fd, SfWalApply apply, void *ctx, uint64_t *records_out,
@@ -215,14 +235,18 @@ static bool scan_fd(int fd, SfWalApply apply, void *ctx, uint64_t *records_out,
     uint64_t size = (uint64_t)st.st_size, offset = 0, records = 0;
     uint64_t last_seq = 0;
     // shortcut: static, so scans must not nest (callbacks never scan).
-    static uint8_t record[SF_WAL_RECORD_MAX];
+    static uint8_t win[SCAN_WINDOW];
+    uint64_t win_off = 0;
+    size_t win_len = 0;
     bool malformed = false, torn = false;
     while (offset < size) {
         if (size - offset < SF_WAL_HEADER) {
             malformed = torn = true;
             break;
         }
-        if (!read_at(fd, record, SF_WAL_HEADER, offset))
+        const uint8_t *record = scan_fetch(fd, win, &win_off, &win_len, size,
+                                           offset, SF_WAL_HEADER);
+        if (!record)
             return false;
         Head head;
         if (!head_parse(record, &head)) {
@@ -236,10 +260,9 @@ static bool scan_fd(int fd, SfWalApply apply, void *ctx, uint64_t *records_out,
             malformed = torn = true;
             break;
         }
-        // Rest of the record in one read: header tail, key and value are adjacent.
-        if (total > SF_WAL_HEADER &&
-            !read_at(fd, record + SF_WAL_HEADER, (size_t)total - SF_WAL_HEADER,
-                     offset + SF_WAL_HEADER))
+        record = scan_fetch(fd, win, &win_off, &win_len, size, offset,
+                            (size_t)total);
+        if (!record)
             return false;
         const uint8_t *key = record + head.header_len;
         const uint8_t *value = key + head.key_len;
@@ -455,9 +478,21 @@ bool sf_wal_parse_record(const uint8_t *record, size_t len, unsigned *op_out,
 static bool find_record(SfWal *wal, uint64_t seq, uint64_t *offset_out,
                         uint64_t *total_out)
 {
+    // One cursor per reader position: sync links read at different seqs, and
+    // a single shared cursor made each of them rescan the log from the start.
     uint64_t size = wal->valid_end, offset = 0;
-    if (wal->read_seq && wal->read_seq <= seq && wal->read_off < size)
-        offset = wal->read_off;
+    unsigned slot = SF_WAL_CURSORS;
+    for (unsigned i = 0; i < SF_WAL_CURSORS; i++)
+        if (wal->read_seq[i] && wal->read_seq[i] <= seq &&
+            wal->read_off[i] < size &&
+            (slot == SF_WAL_CURSORS || wal->read_seq[i] > wal->read_seq[slot]))
+            slot = i;
+    if (slot < SF_WAL_CURSORS) {
+        offset = wal->read_off[slot];
+    } else {
+        slot = wal->read_next;
+        wal->read_next = (slot + 1) % SF_WAL_CURSORS;
+    }
     while (offset < size) {
         if (size - offset < SF_WAL_HEADER)
             return false;
@@ -472,8 +507,8 @@ static bool find_record(SfWal *wal, uint64_t seq, uint64_t *offset_out,
         if (total > size - offset || current > seq)
             return false;
         if (current == seq) {
-            wal->read_seq = seq;
-            wal->read_off = offset;
+            wal->read_seq[slot] = seq;
+            wal->read_off[slot] = offset;
             *offset_out = offset;
             *total_out = total;
             return true;
@@ -506,7 +541,7 @@ bool sf_wal_truncate(SfWal *wal, uint64_t seq)
         return false;
     wal->valid_end = offset;
     wal->next_seq = seq;
-    wal->read_seq = wal->read_off = 0;
+    memset(wal->read_seq, 0, sizeof wal->read_seq);
     return true;
 }
 
@@ -563,7 +598,7 @@ bool sf_wal_close(SfWal *wal)
     }
     bool ok = wal->fd < 0 || close(wal->fd) == 0;
     wal->fd = -1;
-    wal->read_seq = wal->read_off = 0;
+    memset(wal->read_seq, 0, sizeof wal->read_seq);
     wal->next_seq = 1;
     wal->valid_end = 0;
     return ok;
