@@ -5,9 +5,11 @@
 #undef NDEBUG // checks have side effects: never compile them out
 #include <assert.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -143,6 +145,90 @@ static void test_v2(void)
     assert(unlink(path) == 0);
 }
 
+static void expect_value(SfWal *wal, uint64_t seq, const char *text)
+{
+    static uint8_t record[SF_WAL_RECORD_MAX];
+    size_t len = 0, value_len = 0;
+    const uint8_t *value = NULL;
+    assert(sf_wal_read(wal, seq, record, sizeof record, &len));
+    assert(sf_wal_parse_record(record, len, NULL, NULL, NULL, NULL, &value,
+                               &value_len));
+    assert(value_len == strlen(text) && !memcmp(value, text, value_len));
+}
+
+// sf_wal_read caches log bytes: after a truncate rewrites a seq, or another
+// log is opened in the same SfWal, it must never serve the old bytes.
+static void test_read_window(void)
+{
+    char a[] = "/tmp/semfs-walr-XXXXXX", b[] = "/tmp/semfs-walr-XXXXXX";
+    int fd = mkstemp(a);
+    assert(fd >= 0 && close(fd) == 0 && unlink(a) == 0);
+    fd = mkstemp(b);
+    assert(fd >= 0 && close(fd) == 0 && unlink(b) == 0);
+    SfWal wal;
+    assert(sf_wal_open(&wal, a, true, true));
+    const char *old[] = {"old1", "old2", "old3"};
+    for (unsigned i = 0; i < 3; i++)
+        assert(sf_wal_append(&wal, SF_WAL_PUT, "k", 1, old[i], 4, NULL));
+    expect_value(&wal, 3, "old3");
+    assert(sf_wal_truncate(&wal, 2));
+    assert(sf_wal_append(&wal, SF_WAL_PUT, "k", 1, "new", 3, NULL));
+    expect_value(&wal, 2, "new");
+    expect_value(&wal, 1, "old1");
+    assert(sf_wal_close(&wal));
+    assert(sf_wal_open(&wal, b, true, true));
+    assert(sf_wal_append(&wal, SF_WAL_PUT, "k", 1, "bbb", 3, NULL));
+    expect_value(&wal, 1, "bbb");
+    assert(sf_wal_close(&wal) && unlink(a) == 0 && unlink(b) == 0);
+}
+
+static bool count_records(void *ctx, unsigned op, uint64_t seq,
+                          const SfStamp *stamp, const uint8_t *key,
+                          size_t key_len, const uint8_t *value,
+                          size_t value_len)
+{
+    (void)op, (void)stamp, (void)key, (void)key_len, (void)value;
+    (void)value_len;
+    unsigned *count = ctx;
+    assert(seq == ++*count);
+    return true;
+}
+
+// A write that fails mid-record (file size limit here, ENOSPC in the field)
+// must leave no bytes behind and the next append exactly at the old end.
+static void test_failed_append(void)
+{
+    char path[] = "/tmp/semfs-walf-XXXXXX";
+    int fd = mkstemp(path);
+    assert(fd >= 0 && close(fd) == 0 && unlink(path) == 0);
+    SfWal wal;
+    assert(sf_wal_open(&wal, path, true, true));
+    assert(sf_wal_append(&wal, SF_WAL_PUT, "a", 1, "1", 1, NULL));
+    static uint8_t big[4096];
+    struct rlimit saved, small;
+    assert(getrlimit(RLIMIT_FSIZE, &saved) == 0);
+    small = saved;
+    small.rlim_cur = (rlim_t)wal.valid_end + 100;
+    void (*old)(int) = signal(SIGXFSZ, SIG_IGN); // EFBIG instead of a kill
+    // Cygwin 2.5 refuses the limit (EINVAL), others may not enforce it: then
+    // the append simply succeeds.
+    bool limited = setrlimit(RLIMIT_FSIZE, &small) == 0;
+    bool failed = !sf_wal_append(&wal, SF_WAL_PUT, "b", 1, big, sizeof big,
+                                 NULL);
+    assert(limited || !failed);
+    if (limited)
+        assert(setrlimit(RLIMIT_FSIZE, &saved) == 0);
+    signal(SIGXFSZ, old);
+    assert(sf_wal_append(&wal, SF_WAL_PUT, "c", 1, "3", 1, NULL));
+    assert(sf_wal_close(&wal));
+    assert(sf_wal_open(&wal, path, false, false));
+    unsigned count = 0;
+    assert(sf_wal_scan(&wal, count_records, &count) &&
+           count == (failed ? 2u : 3u));
+    expect_value(&wal, count, "3");
+    assert(sf_wal_close(&wal) && unlink(path) == 0);
+}
+
 static bool check_big(void *ctx, unsigned op, uint64_t seq, const SfStamp *stamp,
                       const uint8_t *key, size_t key_len, const uint8_t *value,
                       size_t value_len)
@@ -207,6 +293,8 @@ static void test_window(void)
 int main(void)
 {
     test_window();
+    test_read_window();
+    test_failed_append();
     char path[] = "/tmp/semfs-wal-XXXXXX";
     int fd = mkstemp(path);
     assert(fd >= 0);

@@ -208,19 +208,45 @@ static bool all_zero(int fd, uint64_t offset, uint64_t size)
 enum { SCAN_WINDOW = SF_WAL_RECORD_MAX + 256 * 1024 };
 
 // Returns len bytes at offset; the caller has checked offset + len <= size.
-static const uint8_t *scan_fetch(int fd, uint8_t *win, uint64_t *win_off,
-                                 size_t *win_len, uint64_t size,
-                                 uint64_t offset, size_t len)
+static const uint8_t *scan_fetch(int fd, uint8_t *win, size_t cap,
+                                 uint64_t *win_off, size_t *win_len,
+                                 uint64_t size, uint64_t offset, size_t len)
 {
     if (offset < *win_off || offset + len > *win_off + *win_len) {
-        size_t want = size - offset < SCAN_WINDOW ? (size_t)(size - offset)
-                                                  : SCAN_WINDOW;
+        size_t want = size - offset < cap ? (size_t)(size - offset) : cap;
         if (!read_at(fd, win, want, offset))
             return NULL;
         *win_off = offset;
         *win_len = want;
     }
     return win + (offset - *win_off);
+}
+
+// sf_wal_read's window: sync reads in seq order, and a header pread plus a
+// record pread per record were its main cost. Bytes below valid_end never
+// change; open, truncate and close drop the window.
+static struct {
+    const SfWal *owner;
+    uint64_t off;
+    size_t len;
+    uint8_t buf[SF_WAL_RECORD_MAX + 64 * 1024];
+} read_win;
+
+static const uint8_t *read_fetch(SfWal *wal, uint64_t offset, size_t len)
+{
+    if (read_win.owner != wal) {
+        read_win.owner = wal;
+        read_win.len = 0;
+    }
+    return scan_fetch(wal->fd, read_win.buf, sizeof read_win.buf,
+                      &read_win.off, &read_win.len, wal->valid_end, offset,
+                      len);
+}
+
+static void read_drop(const SfWal *wal)
+{
+    if (read_win.owner == wal)
+        read_win.owner = NULL;
 }
 
 // torn_out: the bad bytes can only be an interrupted append (they reach EOF
@@ -244,8 +270,9 @@ static bool scan_fd(int fd, SfWalApply apply, void *ctx, uint64_t *records_out,
             malformed = torn = true;
             break;
         }
-        const uint8_t *record = scan_fetch(fd, win, &win_off, &win_len, size,
-                                           offset, SF_WAL_HEADER);
+        const uint8_t *record = scan_fetch(fd, win, sizeof win, &win_off,
+                                           &win_len, size, offset,
+                                           SF_WAL_HEADER);
         if (!record)
             return false;
         Head head;
@@ -260,8 +287,8 @@ static bool scan_fd(int fd, SfWalApply apply, void *ctx, uint64_t *records_out,
             malformed = torn = true;
             break;
         }
-        record = scan_fetch(fd, win, &win_off, &win_len, size, offset,
-                            (size_t)total);
+        record = scan_fetch(fd, win, sizeof win, &win_off, &win_len, size,
+                            offset, (size_t)total);
         if (!record)
             return false;
         const uint8_t *key = record + head.header_len;
@@ -318,6 +345,7 @@ bool sf_wal_open(SfWal *wal, const char *path, bool create, bool repair_tail)
     if (!wal || !path)
         return false;
     memset(wal, 0, sizeof *wal);
+    read_drop(wal);
     wal->fd = -1;
     wal->next_seq = 1;
     struct stat st;
@@ -411,13 +439,15 @@ bool sf_wal_append_stamped(SfWal *wal, const SfStamp *stamp, unsigned op,
     int count = 1 + (key_len > 0);
     if (value_len)
         iov[count++] = iov[2];
-    if (lseek(wal->fd, (off_t)wal->valid_end, SEEK_SET) < 0)
-        return false;
+    // The file offset is valid_end: open, truncate and the failure path
+    // below seek there, and reads use pread (an lseek per append cost a
+    // fifth of a merging receiver's syscall time).
     if (!write_iov(wal->fd, iov, count)) {
         // ENOSPC/EIO mid-record: drop the partial bytes, or a later shorter
         // record would leave garbage that the next open calls corruption.
         // If even that fails, refuse every later append (fail closed).
-        if (ftruncate(wal->fd, (off_t)wal->valid_end) < 0)
+        if (ftruncate(wal->fd, (off_t)wal->valid_end) < 0 ||
+            lseek(wal->fd, (off_t)wal->valid_end, SEEK_SET) < 0)
             wal->next_seq = UINT64_MAX;
         return false;
     }
@@ -496,10 +526,9 @@ static bool find_record(SfWal *wal, uint64_t seq, uint64_t *offset_out,
     while (offset < size) {
         if (size - offset < SF_WAL_HEADER)
             return false;
-        uint8_t header[SF_WAL_HEADER];
+        const uint8_t *header = read_fetch(wal, offset, SF_WAL_HEADER);
         Head head;
-        if (!read_at(wal->fd, header, sizeof header, offset) ||
-            !head_parse(header, &head))
+        if (!header || !head_parse(header, &head))
             return false;
         uint64_t current = head.seq;
         uint64_t total = (uint64_t)head.header_len + head.key_len +
@@ -524,9 +553,12 @@ bool sf_wal_read(SfWal *wal, uint64_t seq, uint8_t *record, size_t capacity,
     if (!wal || wal->fd < 0 || !seq || !record || !record_len)
         return false;
     uint64_t offset = 0, total = 0;
+    const uint8_t *bytes = NULL;
     if (!find_record(wal, seq, &offset, &total) || total > capacity ||
-        !read_at(wal->fd, record, (size_t)total, offset) ||
-        !sf_wal_parse_record(record, (size_t)total, NULL, NULL, NULL, NULL,
+        !(bytes = read_fetch(wal, offset, (size_t)total)))
+        return false;
+    memcpy(record, bytes, (size_t)total);
+    if (!sf_wal_parse_record(record, (size_t)total, NULL, NULL, NULL, NULL,
                              NULL, NULL))
         return false;
     *record_len = (size_t)total;
@@ -537,11 +569,14 @@ bool sf_wal_truncate(SfWal *wal, uint64_t seq)
 {
     uint64_t offset = 0, total = 0;
     if (!wal || wal->fd < 0 || !seq || !find_record(wal, seq, &offset, &total) ||
-        ftruncate(wal->fd, (off_t)offset) < 0 || !sf_wal_durable(wal->fd))
+        ftruncate(wal->fd, (off_t)offset) < 0 ||
+        lseek(wal->fd, (off_t)offset, SEEK_SET) < 0 ||
+        !sf_wal_durable(wal->fd))
         return false;
     wal->valid_end = offset;
     wal->next_seq = seq;
     memset(wal->read_seq, 0, sizeof wal->read_seq);
+    read_drop(wal);
     return true;
 }
 
@@ -599,6 +634,7 @@ bool sf_wal_close(SfWal *wal)
     bool ok = wal->fd < 0 || close(wal->fd) == 0;
     wal->fd = -1;
     memset(wal->read_seq, 0, sizeof wal->read_seq);
+    read_drop(wal);
     wal->next_seq = 1;
     wal->valid_end = 0;
     return ok;
