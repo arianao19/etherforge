@@ -1,0 +1,215 @@
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE
+#else
+#define _POSIX_C_SOURCE 200809L
+#endif
+#include "chrono.h"
+#include "chrono_wal.h"
+
+#include <errno.h>
+#include <inttypes.h>
+#include <signal.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/resource.h>
+#include <sys/time.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+static void usage(const char *program)
+{
+    fprintf(stderr,
+            "usage: %s run [--summary] [--filter START,EXIT,...] "
+            "[--wal PATH] -- CMD [ARGS...]\n",
+            program);
+}
+
+static int kind_from_name(const char *name, size_t len)
+{
+    for (uint16_t kind = 1; kind <= CHRONO_RESOURCE; kind++) {
+        const char *known = chrono_kind_name(kind);
+        if (strlen(known) == len && !strncmp(known, name, len))
+            return kind;
+    }
+    return 0;
+}
+
+static bool parse_filter(const char *text, uint32_t *mask)
+{
+    if (!text || !*text || !mask)
+        return false;
+    if (!strcmp(text, "ALL")) {
+        *mask = UINT32_MAX;
+        return true;
+    }
+    uint32_t result = 0;
+    const char *start = text;
+    while (true) {
+        const char *comma = strchr(start, ',');
+        size_t len = comma ? (size_t)(comma - start) : strlen(start);
+        int kind = kind_from_name(start, len);
+        if (!kind)
+            return false;
+        result |= UINT32_C(1) << kind;
+        if (!comma)
+            break;
+        start = comma + 1;
+        if (!*start)
+            return false;
+    }
+    *mask = result;
+    return true;
+}
+
+static uint64_t timeval_ns(struct timeval time)
+{
+    if (time.tv_sec < 0 || time.tv_usec < 0)
+        return 0;
+    return (uint64_t)time.tv_sec * UINT64_C(1000000000) +
+           (uint64_t)time.tv_usec * 1000u;
+}
+
+static uint64_t maxrss_bytes(long value)
+{
+    if (value <= 0)
+        return 0;
+#ifdef __APPLE__
+    return (uint64_t)value;
+#else
+    return (uint64_t)value * 1024u;
+#endif
+}
+
+int main(int argc, char **argv)
+{
+    if (argc < 2 || !strcmp(argv[1], "--help") ||
+        !strcmp(argv[1], "-h")) {
+        usage(argv[0]);
+        return argc < 2 ? 2 : 0;
+    }
+    if (strcmp(argv[1], "run")) {
+        usage(argv[0]);
+        return 2;
+    }
+    bool summary = false;
+    uint32_t filter = UINT32_MAX;
+    const char *wal_path = NULL;
+    int command = 2;
+    while (command < argc) {
+        const char *arg = argv[command];
+        if (!strcmp(arg, "--")) {
+            command++;
+            break;
+        }
+        if (arg[0] != '-' || !arg[1])
+            break;
+        if (!strcmp(arg, "--summary")) {
+            summary = true;
+            command++;
+        } else if (!strcmp(arg, "--filter")) {
+            if (command + 1 >= argc ||
+                !parse_filter(argv[command + 1], &filter)) {
+                usage(argv[0]);
+                return 2;
+            }
+            command += 2;
+        } else if (!strcmp(arg, "--wal")) {
+            if (command + 1 >= argc) {
+                usage(argv[0]);
+                return 2;
+            }
+            wal_path = argv[command + 1];
+            command += 2;
+        } else if (!strcmp(arg, "--help") || !strcmp(arg, "-h")) {
+            usage(argv[0]);
+            return 0;
+        } else {
+            usage(argv[0]);
+            return 2;
+        }
+    }
+    if (command >= argc) {
+        usage(argv[0]);
+        return 2;
+    }
+    ChronoEvent storage[8];
+    ChronoRing ring;
+    if (!chrono_ring_init(&ring, storage, 8))
+        return 1;
+    uint64_t started = (uint64_t)time(NULL);
+    uint64_t start = chrono_now_ns();
+    pid_t pid = fork();
+    if (pid < 0) {
+        perror("fork");
+        return 1;
+    }
+    if (!pid) {
+        execvp(argv[command], &argv[command]);
+        int error = errno;
+        fprintf(stderr, "chrono: %s: %s\n", argv[command], strerror(error));
+        _exit(error == ENOENT ? 127 : 126); // shell convention
+    }
+    // Like time(1): a terminal ^C or ^\ stops the child; chrono still reports.
+    struct sigaction ignore, old_int, old_quit;
+    memset(&ignore, 0, sizeof ignore);
+    ignore.sa_handler = SIG_IGN;
+    sigemptyset(&ignore.sa_mask);
+    sigaction(SIGINT, &ignore, &old_int);
+    sigaction(SIGQUIT, &ignore, &old_quit);
+    if (!chrono_record(&ring, start, CHRONO_START, (uint32_t)pid, 0, 0, 0))
+        return 1;
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno == EINTR)
+            continue;
+        perror("waitpid");
+        return 1;
+    }
+    sigaction(SIGINT, &old_int, NULL);
+    sigaction(SIGQUIT, &old_quit, NULL);
+    uint64_t finish = chrono_now_ns();
+    uint64_t code = 255;
+    if (WIFEXITED(status))
+        code = (uint64_t)WEXITSTATUS(status);
+    else if (WIFSIGNALED(status))
+        code = 128u + (uint64_t)WTERMSIG(status);
+    uint64_t duration = finish >= start ? finish - start : 0;
+    if (!chrono_record(&ring, finish, CHRONO_EXIT, (uint32_t)pid, code,
+                       duration, 0))
+        return 1;
+    struct rusage usage;
+    memset(&usage, 0, sizeof usage);
+    if (getrusage(RUSAGE_CHILDREN, &usage) < 0)
+        memset(&usage, 0, sizeof usage);
+    uint64_t user_ns = timeval_ns(usage.ru_utime);
+    uint64_t sys_ns = timeval_ns(usage.ru_stime);
+    uint64_t rss = maxrss_bytes(usage.ru_maxrss);
+    if (!chrono_record(&ring, finish, CHRONO_RESOURCE, (uint32_t)pid, sys_ns,
+                       rss, user_ns))
+        return 1;
+    if (wal_path &&
+        !chrono_wal_write(wal_path, &ring, (uint32_t)pid, started)) {
+        fprintf(stderr, "chrono: failed to write WAL\n");
+        return 1;
+    }
+    if (summary) {
+        printf("summary events=%zu dropped=%" PRIu64 " exit=%" PRIu64
+               " duration_ns=%" PRIu64 " user_ns=%" PRIu64
+               " sys_ns=%" PRIu64 " maxrss_bytes=%" PRIu64 "\n",
+               chrono_ring_count(&ring), ring.dropped, code, duration,
+               user_ns, sys_ns, rss);
+    } else {
+        char line[160];
+        for (size_t i = 0; i < chrono_ring_count(&ring); i++) {
+            const ChronoEvent *event = chrono_ring_at(&ring, i);
+            if (!event || !chrono_format_event(event, line, sizeof line))
+                return 1;
+            if (!(filter & (UINT32_C(1) << event->kind)))
+                continue;
+            puts(line);
+        }
+    }
+    return (int)(code > 255 ? 255 : code);
+}

@@ -1,0 +1,24 @@
+# Build outputs (make clean removes them too).
+*.o
+*.dSYM/
+/wirebus/probe
+/wirebus/test_frame
+/wirebus/test_transport
+/semfs/semfsd
+/semfs/semfs_fuse
+/semfs/bench
+/semfs/test_auth
+/semfs/test_converge
+/semfs/test_daemon
+/semfs/test_gc
+/semfs/test_index
+/semfs/test_mount
+/semfs/test_p9
+/semfs/test_p9_server
+/semfs/test_sync
+/semfs/test_wal
+/chrono/chrono
+/chrono/test_chrono
+/chrono/test_chrono_wal
+/fmdsp/fmdsp_cli
+/fmdsp/test_fmdsp

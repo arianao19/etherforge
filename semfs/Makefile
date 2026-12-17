@@ -1,0 +1,85 @@
+CC ?= cc
+WB_DIR ?= ../wirebus
+CHRONO_DIR ?= ../chrono
+# -Werror opt-in (make WERROR=-Werror): new compilers add warnings.
+WERROR ?=
+# Old toolchains: make STD=-std=c99 (gcc < 4.7, Xcode 3); glibc < 2.17 also
+# needs LDLIBS=-lrt for clock_gettime.
+STD ?= -std=c11
+LDLIBS ?=
+CFLAGS = -O2 $(STD) -Wall -Wextra $(WERROR) -pedantic -D_FILE_OFFSET_BITS=64 $(CPPFLAGS) -I$(WB_DIR)
+
+test_auth: test_auth.c auth.c auth.h
+	$(CC) $(CFLAGS) -o $@ test_auth.c auth.c $(LDLIBS)
+
+test_wal: test_wal.c wal.c wal.h
+	$(CC) $(CFLAGS) -o $@ test_wal.c wal.c $(LDLIBS)
+
+test_index: test_index.c index.c wal.c index.h wal.h
+	$(CC) $(CFLAGS) -o $@ test_index.c index.c wal.c $(LDLIBS)
+
+test_p9: test_p9.c p9.c fallback.c index.c wal.c p9.h fallback.h index.h wal.h
+	$(CC) $(CFLAGS) -o $@ test_p9.c p9.c fallback.c index.c wal.c $(LDLIBS)
+
+test_p9_server: test_p9_server.c p9_server.c p9.c index.c wal.c p9_server.h p9.h index.h wal.h semfsd
+	$(CC) $(CFLAGS) -o $@ test_p9_server.c p9_server.c p9.c index.c wal.c $(LDLIBS)
+
+test_sync: test_sync.c sync.c wal.c index.c sync.h wal.h index.h $(WB_DIR)/transport.c $(WB_DIR)/transport.h $(WB_DIR)/frame.h
+	$(CC) $(CFLAGS) -o $@ test_sync.c sync.c wal.c index.c $(WB_DIR)/transport.c $(LDLIBS)
+
+semfsd: semfsd.c auth.c p9_server.c p9.c sync.c index.c wal.c auth.h p9_server.h p9.h sync.h index.h wal.h $(WB_DIR)/transport.c $(WB_DIR)/transport.h $(WB_DIR)/frame.h $(WB_DIR)/monotime.h
+	$(CC) $(CFLAGS) -o $@ semfsd.c auth.c p9_server.c p9.c sync.c index.c wal.c $(WB_DIR)/transport.c $(LDLIBS)
+
+# Always ask chrono's own Makefile: it knows when the binary is stale.
+.PHONY: chrono
+chrono:
+	$(MAKE) -C $(CHRONO_DIR) chrono SEMFS_DIR=../semfs
+
+test_daemon: test_daemon.c semfsd p9.h p9_server.h index.h wal.h $(WB_DIR)/transport.h
+	$(CC) $(CFLAGS) -o $@ test_daemon.c p9.c index.c wal.c $(LDLIBS)
+
+test_converge: test_converge.c index.c wal.c index.h wal.h
+	$(CC) $(CFLAGS) -o $@ test_converge.c index.c wal.c $(LDLIBS)
+
+# Tiny index so tombstone GC and capacity limits are actually exercised.
+test_gc: test_gc.c index.c wal.c index.h wal.h
+	$(CC) $(CFLAGS) -DSF_INDEX_MAX_ENTRIES=8 -o $@ test_gc.c index.c wal.c $(LDLIBS)
+
+bench: bench.c index.c wal.c index.h wal.h $(WB_DIR)/monotime.h
+	$(CC) $(CFLAGS) -o $@ bench.c index.c wal.c $(LDLIBS)
+
+test_mount: test_mount.c fallback.c index.c wal.c fallback.h index.h wal.h
+	$(CC) $(CFLAGS) -o $@ test_mount.c fallback.c index.c wal.c $(LDLIBS)
+
+semfs_fuse: semfs_fuse.c fallback.c index.c wal.c fallback.h index.h wal.h
+	@if pkg-config --exists fuse3 >/dev/null 2>&1; then \
+		$(CC) $(CFLAGS) $$(pkg-config --cflags fuse3) -o $@ semfs_fuse.c fallback.c index.c wal.c $$(pkg-config --libs fuse3); \
+	else \
+		echo "fuse3 development files not found (skip semfs_fuse)"; exit 1; \
+	fi
+
+.PHONY: test stress benchmark
+test: test_auth test_wal test_index test_gc test_converge test_p9 test_p9_server test_sync test_daemon test_mount chrono
+	./test_auth
+	./test_wal
+	./test_index
+	./test_gc
+	./test_converge
+	./test_p9
+	./test_p9_server
+	./test_sync
+	./test_daemon $(CHRONO_DIR)/chrono
+	./test_mount
+
+# Long randomized runs: 2000 seeds x 1000 steps of N-node merge (~2 min).
+stress: test_converge
+	./test_converge 2000 1000
+
+benchmark: bench
+	./bench 4000 256
+	./bench 900 4096
+
+.PHONY: clean
+clean:
+	rm -f test_auth test_wal test_index test_p9 test_p9_server test_sync test_daemon test_mount test_gc test_converge bench semfsd semfs_fuse
+	rm -rf *.dSYM

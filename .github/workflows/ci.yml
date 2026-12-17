@@ -1,0 +1,39 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  unix:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        mode: [c11, c99, sanitize]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: test
+        run: |
+          case "${{ matrix.mode }}" in
+            c11) make test WERROR=-Werror ;;
+            c99) make test WERROR=-Werror STD=-std=c99 ;;
+            sanitize) make test CC="cc -fsanitize=address,undefined -fno-sanitize-recover=all -g" ;;
+          esac
+
+  freebsd:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: test
+        uses: vmactions/freebsd-vm@v1
+        with:
+          usesh: true
+          run: |
+            make test WERROR=-Werror
+            make clean
+            make test WERROR=-Werror STD=-std=c99

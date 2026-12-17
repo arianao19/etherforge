@@ -1,0 +1,554 @@
+#define _POSIX_C_SOURCE 200809L
+#define _XOPEN_SOURCE 700 // glibc < 2.12 shows pread/mkstemp only with XSI
+#include "sync.h"
+#include "transport.h"
+
+#undef NDEBUG // checks have side effects: never compile them out
+#include <assert.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+typedef struct {
+    uint8_t bytes[SF_SYNC_HEADER + SF_SYNC_CHUNK];
+    size_t len;
+} Fragment;
+
+typedef struct {
+    Fragment items[64];
+    unsigned count;
+} Inbox;
+
+static Inbox inbox;
+static Inbox second_inbox;
+static SfSyncRx sync_rx;
+
+static bool collect(void *ctx, const uint8_t *payload, size_t len)
+{
+    Inbox *box = ctx;
+    assert(box->count < 64);
+    assert(len <= sizeof box->items[0].bytes);
+    Fragment *item = &box->items[box->count++];
+    item->len = len;
+    memcpy(item->bytes, payload, len);
+    return true;
+}
+
+static void fresh_file(char *path)
+{
+    strcpy(path, "/tmp/semfs-sync-XXXXXX");
+    int fd = mkstemp(path);
+    assert(fd >= 0);
+    assert(close(fd) == 0);
+    assert(unlink(path) == 0);
+}
+
+static void append_path(SfWal *wal, unsigned op, const char *path,
+                        const void *value, size_t len, uint64_t expected)
+{
+    uint8_t key[SF_WAL_KEY_MAX];
+    size_t path_len = strlen(path);
+    key[0] = 'p';
+    memcpy(key + 1, path, path_len);
+    uint64_t seq = 0;
+    assert(sf_wal_append(wal, op, key, path_len + 1, value, len, &seq));
+    assert(seq == expected);
+}
+
+static void append_tag(SfWal *wal, const char *path, const char *tag,
+                       uint64_t expected)
+{
+    uint8_t key[SF_WAL_KEY_MAX];
+    size_t path_len = strlen(path), tag_len = strlen(tag);
+    key[0] = 't';
+    memcpy(key + 1, path, path_len);
+    key[1 + path_len] = 0;
+    memcpy(key + 2 + path_len, tag, tag_len);
+    uint64_t seq = 0;
+    assert(sf_wal_append(wal, SF_WAL_PUT, key, path_len + tag_len + 2,
+                         NULL, 0, &seq));
+    assert(seq == expected);
+}
+
+static void append_edge(SfWal *wal, const char *from, const char *to,
+                        uint64_t expected)
+{
+    uint8_t key[SF_WAL_KEY_MAX];
+    size_t from_len = strlen(from), to_len = strlen(to);
+    key[0] = 'e';
+    memcpy(key + 1, from, from_len);
+    key[1 + from_len] = 0;
+    memcpy(key + 2 + from_len, to, to_len);
+    uint64_t seq = 0;
+    assert(sf_wal_append(wal, SF_WAL_PUT, key, from_len + to_len + 2,
+                         NULL, 0, &seq));
+    assert(seq == expected);
+}
+
+typedef struct {
+    WbTx tx;
+    WbRx rx;
+    unsigned sent;
+} WireEndpoint;
+
+static bool emit_wire(void *ctx, const uint8_t *payload, size_t len)
+{
+    WireEndpoint *wire = ctx;
+    WbPacket data, parity;
+    assert(len <= WB_BODY);
+    assert(wb_send(&wire->tx, 0, payload, len, &data, &parity));
+    assert(wb_receive(&wire->rx, 0, data.bytes, data.len));
+    if (parity.len)
+        assert(wb_receive(&wire->rx, 0, parity.bytes, parity.len));
+    wire->sent++;
+    return true;
+}
+
+// Feed one WAL record (by seq) from one node into another's receiver.
+static enum SfSyncResult deliver(SfWal *from, uint64_t seq, SfSyncRx *rx,
+                                 SfWal *to, SfIndex *index)
+{
+    static uint8_t record[SF_WAL_RECORD_MAX];
+    size_t len = 0;
+    assert(sf_wal_read(from, seq, record, sizeof record, &len));
+    Inbox *box = &second_inbox;
+    box->count = 0;
+    assert(sf_sync_send_record(seq, record, len, collect, box));
+    enum SfSyncResult result = SF_SYNC_INVALID;
+    for (unsigned i = 0; i < box->count; i++)
+        result = sf_sync_rx_apply(rx, to, index, box->items[i].bytes,
+                                  box->items[i].len, NULL);
+    return result;
+}
+
+typedef struct {
+    char path[64];
+    SfWal wal;
+    SfIndex index;
+} Node;
+
+static Node nodes[5];
+
+// A node with a fixed origin id (tests need determinism; real ones are random).
+static Node *make_node(unsigned i, uint32_t origin)
+{
+    Node *n = &nodes[i];
+    fresh_file(n->path);
+    assert(sf_wal_open(&n->wal, n->path, true, true));
+    SfStamp ident = {origin, 0, 0};
+    assert(sf_wal_append_stamped(&n->wal, &ident, SF_WAL_IDENT, NULL, 0, NULL,
+                                 0, NULL));
+    assert(sf_index_load(&n->index, &n->wal) && n->index.self == origin);
+    n->index.gc_candidate = 0; // replicated: no GC until horizons say so
+    return n;
+}
+
+static void drop_node(Node *n)
+{
+    assert(sf_wal_close(&n->wal) && unlink(n->path) == 0);
+}
+
+// Merge every record of from's WAL into to, as one link replaying a log.
+static void sync_all(Node *from, Node *to)
+{
+    SfSyncRx rx;
+    sf_sync_rx_init(&rx);
+    for (uint64_t seq = 1; seq < from->wal.next_seq; seq++) {
+        enum SfSyncResult r = deliver(&from->wal, seq, &rx, &to->wal, &to->index);
+        assert(r == SF_SYNC_OK || r == SF_SYNC_DUPLICATE);
+    }
+}
+
+static void put(Node *n, const char *path, const char *text)
+{
+    assert(sf_index_write(&n->index, &n->wal, path, 0, text, strlen(text),
+                          NULL));
+}
+
+static bool has(Node *n, const char *path, const char *text)
+{
+    const uint8_t *value = NULL;
+    size_t len = 0;
+    if (!sf_index_lookup(&n->index, path, &value, &len))
+        return !text;
+    return text && len == strlen(text) && !memcmp(value, text, len);
+}
+
+static unsigned last_op(Node *n)
+{
+    static uint8_t record[SF_WAL_RECORD_MAX];
+    size_t len = 0;
+    unsigned op = 0;
+    assert(sf_wal_read(&n->wal, n->wal.next_seq - 1, record, sizeof record,
+                       &len) &&
+           sf_wal_parse_record(record, len, &op, NULL, NULL, NULL, NULL, NULL));
+    return op;
+}
+
+// Concurrent writes converge by last-writer-wins on (lamport, origin) with no
+// rebase; losers stay as NOOP dots; records relay through any node.
+static void test_multi_node_merge(void)
+{
+    Node *a = make_node(0, 101), *b = make_node(1, 102), *c = make_node(2, 103);
+    put(a, "/x", "a1"); // both stamped lamport 1: origin 102 wins the tie
+    put(b, "/x", "b1");
+    put(a, "/only-a", "A");
+    sync_all(b, a);
+    assert(has(a, "/x", "b1"));
+    sync_all(a, b);
+    assert(has(b, "/x", "b1") && has(b, "/only-a", "A"));
+    assert(sf_index_vv(&b->index, 101) == 2 && sf_index_vv(&a->index, 102) == 1);
+
+    // b deletes x; a learns it; c learns everything relayed through a only.
+    assert(sf_index_remove(&b->index, &b->wal, "/x", NULL));
+    sync_all(b, a);
+    assert(has(a, "/x", NULL));
+    sync_all(a, c);
+    assert(has(c, "/x", NULL) && has(c, "/only-a", "A"));
+    uint64_t c_tip = c->wal.next_seq;
+    sync_all(b, c); // everything already arrived via a: all duplicates
+    assert(c->wal.next_seq == c_tip);
+
+    // A late writer that never saw the delete loses to the tombstone.
+    Node *d = make_node(3, 104);
+    put(d, "/x", "zombie"); // lamport 1 < tombstone's
+    sync_all(d, a);
+    assert(has(a, "/x", NULL) && last_op(a) == SF_WAL_NOOP);
+    assert(sf_index_vv(&a->index, 104) == 1);
+
+    // Replay rebuilds the same state from the WAL alone.
+    uint64_t lamport = a->index.lamport;
+    assert(sf_wal_close(&a->wal) && sf_wal_open(&a->wal, a->path, false, true));
+    assert(sf_index_load(&a->index, &a->wal));
+    assert(has(a, "/x", NULL) && has(a, "/only-a", "A") &&
+           a->index.self == 101 && a->index.lamport == lamport &&
+           sf_index_vv(&a->index, 104) == 1);
+
+    // Fail closed: our own dots coming back (restore from backup), a gap in
+    // an origin's stream, an unknown writer below a dropped tombstone.
+    static uint8_t record[SF_WAL_RECORD_MAX];
+    size_t len = 0;
+    put(a, "/skipped", "s"); // b never gets this dot, so the next is a gap
+    put(a, "/mine", "m");
+    assert(sf_wal_read(&a->wal, a->wal.next_seq - 1, record, sizeof record,
+                       &len));
+    Node *e = make_node(4, 101); // a restored copy of a: same origin id
+    assert(sf_index_commit_remote(&b->index, &b->wal, record, len) ==
+           SF_INDEX_REMOTE_REJECTED); // b lacks a's earlier dots: gap
+    put(d, "/y", "y");
+    assert(sf_wal_read(&d->wal, d->wal.next_seq - 1, record, sizeof record,
+                       &len));
+    e->index.gc_watermark = 1000; // d (unknown to e) stamped below it
+    assert(sf_index_commit_remote(&e->index, &e->wal, record, len) ==
+           SF_INDEX_REMOTE_REJECTED);
+    assert(sf_wal_read(&a->wal, 2, record, sizeof record, &len));
+    assert(sf_index_commit_remote(&e->index, &e->wal, record, len) ==
+           SF_INDEX_REMOTE_REJECTED); // its own origin coming back
+    for (unsigned i = 0; i < 5; i++)
+        drop_node(&nodes[i]);
+}
+
+static enum SfIndexRemote offer(Node *from, uint64_t seq, Node *to)
+{
+    static uint8_t record[SF_WAL_RECORD_MAX];
+    size_t len = 0;
+    assert(sf_wal_read(&from->wal, seq, record, sizeof record, &len));
+    return sf_index_commit_remote(&to->index, &to->wal, record, len);
+}
+
+// A writer gone for good is retired: its stream is cut at what the issuer
+// holds, records past the cut are refused everywhere, records before it still
+// arrive, and the cut replicates and replays like any record.
+static void test_retire(void)
+{
+    Node *a = make_node(0, 201), *b = make_node(1, 202), *c = make_node(2, 203);
+    put(b, "/b1", "1");
+    put(b, "/b2", "2");
+    offer(b, 1, a); // IDENT: per-node bookkeeping
+    assert(offer(b, 2, a) == SF_INDEX_REMOTE_APPLIED); // a holds b's first write
+    // Refused: unknown origin, our own origin, origin 0.
+    assert(!sf_index_retire(&a->index, &a->wal, 999, NULL));
+    assert(!sf_index_retire(&a->index, &a->wal, 201, NULL));
+    assert(!sf_index_retire(&a->index, &a->wal, 0, NULL));
+    assert(sf_index_retire(&a->index, &a->wal, 202, NULL));
+    uint64_t last = 0;
+    assert(sf_index_retired(&a->index, 202, &last) && last == 1);
+    assert(last_op(a) == SF_WAL_RETIRE);
+
+    // A concurrent retirement by d, which holds both of b's writes, raises the
+    // cut everywhere (max), so b's second write is never stranded.
+    Node *d = make_node(3, 204);
+    sync_all(b, d);
+    assert(sf_index_retire(&d->index, &d->wal, 202, NULL));
+    sync_all(a, d);
+    assert(sf_index_retired(&d->index, 202, &last) && last == 2);
+    sync_all(a, c); // c: cut 1 first, then d's log raises it
+    sync_all(d, c);
+    assert(sf_index_retired(&c->index, 202, &last) && last == 2);
+    assert(has(c, "/b1", "1") && has(c, "/b2", "2"));
+    sync_all(d, a);
+    assert(sf_index_retired(&a->index, 202, &last) && last == 2);
+    assert(has(a, "/b2", "2") && sf_index_vv(&a->index, 202) == 2);
+
+    // The retired node refuses local writes once it learns of it.
+    sync_all(a, b);
+    assert(sf_index_retired(&b->index, 202, NULL));
+    assert(!sf_index_write(&b->index, &b->wal, "/late", 0, "x", 1, NULL));
+    assert(!sf_index_retire(&b->index, &b->wal, 201, NULL));
+
+    // Past the cut, a record stamped below a dropped tombstone is refused
+    // (could resurrect a key); a newer one is safe and applies.
+    static uint8_t record[SF_WAL_RECORD_MAX];
+    size_t len = 0;
+    c->index.gc_watermark = 50; // b's third write (oseq 3): low, then high stamp
+    SfStamp low = {202, 3, 7}, high = {202, 3, 90};
+    uint8_t value = 'z';
+    SfWal tmp;
+    char tmp_path[64];
+    fresh_file(tmp_path);
+    assert(sf_wal_open(&tmp, tmp_path, true, true));
+    assert(sf_wal_append_stamped(&tmp, &low, SF_WAL_PUT, "p/r", 3, &value, 1,
+                                 NULL));
+    assert(sf_wal_append_stamped(&tmp, &high, SF_WAL_PUT, "p/r", 3, &value, 1,
+                                 NULL));
+    assert(sf_wal_read(&tmp, 1, record, sizeof record, &len));
+    assert(sf_index_commit_remote(&c->index, &c->wal, record, len) ==
+           SF_INDEX_REMOTE_REJECTED);
+    assert(sf_wal_read(&tmp, 2, record, sizeof record, &len));
+    assert(sf_index_commit_remote(&c->index, &c->wal, record, len) ==
+           SF_INDEX_REMOTE_APPLIED);
+    assert(has(c, "/r", "z"));
+    assert(sf_wal_close(&tmp) && unlink(tmp_path) == 0);
+
+    // Replay rebuilds the same membership.
+    assert(sf_wal_close(&c->wal) && sf_wal_open(&c->wal, c->path, false, true));
+    assert(sf_index_load(&c->index, &c->wal));
+    assert(sf_index_retired(&c->index, 202, &last) && last == 2 &&
+           !sf_index_retired(&c->index, 201, NULL) && has(c, "/r", "z"));
+    for (unsigned i = 0; i < 4; i++)
+        drop_node(&nodes[i]);
+}
+
+int main(void)
+{
+    char source_path[64], dest_path[64];
+    fresh_file(source_path);
+    fresh_file(dest_path);
+    SfWal source, dest;
+    static SfIndex dest_index;
+    assert(sf_wal_open(&source, source_path, true, true));
+    assert(sf_wal_open(&dest, dest_path, true, true));
+    assert(sf_index_load(&dest_index, &dest));
+
+    uint8_t big[2500], filled[1500];
+    for (size_t i = 0; i < sizeof big; i++)
+        big[i] = (uint8_t)(i * 37u + 11u);
+    for (size_t i = 0; i < sizeof filled; i++)
+        filled[i] = (uint8_t)(i * 13u + 5u);
+    append_path(&source, SF_WAL_PUT, "/docs/readme", "hello", 5, 1);
+    append_path(&source, SF_WAL_PUT, "/docs/big", big, sizeof big, 2);
+    append_path(&source, SF_WAL_DELETE, "/docs/readme", NULL, 0, 3);
+    append_path(&source, SF_WAL_PUT, "/projects/a", "A", 1, 4);
+    append_tag(&source, "/docs/big", "tag1", 5);
+    append_edge(&source, "/docs/big", "/projects/a", 6);
+
+    uint64_t through = 0;
+    assert(sf_sync_send_wal(&source, 1, collect, &inbox, &through));
+    assert(through == 6 && inbox.count == 8);
+    sf_sync_rx_init(&sync_rx);
+    unsigned ok = 0, incomplete = 0;
+    uint64_t seq = 0;
+    for (unsigned i = 0; i < inbox.count; i++) {
+        enum SfSyncResult result =
+            sf_sync_rx_apply(&sync_rx, &dest, &dest_index,
+                             inbox.items[i].bytes, inbox.items[i].len, &seq);
+        if (result == SF_SYNC_OK)
+            ok++;
+        else {
+            assert(result == SF_SYNC_INCOMPLETE);
+            incomplete++;
+        }
+    }
+    assert(ok == 6 && incomplete == 2 && seq == 6);
+    assert(dest.next_seq == 7 && dest_index.last_seq == 6);
+    const uint8_t *value = NULL;
+    size_t value_len = 0;
+    assert(sf_index_lookup(&dest_index, "/docs/big", &value, &value_len));
+    assert(value_len == sizeof big && !memcmp(value, big, sizeof big));
+    assert(sf_index_lookup(&dest_index, "/projects/a", &value, &value_len));
+    assert(value_len == 1 && value[0] == 'A');
+    assert(!sf_index_lookup(&dest_index, "/docs/readme", &value, &value_len));
+    SfIndexRef refs[4];
+    size_t count = 0;
+    assert(sf_index_tags(&dest_index, "/docs/big", refs, 4, &count) &&
+           count == 1 && refs[0].len == 4 &&
+           !memcmp(refs[0].bytes, "tag1", 4));
+    assert(sf_index_edges(&dest_index, "/docs/big", refs, 4, &count) &&
+           count == 1 && refs[0].len == 11 &&
+           !memcmp(refs[0].bytes, "/projects/a", 11));
+
+    unsigned duplicates = 0;
+    for (unsigned i = 0; i < inbox.count; i++) {
+        enum SfSyncResult result =
+            sf_sync_rx_apply(&sync_rx, &dest, &dest_index,
+                             inbox.items[i].bytes, inbox.items[i].len, &seq);
+        if (result == SF_SYNC_DUPLICATE)
+            duplicates++;
+        else
+            assert(result == SF_SYNC_INCOMPLETE);
+    }
+    assert(duplicates == 6 && dest.next_seq == 7 &&
+           dest_index.last_seq == 6);
+
+    append_path(&source, SF_WAL_PUT, "/gap/one", "1", 1, 7);
+    append_path(&source, SF_WAL_PUT, "/gap/two", "2", 1, 8);
+    assert(sf_sync_send_wal(&source, 8, collect, &second_inbox, &through));
+    assert(through == 8 && second_inbox.count == 1);
+    assert(sf_sync_rx_apply(&sync_rx, &dest, &dest_index,
+                           second_inbox.items[0].bytes,
+                           second_inbox.items[0].len, &seq) == SF_SYNC_GAP);
+    assert(seq == 8 && dest.next_seq == 7);
+    second_inbox.count = 0;
+    assert(sf_sync_send_wal(&source, 7, collect, &second_inbox, &through));
+    assert(through == 8 && second_inbox.count == 2);
+    assert(sf_sync_rx_apply(&sync_rx, &dest, &dest_index,
+                           second_inbox.items[0].bytes,
+                           second_inbox.items[0].len, &seq) == SF_SYNC_OK);
+    assert(seq == 7);
+    assert(sf_sync_rx_apply(&sync_rx, &dest, &dest_index,
+                           second_inbox.items[1].bytes,
+                           second_inbox.items[1].len, &seq) == SF_SYNC_OK);
+    assert(seq == 8 && dest.next_seq == 9);
+    assert(sf_sync_rx_apply(&sync_rx, &dest, &dest_index,
+                           second_inbox.items[0].bytes,
+                           second_inbox.items[0].len, &seq) ==
+           SF_SYNC_DUPLICATE);
+    assert(dest.next_seq == 9);
+
+    // Same seq from another legacy (v1) WAL: dedup is by dot, not payload.
+    char other_path[64];
+    fresh_file(other_path);
+    SfWal other;
+    assert(sf_wal_open(&other, other_path, true, true));
+    for (uint64_t i = 1; i <= 7; i++)
+        append_path(&other, SF_WAL_PUT, "/other", "o", 1, i);
+    static uint8_t record[SF_WAL_RECORD_MAX];
+    size_t record_len = 0;
+    assert(sf_wal_read(&other, 7, record, sizeof record, &record_len));
+    second_inbox.count = 0;
+    assert(sf_sync_send_record(7, record, record_len, collect, &second_inbox));
+    // Already verified seqs are never re-judged; the first unverified one is.
+    assert(sf_sync_rx_apply(&sync_rx, &dest, &dest_index,
+                           second_inbox.items[0].bytes,
+                           second_inbox.items[0].len, &seq) ==
+           SF_SYNC_DUPLICATE);
+    SfSyncRx behind;
+    sf_sync_rx_init(&behind);
+    behind.agreed = 6;
+    assert(sf_sync_rx_apply(&behind, &dest, &dest_index,
+                           second_inbox.items[0].bytes,
+                           second_inbox.items[0].len, &seq) ==
+           SF_SYNC_DUPLICATE); // same dot (legacy origin 0): already merged
+    // Past the verified prefix is a gap, even when seq == next_seq.
+    behind.agreed = 5;
+    assert(sf_sync_rx_apply(&behind, &dest, &dest_index,
+                           second_inbox.items[0].bytes,
+                           second_inbox.items[0].len, &seq) == SF_SYNC_GAP);
+    assert(dest.next_seq == 9);
+    assert(sf_wal_close(&other));
+    assert(unlink(other_path) == 0);
+
+    uint8_t control[SF_SYNC_RESEND_LEN];
+    size_t control_len = 0;
+    uint64_t requested = 0;
+    assert(sf_sync_encode_resend(7, control, sizeof control, &control_len) &&
+           control_len == SF_SYNC_RESEND_LEN);
+    assert(sf_sync_decode_resend(control, control_len, &requested) &&
+           requested == 7);
+    control[0] = 'X';
+    assert(!sf_sync_decode_resend(control, control_len, &requested));
+
+    append_path(&source, SF_WAL_PUT, "/frag/big", filled, sizeof filled, 9);
+    second_inbox.count = 0;
+    assert(sf_sync_send_wal(&source, 9, collect, &second_inbox, &through));
+    assert(through == 9 && second_inbox.count == 2);
+    assert(sf_sync_rx_apply(&sync_rx, &dest, &dest_index,
+                           second_inbox.items[1].bytes,
+                           second_inbox.items[1].len, &seq) ==
+           SF_SYNC_INVALID);
+    assert(sf_sync_rx_apply(&sync_rx, &dest, &dest_index,
+                           second_inbox.items[0].bytes,
+                           second_inbox.items[0].len, &seq) ==
+           SF_SYNC_INCOMPLETE);
+    assert(sf_sync_rx_apply(&sync_rx, &dest, &dest_index,
+                           second_inbox.items[1].bytes,
+                           second_inbox.items[1].len, &seq) == SF_SYNC_OK);
+    assert(seq == 9 && dest.next_seq == 10);
+    assert(sf_sync_rx_apply(&sync_rx, &dest, &dest_index,
+                           second_inbox.items[0].bytes,
+                           second_inbox.items[0].len, &seq) ==
+           SF_SYNC_INCOMPLETE);
+    assert(sf_sync_rx_apply(&sync_rx, &dest, &dest_index,
+                           second_inbox.items[1].bytes,
+                           second_inbox.items[1].len, &seq) ==
+           SF_SYNC_DUPLICATE);
+    assert(dest.next_seq == 10);
+    Fragment bad = second_inbox.items[0];
+    bad.bytes[0] = 'X';
+    assert(sf_sync_rx_apply(&sync_rx, &dest, &dest_index, bad.bytes,
+                            bad.len, &seq) == SF_SYNC_INVALID);
+    assert(dest.next_seq == 10);
+
+    assert(sf_wal_close(&source));
+    assert(sf_wal_close(&dest));
+    assert(unlink(source_path) == 0);
+    assert(unlink(dest_path) == 0);
+
+    fresh_file(source_path);
+    fresh_file(dest_path);
+    assert(sf_wal_open(&source, source_path, true, true));
+    assert(sf_wal_open(&dest, dest_path, true, true));
+    assert(sf_index_load(&dest_index, &dest));
+    append_path(&source, SF_WAL_PUT, "/x", "one", 3, 1);
+    append_path(&source, SF_WAL_PUT, "/big", filled, sizeof filled, 2);
+    append_path(&source, SF_WAL_DELETE, "/x", NULL, 0, 3);
+
+    WbConfig cfg = {42, 2500, 150000, 0, false, true};
+    static WireEndpoint wire;
+    assert(wb_init(&wire.tx, &wire.rx, cfg));
+    assert(sf_sync_send_wal(&source, 1, emit_wire, &wire, &through));
+    assert(through == 3 && wire.sent == 4);
+    sf_sync_rx_init(&sync_rx);
+    uint64_t now = 0;
+    unsigned played = 0, applied = 0;
+    while (played < wire.sent) {
+        now += 500;
+        assert(now < 1000000);
+        WbData out;
+        enum WbResult result = wb_play(&wire.rx, now, &out);
+        if (result == WB_WAIT)
+            continue;
+        assert(result == WB_PLAY && out.len > 0);
+        played++;
+        enum SfSyncResult sync =
+            sf_sync_rx_apply(&sync_rx, &dest, &dest_index, out.bytes,
+                             out.len, &seq);
+        assert(sync == SF_SYNC_INCOMPLETE || sync == SF_SYNC_OK);
+        if (sync == SF_SYNC_OK)
+            applied++;
+    }
+    assert(played == 4 && applied == 3 && dest.next_seq == 4);
+    assert(sf_index_lookup(&dest_index, "/big", &value, &value_len));
+    assert(value_len == sizeof filled && !memcmp(value, filled, sizeof filled));
+    assert(!sf_index_lookup(&dest_index, "/x", &value, &value_len));
+    assert(sf_wal_close(&source));
+    assert(sf_wal_close(&dest));
+    assert(unlink(source_path) == 0);
+    assert(unlink(dest_path) == 0);
+    test_multi_node_merge();
+    test_retire();
+    puts("sync tests passed");
+    return 0;
+}

@@ -1,0 +1,1174 @@
+#define _POSIX_C_SOURCE 200809L
+#define _XOPEN_SOURCE 700 // glibc < 2.12 shows pread/mkstemp only with XSI
+#include "auth.h"
+#include "index.h"
+#include "p9_server.h"
+#include "p9.h"
+#include "sync.h"
+#include "transport.h"
+
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <inttypes.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "monotime.h"
+
+// Peers of one daemon; override at build time (static memory ~600 KiB each).
+#ifndef SF_SYNC_PEERS_MAX
+#define SF_SYNC_PEERS_MAX 8
+#endif
+#ifndef SF_DAEMON_CLIENTS
+#define SF_DAEMON_CLIENTS 4
+#endif
+
+typedef struct {
+    struct sockaddr_storage addr;
+    socklen_t addr_len;
+    uint32_t session;
+} PeerOption;
+
+typedef struct {
+    const char *wal_path;
+    const char *socket_path;
+    int sync_port;
+    uint32_t session;
+    PeerOption peers[SF_SYNC_PEERS_MAX];
+    unsigned peer_count, peer_session_count;
+    bool wifi;
+    const char *key_path;
+    bool members;      // admin: list writers and exit
+    uint32_t retire;   // admin: retire this writer and exit
+} Options;
+
+typedef struct {
+    int fd;
+    bool used;
+    SfP9Session session;
+    uint8_t request[SF_P9_MAX_MSG];
+    uint8_t response[SF_P9_MAX_MSG];
+    size_t request_len, request_expected, response_len, response_sent;
+} DaemonClient;
+
+// One replication link: the peer's log is replayed in order over it.
+typedef struct {
+    struct sockaddr_storage addr;
+    socklen_t addr_len;
+    uint32_t session;
+    WbTx out_tx;
+    WbRx out_rx_unused;
+    WbTx in_tx_unused;
+    WbRx in_rx;
+    SfSyncRx rx;
+    SfAuth auth;
+    bool heard; // received gossip: the peer's node is in our membership
+    bool caught_up; // merged the peer's whole log at least once
+    uint8_t record[SF_WAL_RECORD_MAX];
+    uint64_t next_seq, active_seq, next_send;
+    size_t record_len;
+    uint16_t frag_index, frag_count;
+    bool active;
+    bool resend_pending;
+    uint64_t resend_seq, last_resend;
+} Link;
+
+// Latest snapshot (n = origin's own oseq, L = its lamport then) per node,
+// gossiped in heartbeats; drives tombstone GC (Wuu & Bernstein 1984).
+typedef struct {
+    uint32_t origin;
+    uint64_t n, lamport;
+} Member;
+
+typedef struct {
+    int listen_fd;
+    const char *socket_path;
+    SfWal wal;
+    SfIndex index;
+    bool sync_on;
+    int sync_fd;
+    Link links[SF_SYNC_PEERS_MAX];
+    unsigned link_count;
+    Member members[SF_INDEX_ORIGINS_MAX];
+    unsigned member_count;
+    uint64_t durable_seq; // WAL fsynced through here; peers see no more
+    bool auth_on;
+    uint32_t epoch;  // ours, bumped and persisted at every start
+    int epoch_fd;    // <wal>.epoch, fixed 22-byte lines rewritten in place
+    DaemonClient clients[SF_DAEMON_CLIENTS];
+} Daemon;
+
+static Daemon daemon_state;
+static volatile sig_atomic_t stop_flag;
+
+static void handle_signal(int signal_number)
+{
+    (void)signal_number;
+    stop_flag = 1;
+}
+
+static void install_signals(void)
+{
+    struct sigaction action;
+    memset(&action, 0, sizeof action);
+    action.sa_handler = handle_signal;
+    sigemptyset(&action.sa_mask);
+    sigaction(SIGINT, &action, NULL);
+    sigaction(SIGTERM, &action, NULL);
+    signal(SIGPIPE, SIG_IGN);
+}
+
+static uint64_t now_us(void)
+{
+    return wb_monotonic_ns() / 1000u;
+}
+
+static bool parse_u32(const char *text, uint32_t *value)
+{
+    if (!text || !*text || !value)
+        return false;
+    uint64_t result = 0;
+    for (; *text; text++) {
+        if (*text < '0' || *text > '9')
+            return false;
+        result = result * 10 + (uint64_t)(*text - '0');
+        if (result > UINT32_MAX)
+            return false;
+    }
+    *value = (uint32_t)result;
+    return true;
+}
+
+// HOST:PORT, [IPV6]:PORT or a hostname; resolved once at startup.
+static bool parse_peer(const char *text, PeerOption *peer)
+{
+    if (!text || !peer)
+        return false;
+    const char *colon = strrchr(text, ':');
+    if (!colon || colon == text || !colon[1] || strlen(colon + 1) > 5)
+        return false;
+    char host[256];
+    const char *start = text;
+    size_t host_len = (size_t)(colon - text);
+    if (text[0] == '[') {
+        if (host_len < 3 || colon[-1] != ']')
+            return false;
+        start++;
+        host_len -= 2;
+    }
+    if (host_len >= sizeof host)
+        return false;
+    memcpy(host, start, host_len);
+    host[host_len] = 0;
+    uint32_t port = 0;
+    if (!parse_u32(colon + 1, &port) || !port || port > 65535)
+        return false;
+    struct addrinfo hints, *found = NULL;
+    memset(&hints, 0, sizeof hints);
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_DGRAM;
+    hints.ai_flags = AI_NUMERICSERV;
+    if (getaddrinfo(host, colon + 1, &hints, &found) || !found)
+        return false;
+    bool ok = found->ai_addrlen <= sizeof peer->addr;
+    if (ok) {
+        memcpy(&peer->addr, found->ai_addr, found->ai_addrlen);
+        peer->addr_len = (socklen_t)found->ai_addrlen;
+    }
+    freeaddrinfo(found);
+    return ok;
+}
+
+static bool same_peer(const struct sockaddr_storage *a,
+                      const struct sockaddr_storage *b)
+{
+    if (a->ss_family != b->ss_family)
+        return false;
+    // Copies, not pointer casts: reading storage as sockaddr_in breaks aliasing.
+    if (a->ss_family == AF_INET) {
+        struct sockaddr_in x, y;
+        memcpy(&x, a, sizeof x);
+        memcpy(&y, b, sizeof y);
+        return x.sin_port == y.sin_port &&
+               x.sin_addr.s_addr == y.sin_addr.s_addr;
+    }
+    if (a->ss_family == AF_INET6) {
+        struct sockaddr_in6 x, y;
+        memcpy(&x, a, sizeof x);
+        memcpy(&y, b, sizeof y);
+        return x.sin6_port == y.sin6_port &&
+               !memcmp(&x.sin6_addr, &y.sin6_addr, sizeof x.sin6_addr);
+    }
+    return false;
+}
+
+static bool option_value(int argc, char **argv, int *index,
+                         const char **value)
+{
+    if (*index + 1 >= argc)
+        return false;
+    *value = argv[++(*index)];
+    return true;
+}
+
+static bool parse_options(int argc, char **argv, Options *options)
+{
+    memset(options, 0, sizeof *options);
+    for (int i = 1; i < argc; i++) {
+        const char *value = NULL;
+        if (!strcmp(argv[i], "--help")) {
+            puts("usage: semfsd --wal PATH --socket PATH [--wifi] "
+                 "[--sync-port PORT --sync-session ID "
+                 "(--sync-peer HOST:PORT|[IPV6]:PORT --sync-peer-session ID)... "
+                 "[--sync-key FILE]]\n"
+                 "       semfsd --wal PATH --members\n"
+                 "       semfsd --wal PATH --retire ORIGIN   (daemon stopped)");
+            exit(0);
+        } else if (!strcmp(argv[i], "--wal")) {
+            if (!option_value(argc, argv, &i, &options->wal_path))
+                return false;
+        } else if (!strcmp(argv[i], "--socket")) {
+            if (!option_value(argc, argv, &i, &options->socket_path))
+                return false;
+        } else if (!strcmp(argv[i], "--members")) {
+            options->members = true;
+        } else if (!strcmp(argv[i], "--retire")) {
+            if (!option_value(argc, argv, &i, &value) ||
+                !parse_u32(value, &options->retire) || !options->retire)
+                return false;
+        } else if (!strcmp(argv[i], "--wifi")) {
+            options->wifi = true;
+        } else if (!strcmp(argv[i], "--sync-port")) {
+            uint32_t port = 0;
+            if (!option_value(argc, argv, &i, &value) ||
+                !parse_u32(value, &port) || !port || port > 65535)
+                return false;
+            options->sync_port = (int)port;
+        } else if (!strcmp(argv[i], "--sync-peer")) {
+            if (options->peer_count == SF_SYNC_PEERS_MAX ||
+                !option_value(argc, argv, &i, &value) ||
+                !parse_peer(value, &options->peers[options->peer_count++]))
+                return false;
+        } else if (!strcmp(argv[i], "--sync-key")) {
+            if (!option_value(argc, argv, &i, &options->key_path))
+                return false;
+        } else if (!strcmp(argv[i], "--sync-session")) {
+            if (!option_value(argc, argv, &i, &value) ||
+                !parse_u32(value, &options->session) || !options->session)
+                return false;
+        } else if (!strcmp(argv[i], "--sync-peer-session")) {
+            if (options->peer_session_count == SF_SYNC_PEERS_MAX)
+                return false;
+            uint32_t *id = &options->peers[options->peer_session_count].session;
+            if (!option_value(argc, argv, &i, &value) || !parse_u32(value, id) ||
+                !*id)
+                return false;
+            options->peer_session_count++;
+        } else {
+            return false;
+        }
+    }
+    if (options->members || options->retire)
+        return options->wal_path && !options->socket_path &&
+               !options->sync_port && !options->peer_count &&
+               !(options->members && options->retire);
+    if (!options->wal_path || !options->socket_path)
+        return false;
+    if (!options->sync_port)
+        return !options->session && !options->peer_count &&
+               !options->peer_session_count && !options->key_path;
+    // Peers pair with sessions in order; one socket, so one address family.
+    if (!options->session || !options->peer_count ||
+        options->peer_count != options->peer_session_count)
+        return false;
+    for (unsigned i = 0; i < options->peer_count; i++) {
+        const PeerOption *peer = &options->peers[i];
+        if (peer->session == options->session ||
+            peer->addr.ss_family != options->peers[0].addr.ss_family)
+            return false;
+        for (unsigned j = 0; j < i; j++)
+            if (options->peers[j].session == peer->session)
+                return false;
+    }
+    return true;
+}
+
+static bool set_nonblocking(int fd)
+{
+    int flags = fcntl(fd, F_GETFL, 0);
+    return flags >= 0 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
+}
+
+static bool send_udp(Daemon *daemon, Link *link, const WbPacket *packet)
+{
+    uint8_t sealed[WB_MTU + SF_AUTH_OVERHEAD];
+    const uint8_t *bytes = packet->bytes;
+    size_t len = packet->len;
+    if (daemon->auth_on) {
+        if (!sf_auth_seal(&link->auth, packet->bytes, packet->len, sealed,
+                          sizeof sealed, &len))
+            return false;
+        bytes = sealed;
+    }
+    ssize_t sent;
+    do {
+        sent = sendto(daemon->sync_fd, bytes, len, 0,
+                      (const struct sockaddr *)&link->addr, link->addr_len);
+    } while (sent < 0 && errno == EINTR);
+    return sent == (ssize_t)len;
+}
+
+// Raw key bytes; owner-only like ssh keys, so a readable key fails closed.
+static bool load_key(const char *path, uint8_t *key, size_t capacity,
+                     size_t *len)
+{
+    int fd = open(path, O_RDONLY);
+    if (fd < 0)
+        return false;
+    struct stat st;
+    bool ok = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+              !(st.st_mode & 077);
+    ssize_t got = ok ? read(fd, key, capacity) : -1;
+    close(fd);
+    if (!ok)
+        fprintf(stderr, "semfsd: sync key must be a regular file, mode 0600\n");
+    else if (got < SF_AUTH_KEY_MIN)
+        fprintf(stderr, "semfsd: sync key needs >= %d bytes\n",
+                SF_AUTH_KEY_MIN);
+    if (got < SF_AUTH_KEY_MIN)
+        return false;
+    *len = (size_t)got;
+    return true;
+}
+
+// 22-byte lines "%010u %010u\n": line 0 is our epoch (second field: the
+// single-peer epoch of older files), then one "session epoch" per peer.
+enum { EPOCH_LINE = 22 };
+
+static bool save_epochs(Daemon *daemon)
+{
+    char text[EPOCH_LINE * (SF_SYNC_PEERS_MAX + 1) + 1];
+    size_t len = 0;
+    for (unsigned i = 0; i <= daemon->link_count; i++) {
+        uint32_t a = i ? daemon->links[i - 1].session : daemon->epoch;
+        uint32_t b = i ? daemon->links[i - 1].auth.peer_epoch : 0;
+        int n = snprintf(text + len, sizeof text - len,
+                         "%010" PRIu32 " %010" PRIu32 "\n", a, b);
+        if (n != EPOCH_LINE)
+            return false;
+        len += EPOCH_LINE;
+    }
+    // Truncate: stale lines from a run with more peers must not be read back.
+    return pwrite(daemon->epoch_fd, text, len, 0) == (ssize_t)len &&
+           ftruncate(daemon->epoch_fd, (off_t)len) == 0 &&
+           sf_wal_durable(daemon->epoch_fd);
+}
+
+// The epoch must never repeat under one key (it is half the nonce), so it is
+// bumped and made durable before any packet is sent.
+static bool open_auth(Daemon *daemon, const Options *options)
+{
+    uint8_t key[256];
+    size_t key_len = 0;
+    char path[4096];
+    int path_len = snprintf(path, sizeof path, "%s.epoch", options->wal_path);
+    if (path_len < 0 || (size_t)path_len >= sizeof path ||
+        !load_key(options->key_path, key, sizeof key, &key_len))
+        return false;
+    daemon->epoch_fd = open(path, O_RDWR | O_CREAT, 0600);
+    if (daemon->epoch_fd < 0)
+        return false;
+    char text[EPOCH_LINE * (SF_SYNC_PEERS_MAX + 1) + 1] = {0};
+    ssize_t got = pread(daemon->epoch_fd, text, sizeof text - 1, 0);
+    uint32_t own = 0, legacy = 0, peer_epoch[SF_SYNC_PEERS_MAX] = {0};
+    bool ok = got >= 0 && got % EPOCH_LINE == 0 &&
+              (!got || sscanf(text, "%" SCNu32 " %" SCNu32, &own, &legacy) == 2);
+    for (ssize_t at = EPOCH_LINE; ok && at < got; at += EPOCH_LINE) {
+        uint32_t session = 0, epoch = 0;
+        ok = sscanf(text + at, "%" SCNu32 " %" SCNu32, &session, &epoch) == 2;
+        for (unsigned i = 0; ok && i < options->peer_count; i++)
+            if (options->peers[i].session == session && epoch > peer_epoch[i])
+                peer_epoch[i] = epoch; // highest wins: epochs never go back
+    }
+    if (got == EPOCH_LINE && options->peer_count == 1)
+        peer_epoch[0] = legacy; // file from the single-peer daemon
+    ok = ok && own < UINT32_MAX;
+    daemon->epoch = own + 1;
+    for (unsigned i = 0; ok && i < options->peer_count; i++)
+        ok = sf_auth_init(&daemon->links[i].auth, key, key_len,
+                          options->session, options->peers[i].session,
+                          daemon->epoch, peer_epoch[i]);
+    daemon->link_count = options->peer_count; // save_epochs walks the links
+    for (unsigned i = 0; ok && i < options->peer_count; i++)
+        daemon->links[i].session = options->peers[i].session;
+    ok = ok && save_epochs(daemon) && (got || sf_wal_sync_dir(path));
+    for (volatile uint8_t *byte = key; byte < key + sizeof key; byte++)
+        *byte = 0; // volatile: a plain memset of a dead buffer may be dropped
+    if (!ok) {
+        fprintf(stderr, "semfsd: cannot use epoch file %s\n", path);
+        close(daemon->epoch_fd);
+        daemon->epoch_fd = -1;
+        return false;
+    }
+    daemon->auth_on = true;
+    return true;
+}
+
+static bool open_sync(Daemon *daemon, const Options *options)
+{
+    if (options->key_path && !open_auth(daemon, options))
+        return false;
+    if (!options->key_path)
+        fprintf(stderr, "semfsd: warning: sync traffic is not authenticated "
+                        "or encrypted (use --sync-key)\n");
+    int family = options->peers[0].addr.ss_family;
+    int fd = socket(family, SOCK_DGRAM, 0);
+    if (fd < 0)
+        return false;
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    struct sockaddr_storage local;
+    socklen_t local_len;
+    memset(&local, 0, sizeof local);
+    if (family == AF_INET6) {
+        struct sockaddr_in6 v6;
+        memset(&v6, 0, sizeof v6);
+        v6.sin6_family = AF_INET6;
+        v6.sin6_port = htons((uint16_t)options->sync_port);
+        v6.sin6_addr = in6addr_any;
+        memcpy(&local, &v6, sizeof v6);
+        local_len = sizeof v6;
+    } else {
+        struct sockaddr_in v4;
+        memset(&v4, 0, sizeof v4);
+        v4.sin_family = AF_INET;
+        v4.sin_port = htons((uint16_t)options->sync_port);
+        v4.sin_addr.s_addr = htonl(INADDR_ANY);
+        memcpy(&local, &v4, sizeof v4);
+        local_len = sizeof v4;
+    }
+    if (bind(fd, (const struct sockaddr *)&local, local_len) < 0 ||
+        !set_nonblocking(fd)) {
+        close(fd);
+        return false;
+    }
+    uint64_t now = now_us();
+    for (unsigned i = 0; i < options->peer_count; i++) {
+        Link *link = &daemon->links[i];
+        const PeerOption *peer = &options->peers[i];
+        WbConfig out = {options->session, 2500, 150000, 4, options->wifi, true};
+        WbConfig in = {peer->session, 2500, 150000, 4, options->wifi, true};
+        if (!wb_init(&link->out_tx, &link->out_rx_unused, out) ||
+            !wb_init(&link->in_tx_unused, &link->in_rx, in)) {
+            close(fd);
+            return false;
+        }
+        link->addr = peer->addr;
+        link->addr_len = peer->addr_len;
+        link->session = peer->session;
+        link->next_seq = 1;
+        link->next_send = now;
+        sf_sync_rx_init(&link->rx);
+    }
+    daemon->link_count = options->peer_count;
+    daemon->sync_fd = fd;
+    daemon->sync_on = true;
+    return true;
+}
+
+static bool daemon_init(Daemon *daemon, const Options *options)
+{
+    memset(daemon, 0, sizeof *daemon);
+    for (unsigned i = 0; i < SF_DAEMON_CLIENTS; i++)
+        daemon->clients[i].fd = -1;
+    daemon->sync_fd = -1;
+    daemon->listen_fd = -1;
+    daemon->epoch_fd = -1;
+    if (!sf_wal_open(&daemon->wal, options->wal_path, true, true))
+        return false;
+    bool fresh = daemon->wal.next_seq == 1;
+    if (!sf_index_load(&daemon->index, &daemon->wal)) {
+        sf_wal_close(&daemon->wal);
+        return false;
+    }
+    if (options->sync_port) {
+        // Announce our origin from the first heartbeat; a node with no
+        // history writes only after catching up, so its stamps are never
+        // below a horizon its peers already collected at.
+        daemon->index.gc_candidate = 0;
+        daemon->index.frozen = fresh;
+        if (!sf_index_ensure_self(&daemon->index, &daemon->wal) ||
+            !open_sync(daemon, options)) {
+            if (daemon->epoch_fd >= 0)
+                close(daemon->epoch_fd);
+            sf_wal_close(&daemon->wal);
+            return false;
+        }
+        daemon->durable_seq = daemon->wal.next_seq - 1;
+    }
+    daemon->listen_fd = sf_p9_listen(options->socket_path);
+    if (daemon->listen_fd < 0 || !set_nonblocking(daemon->listen_fd)) {
+        if (daemon->listen_fd >= 0) {
+            close(daemon->listen_fd);
+            unlink(options->socket_path);
+        }
+        if (daemon->sync_fd >= 0)
+            close(daemon->sync_fd);
+        if (daemon->epoch_fd >= 0)
+            close(daemon->epoch_fd);
+        daemon->sync_fd = daemon->epoch_fd = -1;
+        sf_wal_close(&daemon->wal);
+        return false;
+    }
+    daemon->socket_path = options->socket_path;
+    return true;
+}
+
+static void close_client(DaemonClient *client)
+{
+    if (client->used && client->fd >= 0)
+        close(client->fd);
+    client->fd = -1;
+    client->used = false;
+    client->request_len = client->request_expected = 0;
+    client->response_len = client->response_sent = 0;
+}
+
+static void daemon_stop(Daemon *daemon)
+{
+    for (unsigned i = 0; i < SF_DAEMON_CLIENTS; i++)
+        close_client(&daemon->clients[i]);
+    if (daemon->sync_fd >= 0)
+        close(daemon->sync_fd);
+    daemon->sync_fd = -1;
+    if (daemon->epoch_fd >= 0)
+        close(daemon->epoch_fd);
+    daemon->epoch_fd = -1;
+    // Session keys must not outlive the daemon in a core dump or swap; the
+    // volatile stores cannot be dropped as dead like a plain memset.
+    for (unsigned i = 0; i < SF_SYNC_PEERS_MAX; i++) {
+        volatile uint8_t *bytes = (volatile uint8_t *)&daemon->links[i].auth;
+        for (size_t j = 0; j < sizeof daemon->links[i].auth; j++)
+            bytes[j] = 0;
+    }
+    (void)sf_wal_sync(&daemon->wal);
+    if (daemon->listen_fd >= 0) {
+        close(daemon->listen_fd);
+        unlink(daemon->socket_path);
+    }
+    daemon->listen_fd = -1;
+    sf_wal_close(&daemon->wal);
+}
+
+static DaemonClient *free_client(Daemon *daemon)
+{
+    for (unsigned i = 0; i < SF_DAEMON_CLIENTS; i++)
+        if (!daemon->clients[i].used)
+            return &daemon->clients[i];
+    return NULL;
+}
+
+static void accept_clients(Daemon *daemon)
+{
+    while (true) {
+        DaemonClient *client = free_client(daemon);
+        if (!client)
+            return;
+        int fd = accept(daemon->listen_fd, NULL, NULL);
+        if (fd < 0) {
+            if (errno == EINTR)
+                continue;
+            return;
+        }
+#ifdef SO_NOSIGPIPE
+        int one = 1;
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+#endif
+        if (!set_nonblocking(fd) ||
+            !sf_p9_init(&client->session, &daemon->wal,
+                        &daemon->index)) {
+            close(fd);
+            continue;
+        }
+        client->fd = fd;
+        client->used = true;
+        client->request_len = client->request_expected = 0;
+        client->response_len = client->response_sent = 0;
+    }
+}
+
+static size_t message_size(const uint8_t *p)
+{
+    return (size_t)p[0] | (size_t)p[1] << 8 |
+           (size_t)p[2] << 16 | (size_t)p[3] << 24;
+}
+
+static bool client_process_frame(DaemonClient *client)
+{
+    if (client->request_len == 4) {
+        size_t size = message_size(client->request);
+        if (size < 7 || size > SF_P9_MAX_MSG ||
+            size > client->session.msize)
+            return false;
+        client->request_expected = size;
+    }
+    if (client->request_expected &&
+        client->request_len == client->request_expected) {
+        if (!sf_p9_handle(&client->session, client->request,
+                          client->request_expected, client->response,
+                          sizeof client->response, &client->response_len))
+            return false;
+        client->response_sent = 0;
+    }
+    return true;
+}
+
+static bool client_read(DaemonClient *client)
+{
+    while (client->response_len == client->response_sent) {
+        size_t want;
+        if (client->request_len < 4) {
+            want = 4 - client->request_len;
+        } else {
+            if (!client->request_expected &&
+                !client_process_frame(client))
+                return false;
+            if (!client->request_expected ||
+                client->request_len >= client->request_expected)
+                break;
+            want = client->request_expected - client->request_len;
+        }
+        ssize_t got = recv(client->fd, client->request + client->request_len,
+                           want, 0);
+        if (got < 0 && errno == EINTR)
+            continue;
+        if (got < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+            return true;
+        if (got <= 0)
+            return false;
+        client->request_len += (size_t)got;
+        if (!client_process_frame(client))
+            return false;
+        if (client->request_len == client->request_expected &&
+            client->request_expected) {
+            client->request_len = 0;
+            client->request_expected = 0;
+            return true;
+        }
+    }
+    return true;
+}
+
+static bool client_write(DaemonClient *client)
+{
+    while (client->response_sent < client->response_len) {
+        ssize_t sent;
+#ifdef MSG_NOSIGNAL
+        sent = send(client->fd, client->response + client->response_sent,
+                    client->response_len - client->response_sent,
+                    MSG_NOSIGNAL);
+#else
+        sent = send(client->fd, client->response + client->response_sent,
+                    client->response_len - client->response_sent, 0);
+#endif
+        if (sent < 0 && errno == EINTR)
+            continue;
+        if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+            return true;
+        if (sent <= 0)
+            return false;
+        client->response_sent += (size_t)sent;
+    }
+    client->response_len = 0;
+    client->response_sent = 0;
+    client->request_len = 0;
+    client->request_expected = 0;
+    return true;
+}
+
+// Heartbeat: 'S' 'H' tip[8] count[1] then count x (origin[4] n[8] lamport[8]).
+// Older peers send 2 or 10 bytes (no gossip); both are still accepted.
+enum { SF_GOSSIP_HEAD = 11, SF_GOSSIP_ENTRY = 20 };
+_Static_assert(SF_GOSSIP_HEAD + (SF_INDEX_ORIGINS_MAX + 1) * SF_GOSSIP_ENTRY <=
+                   SF_SYNC_HEADER + SF_SYNC_CHUNK,
+               "gossip must fit one heartbeat payload");
+
+static void put_be(uint8_t *p, uint64_t value, unsigned bytes)
+{
+    for (unsigned i = 0; i < bytes; i++)
+        p[i] = (uint8_t)(value >> (8 * (bytes - 1 - i)));
+}
+
+static uint64_t get_be(const uint8_t *p, unsigned bytes)
+{
+    uint64_t value = 0;
+    for (unsigned i = 0; i < bytes; i++)
+        value = value << 8 | p[i];
+    return value;
+}
+
+static size_t encode_heartbeat(const Daemon *daemon, uint8_t *payload)
+{
+    payload[0] = 'S';
+    payload[1] = 'H';
+    put_be(payload + 2, daemon->wal.next_seq, 8);
+    size_t len = SF_GOSSIP_HEAD;
+    unsigned count = 0;
+    const SfIndex *index = &daemon->index;
+    // Our own snapshot is exact: every later write of ours is stamped above it.
+    if (index->self) {
+        put_be(payload + len, index->self, 4);
+        put_be(payload + len + 4, sf_index_vv(index, index->self), 8);
+        put_be(payload + len + 12, index->lamport, 8);
+        len += SF_GOSSIP_ENTRY;
+        count++;
+    }
+    for (unsigned i = 0; i < daemon->member_count; i++) {
+        const Member *m = &daemon->members[i];
+        put_be(payload + len, m->origin, 4);
+        put_be(payload + len + 4, m->n, 8);
+        put_be(payload + len + 12, m->lamport, 8);
+        len += SF_GOSSIP_ENTRY;
+        count++;
+    }
+    payload[10] = (uint8_t)count;
+    return len;
+}
+
+// H = min over known nodes of a snapshot lamport whose writes we all hold:
+// no write still in flight can be stamped <= H, so a tombstone <= H can no
+// longer lose to anything (Wuu & Bernstein 1984 matrix-clock stability).
+static void update_horizon(Daemon *daemon)
+{
+    SfIndex *index = &daemon->index;
+    uint64_t horizon = index->lamport;
+    for (unsigned i = 0; i < daemon->link_count; i++)
+        if (!daemon->links[i].heard)
+            horizon = 0;
+    for (unsigned i = 0; i < daemon->member_count; i++) {
+        const Member *m = &daemon->members[i];
+        if (sf_index_retired(index, m->origin, NULL))
+            continue; // checked below: it writes nothing past its cut
+        uint64_t bound = sf_index_vv(index, m->origin) >= m->n ? m->lamport : 0;
+        if (bound < horizon)
+            horizon = bound;
+    }
+    for (uint32_t i = 0; i < index->origin_count; i++) {
+        uint32_t origin = index->origins[i];
+        uint64_t last = 0;
+        if (sf_index_retired(index, origin, &last)) {
+            if (index->vv[i] < last)
+                horizon = 0; // its last writes are still on the way
+            continue;
+        }
+        bool known = !origin || origin == index->self;
+        for (unsigned j = 0; !known && j < daemon->member_count; j++)
+            known = daemon->members[j].origin == origin;
+        if (!known)
+            horizon = 0; // a writer we never heard from may still be behind
+    }
+    index->gc_candidate = horizon;
+}
+
+static void merge_gossip(Daemon *daemon, Link *link, const uint8_t *p,
+                         size_t len)
+{
+    if (len < SF_GOSSIP_HEAD ||
+        len != SF_GOSSIP_HEAD + (size_t)p[10] * SF_GOSSIP_ENTRY)
+        return;
+    for (size_t at = SF_GOSSIP_HEAD; at < len; at += SF_GOSSIP_ENTRY) {
+        uint32_t origin = (uint32_t)get_be(p + at, 4);
+        uint64_t n = get_be(p + at + 4, 8), lamport = get_be(p + at + 12, 8);
+        if (!origin || origin == daemon->index.self)
+            continue;
+        Member *m = NULL;
+        for (unsigned i = 0; !m && i < daemon->member_count; i++)
+            if (daemon->members[i].origin == origin)
+                m = &daemon->members[i];
+        if (!m) {
+            if (daemon->member_count == SF_INDEX_ORIGINS_MAX)
+                continue; // horizon stays 0 for writers we cannot track
+            m = &daemon->members[daemon->member_count++];
+            *m = (Member){origin, n, lamport};
+        } else if (n > m->n || (n == m->n && lamport > m->lamport)) {
+            m->n = n; // snapshots only grow: keep the newest
+            m->lamport = lamport;
+        }
+    }
+    link->heard = true;
+    update_horizon(daemon);
+}
+
+// Nothing reaches a peer before it is on disk: a crash must never take back
+// a dot or a lamport value a peer has already seen.
+static bool make_durable(Daemon *daemon)
+{
+    uint64_t last = daemon->wal.next_seq - 1;
+    if (last <= daemon->durable_seq)
+        return true;
+    if (!sf_wal_sync(&daemon->wal))
+        return false;
+    daemon->durable_seq = last;
+    return true;
+}
+
+// wirebus seq is a non-wrapping u32: at 400 packets/s it runs out after ~124
+// days. Start a fresh stream then; the peer reopens after 1 s and resends.
+static bool link_send(Link *link, uint64_t now, const uint8_t *payload,
+                      size_t len, WbPacket *data, WbPacket *parity)
+{
+    if (wb_send(&link->out_tx, now, payload, len, data, parity))
+        return true;
+    if (link->out_tx.last == UINT32_MAX)
+        wb_init(&link->out_tx, &link->out_rx_unused, link->out_tx.cfg);
+    return false;
+}
+
+static void tx_step(Daemon *daemon, Link *link, uint64_t now)
+{
+    link->next_send += 2500;
+    if (link->next_send <= now)
+        link->next_send = now + 2500;
+    uint8_t payload[SF_SYNC_HEADER + SF_SYNC_CHUNK];
+    size_t payload_len = 0;
+    if (link->resend_pending && now >= link->last_resend + 20000) {
+        if (sf_sync_encode_resend(link->resend_seq, payload, sizeof payload,
+                                  &payload_len)) {
+            WbPacket data, parity;
+            if (!link_send(link, now, payload, payload_len, &data, &parity))
+                return;
+            if (!send_udp(daemon, link, &data) ||
+                (parity.len && !send_udp(daemon, link, &parity)))
+                return;
+            link->last_resend = now;
+            link->resend_pending = false;
+            return;
+        }
+    }
+    if (!make_durable(daemon))
+        return;
+    if (!link->active) {
+        size_t len = 0;
+        if (sf_wal_read(&daemon->wal, link->next_seq, link->record,
+                        sizeof link->record, &len)) {
+            uint64_t seq = 0;
+            if (sf_wal_parse_record(link->record, len, NULL, &seq, NULL, NULL,
+                                    NULL, NULL) &&
+                seq == link->next_seq) {
+                link->active = true;
+                link->active_seq = seq;
+                link->record_len = len;
+                link->frag_count =
+                    (uint16_t)((len + SF_SYNC_CHUNK - 1) / SF_SYNC_CHUNK);
+                link->frag_index = 0;
+            }
+        }
+    }
+    if (link->active) {
+        if (!sf_sync_pack_fragment(link->active_seq, link->record,
+                                   link->record_len, link->frag_index, payload,
+                                   sizeof payload, &payload_len)) {
+            link->active = false;
+            return;
+        }
+    } else {
+        // Idle: our WAL tip (a peer that lost our last record asks again)
+        // plus membership gossip.
+        payload_len = encode_heartbeat(daemon, payload);
+    }
+    WbPacket data, parity;
+    if (!link_send(link, now, payload, payload_len, &data, &parity))
+        return;
+    if (!send_udp(daemon, link, &data) ||
+        (parity.len && !send_udp(daemon, link, &parity)))
+        return;
+    if (link->active) {
+        link->frag_index++;
+        if (link->frag_index == link->frag_count) {
+            link->active = false;
+            if (link->next_seq < UINT64_MAX)
+                link->next_seq++;
+        }
+    }
+}
+
+static void request_resend(Link *link)
+{
+    // Resume right after the peer's last record merged here.
+    link->resend_seq = link->rx.agreed + 1;
+    link->resend_pending = true;
+}
+
+static void sync_rx_play(Daemon *daemon, Link *link, uint64_t now)
+{
+    WbData data;
+    while (true) {
+        enum WbResult result = wb_play(&link->in_rx, now, &data);
+        if (result == WB_CLOSED) {
+            // wirebus closes a stream for good after 1 s of peer silence
+            // (pause, outage); reopen it and catch up from what we merged.
+            if (wb_init(&link->in_tx_unused, &link->in_rx,
+                        link->in_tx_unused.cfg))
+                request_resend(link);
+            break;
+        }
+        if (result == WB_WAIT)
+            break;
+        if (result == WB_GAP) {
+            request_resend(link);
+            continue;
+        }
+        if ((data.len == 2 || data.len >= 10) && data.bytes[0] == 'S' &&
+            data.bytes[1] == 'H') {
+            uint64_t tip = data.len >= 10 ? get_be(data.bytes + 2, 8) : 0;
+            // Peer is idle with records we have not merged: something was
+            // lost; tx_step rate-limits the request.
+            if (tip > link->rx.agreed + 1)
+                request_resend(link);
+            else
+                link->caught_up = true;
+            merge_gossip(daemon, link, data.bytes, data.len);
+            // A fresh node writes once caught up with every peer: its stamps
+            // then exceed any tombstone horizon those peers relied on.
+            bool all = daemon->index.frozen;
+            for (unsigned i = 0; all && i < daemon->link_count; i++)
+                all = daemon->links[i].caught_up;
+            if (all)
+                daemon->index.frozen = false;
+            continue;
+        }
+        uint64_t requested = 0;
+        if (sf_sync_decode_resend(data.bytes, data.len, &requested)) {
+            if (requested <= daemon->wal.next_seq) {
+                link->next_seq = requested;
+                link->active = false;
+            }
+            continue;
+        }
+        uint64_t seq = 0;
+        enum SfSyncResult applied = sf_sync_rx_apply(
+            &link->rx, &daemon->wal, &daemon->index, data.bytes, data.len,
+            &seq);
+        if (applied == SF_SYNC_GAP)
+            request_resend(link);
+        else if (applied == SF_SYNC_INVALID && seq)
+            fprintf(stderr, "semfsd: rejected record %" PRIu64
+                            " from peer session %" PRIu32 "\n",
+                    seq, link->session);
+        if (applied == SF_SYNC_OK) {
+            update_horizon(daemon);
+            static bool told;
+            if (!told && sf_index_retired(&daemon->index, daemon->index.self,
+                                          NULL)) {
+                told = true; // local writes now fail; rejoin with a new WAL
+                fprintf(stderr, "semfsd: this node was retired by a peer; "
+                                "local writes are refused\n");
+            }
+        }
+    }
+}
+
+static void sync_service(Daemon *daemon)
+{
+    if (!daemon->sync_on)
+        return;
+    uint64_t now = now_us();
+    for (unsigned i = 0; i < daemon->link_count; i++) {
+        Link *link = &daemon->links[i];
+        if (now >= link->next_send)
+            tx_step(daemon, link, now);
+        WbPacket packet;
+        while (wb_retry(&link->out_tx, now, &packet)) {
+            if (!send_udp(daemon, link, &packet))
+                break;
+        }
+        sync_rx_play(daemon, link, now);
+        while (wb_sack(&link->in_rx, now, &packet)) {
+            if (!send_udp(daemon, link, &packet))
+                break;
+        }
+    }
+}
+
+static void handle_udp(Daemon *daemon)
+{
+    while (true) {
+        uint8_t buffer[WB_MTU + SF_AUTH_OVERHEAD + 1];
+        struct sockaddr_storage source;
+        socklen_t source_len = sizeof source;
+        ssize_t got = recvfrom(daemon->sync_fd, buffer, sizeof buffer, 0,
+                               (struct sockaddr *)&source, &source_len);
+        if (got < 0 && errno == EINTR)
+            continue;
+        if (got < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+            return;
+        if (got < 0)
+            return;
+        Link *link = NULL;
+        for (unsigned i = 0; !link && i < daemon->link_count; i++)
+            if (same_peer(&source, &daemon->links[i].addr))
+                link = &daemon->links[i];
+        if (!link)
+            continue;
+        size_t len = (size_t)got;
+        bool advanced = false;
+        // Forged, corrupted or replayed packets are dropped like losses.
+        if (daemon->auth_on &&
+            !sf_auth_open(&link->auth, buffer, len, buffer, sizeof buffer,
+                          &len, &advanced))
+            continue;
+        if (advanced && !save_epochs(daemon))
+            fprintf(stderr, "semfsd: cannot persist peer epoch\n");
+        got = (ssize_t)len;
+        if (got < 4)
+            continue;
+        uint64_t now = now_us();
+        if (buffer[3] == WB_SACK)
+            (void)wb_ack(&link->out_tx, now, buffer, (size_t)got);
+        else
+            (void)wb_receive(&link->in_rx, now, buffer, (size_t)got);
+    }
+}
+
+static void run_daemon(Daemon *daemon)
+{
+    while (!stop_flag) {
+        sync_service(daemon);
+        struct pollfd fds[SF_DAEMON_CLIENTS + 2];
+        int kinds[SF_DAEMON_CLIENTS + 2];
+        int clients[SF_DAEMON_CLIENTS + 2];
+        nfds_t count = 0;
+        if (free_client(daemon)) {
+            fds[count] = (struct pollfd){daemon->listen_fd, POLLIN, 0};
+            kinds[count] = 0;
+            clients[count] = -1;
+            count++;
+        }
+        if (daemon->sync_on) {
+            fds[count] = (struct pollfd){daemon->sync_fd, POLLIN, 0};
+            kinds[count] = 1;
+            clients[count] = -1;
+            count++;
+        }
+        for (unsigned i = 0; i < SF_DAEMON_CLIENTS; i++) {
+            DaemonClient *client = &daemon->clients[i];
+            if (!client->used)
+                continue;
+            short events = client->response_sent < client->response_len
+                               ? POLLOUT
+                               : POLLIN;
+            fds[count] = (struct pollfd){client->fd, events, 0};
+            kinds[count] = 2;
+            clients[count] = (int)i;
+            count++;
+        }
+        int timeout = daemon->sync_on ? 1 : 50;
+        int ready = poll(fds, count, timeout);
+        if (ready < 0) {
+            if (errno == EINTR)
+                continue;
+            break;
+        }
+        for (nfds_t i = 0; i < count; i++) {
+            if (!fds[i].revents)
+                continue;
+            if (kinds[i] == 0) {
+                if (fds[i].revents & POLLIN)
+                    accept_clients(daemon);
+            } else if (kinds[i] == 1) {
+                if (fds[i].revents & POLLIN)
+                    handle_udp(daemon);
+            } else {
+                DaemonClient *client = &daemon->clients[clients[i]];
+                if (!client->used)
+                    continue;
+                short revents = fds[i].revents;
+                if ((revents & (POLLERR | POLLNVAL)) ||
+                    ((revents & POLLHUP) && !(revents & POLLIN))) {
+                    close_client(client);
+                } else if (revents & POLLIN) {
+                    if (!client_read(client))
+                        close_client(client);
+                    else if (client->response_len &&
+                             !client_write(client))
+                        close_client(client);
+                } else if (revents & POLLOUT) {
+                    if (!client_write(client))
+                        close_client(client);
+                }
+            }
+        }
+    }
+}
+
+// Offline membership admin on a WAL the daemon is not holding (WAL lock).
+static int admin(const Options *options)
+{
+    SfWal *wal = &daemon_state.wal;
+    SfIndex *index = &daemon_state.index;
+    if (!sf_wal_open(wal, options->wal_path, false, true) ||
+        !sf_index_load(index, wal)) {
+        fprintf(stderr, "semfsd: cannot open %s (in use or corrupt)\n",
+                options->wal_path);
+        return 1;
+    }
+    int status = 0;
+    if (options->retire) {
+        uint64_t last = 0;
+        if (sf_index_retire(index, wal, options->retire, NULL) &&
+            sf_index_retired(index, options->retire, &last)) {
+            printf("retired %" PRIu32 " after oseq %" PRIu64
+                   "; restart semfsd to replicate\n",
+                   options->retire, last);
+        } else {
+            fprintf(stderr, "semfsd: cannot retire %" PRIu32
+                            " (unknown origin, this node, or retired node)\n",
+                    options->retire);
+            status = 1;
+        }
+    } else {
+        printf("%-10s %-12s %s\n", "origin", "writes", "state");
+        for (uint32_t i = 0; i < index->origin_count; i++) {
+            uint32_t origin = index->origins[i];
+            uint64_t last = 0;
+            bool gone = sf_index_retired(index, origin, &last);
+            printf("%-10" PRIu32 " %-12" PRIu64 " %s", origin, index->vv[i],
+                   origin == index->self ? "self" : gone ? "retired" : "active");
+            if (gone)
+                printf(" (cut at %" PRIu64 ")", last);
+            putchar('\n');
+        }
+    }
+    return sf_wal_close(wal) ? status : 1;
+}
+
+int main(int argc, char **argv)
+{
+    Options options;
+    if (!parse_options(argc, argv, &options)) {
+        fprintf(stderr, "invalid arguments; use --help\n");
+        return 2;
+    }
+    if (options.members || options.retire)
+        return admin(&options);
+    if (!daemon_init(&daemon_state, &options)) {
+        fprintf(stderr, "semfsd: init failed\n");
+        return 1;
+    }
+    install_signals();
+    run_daemon(&daemon_state);
+    daemon_stop(&daemon_state);
+    return 0;
+}

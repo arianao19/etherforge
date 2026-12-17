@@ -1,0 +1,266 @@
+#define _POSIX_C_SOURCE 200809L
+#define _XOPEN_SOURCE 700 // glibc < 2.12 shows pread/mkstemp only with XSI
+#include "wal.h"
+
+#undef NDEBUG // checks have side effects: never compile them out
+#include <assert.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+typedef struct {
+    unsigned count;
+    unsigned op[16];
+    uint64_t seq[16];
+    char key[16][64];
+    unsigned key_len[16];
+    uint8_t value[16][64];
+    unsigned value_len[16];
+    SfStamp stamp[16];
+} Trace;
+
+static bool apply(void *ctx, unsigned op, uint64_t seq, const SfStamp *stamp,
+                  const uint8_t *key, size_t key_len, const uint8_t *value,
+                  size_t value_len)
+{
+    Trace *trace = ctx;
+    assert(trace->count < 16 && key_len <= sizeof trace->key[0] &&
+           value_len <= sizeof trace->value[0]);
+    unsigned i = trace->count++;
+    trace->op[i] = op;
+    trace->seq[i] = seq;
+    trace->key_len[i] = (unsigned)key_len;
+    trace->value_len[i] = (unsigned)value_len;
+    trace->stamp[i] = *stamp;
+    if (key_len)
+        memcpy(trace->key[i], key, key_len);
+    if (value_len)
+        memcpy(trace->value[i], value, value_len);
+    return true;
+}
+
+static void append_text(SfWal *wal, unsigned op, const char *key,
+                        const char *value, uint64_t expected)
+{
+    uint64_t seq = 0;
+    size_t key_len = strlen(key), value_len = value ? strlen(value) : 0;
+    assert(sf_wal_append(wal, op, key, key_len, value, value_len, &seq));
+    assert(seq == expected);
+}
+
+static void expect_record(const Trace *trace, unsigned i, unsigned op,
+                          uint64_t seq, const char *key, const char *value)
+{
+    assert(trace->count > i && trace->op[i] == op && trace->seq[i] == seq);
+    assert(trace->key_len[i] == strlen(key) && trace->value_len[i] == strlen(value));
+    assert(!memcmp(trace->key[i], key, trace->key_len[i]));
+    if (trace->value_len[i])
+        assert(!memcmp(trace->value[i], value, trace->value_len[i]));
+}
+
+static bool same_stamp(const SfStamp *a, uint32_t origin, uint64_t oseq,
+                       uint64_t lamport)
+{
+    return a->origin == origin && a->oseq == oseq && a->lamport == lamport;
+}
+
+// v2 records carry a stamp under the CRC; v1 and v2 mix in one WAL.
+static void test_v2(void)
+{
+    char path[] = "/tmp/semfs-wal2-XXXXXX";
+    int fd = mkstemp(path);
+    assert(fd >= 0 && close(fd) == 0 && unlink(path) == 0);
+    SfWal wal;
+    assert(sf_wal_open(&wal, path, true, true));
+    append_text(&wal, SF_WAL_PUT, "pa", "1", 1); // v1
+    SfStamp ident = {0xabcdef01u, 0, 0}, put = {0xabcdef01u, 1, 7};
+    SfStamp noop = {42, 3, 9}, horizon = {0, 0, 5};
+    uint64_t seq = 0;
+    assert(sf_wal_append_stamped(&wal, &ident, SF_WAL_IDENT, NULL, 0, NULL, 0,
+                                 &seq) && seq == 2);
+    assert(sf_wal_append_stamped(&wal, &put, SF_WAL_PUT, "pb", 2, "22", 2,
+                                 &seq) && seq == 3);
+    assert(sf_wal_append_stamped(&wal, &noop, SF_WAL_NOOP, NULL, 0, NULL, 0,
+                                 &seq) && seq == 4);
+    assert(sf_wal_append_stamped(&wal, &horizon, SF_WAL_HORIZON, NULL, 0,
+                                 NULL, 0, &seq) && seq == 5);
+    // Meta ops carry no key; data ops need one; v1 cannot hold meta ops.
+    assert(!sf_wal_append_stamped(&wal, &noop, SF_WAL_NOOP, "k", 1, NULL, 0,
+                                  NULL));
+    assert(!sf_wal_append_stamped(&wal, &put, SF_WAL_PUT, NULL, 0, NULL, 0,
+                                  NULL));
+    assert(!sf_wal_append(&wal, SF_WAL_NOOP, "k", 1, NULL, 0, NULL));
+    assert(!sf_wal_append_stamped(&wal, &put, 7, "k", 1, NULL, 0, NULL));
+    // RETIRE: v2 only, no key, exactly origin u32 + oseq u64 of value.
+    const uint8_t cut[12] = {0, 0, 0, 42, 0, 0, 0, 0, 0, 0, 0, 3};
+    assert(!sf_wal_append_stamped(&wal, &put, SF_WAL_RETIRE, NULL, 0, cut, 11,
+                                  NULL));
+    assert(!sf_wal_append_stamped(&wal, &put, SF_WAL_RETIRE, "k", 1, cut, 12,
+                                  NULL));
+    assert(!sf_wal_append(&wal, SF_WAL_RETIRE, NULL, 0, cut, 12, NULL));
+    assert(sf_wal_close(&wal));
+
+    Trace trace;
+    memset(&trace, 0, sizeof trace);
+    assert(sf_wal_open(&wal, path, false, false) && wal.next_seq == 6);
+    assert(sf_wal_scan(&wal, apply, &trace) && trace.count == 5);
+    assert(same_stamp(&trace.stamp[0], 0, 1, 1)); // v1 reads as origin 0
+    assert(trace.op[1] == SF_WAL_IDENT &&
+           same_stamp(&trace.stamp[1], 0xabcdef01u, 0, 0));
+    expect_record(&trace, 2, SF_WAL_PUT, 3, "pb", "22");
+    assert(same_stamp(&trace.stamp[2], 0xabcdef01u, 1, 7));
+    assert(trace.op[3] == SF_WAL_NOOP && trace.key_len[3] == 0 &&
+           same_stamp(&trace.stamp[3], 42, 3, 9));
+    assert(trace.op[4] == SF_WAL_HORIZON && trace.stamp[4].lamport == 5);
+
+    static uint8_t record[SF_WAL_RECORD_MAX];
+    size_t len = 0;
+    unsigned op = 0;
+    SfStamp got;
+    assert(sf_wal_read(&wal, 3, record, sizeof record, &len) &&
+           len == SF_WAL_HEADER_V2 + 4);
+    assert(sf_wal_parse_record(record, len, &op, &seq, NULL, NULL, NULL,
+                               NULL) &&
+           op == SF_WAL_PUT && seq == 3);
+    sf_wal_record_stamp(record, &got);
+    assert(same_stamp(&got, 0xabcdef01u, 1, 7));
+    record[40] ^= 1; // stamp bytes are under the CRC
+    assert(!sf_wal_parse_record(record, len, NULL, NULL, NULL, NULL, NULL,
+                                NULL));
+    assert(sf_wal_close(&wal));
+
+    // A flipped stamp byte on disk is corruption, not a torn tail.
+    int raw = open(path, O_RDWR);
+    uint8_t byte = 0;
+    off_t at = 28 + 2 + 1 + SF_WAL_HEADER_V2 + 30; // record 3, stamp field
+    assert(raw >= 0 && pread(raw, &byte, 1, at) == 1);
+    byte ^= 0x80;
+    assert(pwrite(raw, &byte, 1, at) == 1 && close(raw) == 0);
+    assert(!sf_wal_open(&wal, path, false, true));
+    assert(unlink(path) == 0);
+}
+
+int main(void)
+{
+    char path[] = "/tmp/semfs-wal-XXXXXX";
+    int fd = mkstemp(path);
+    assert(fd >= 0);
+    assert(close(fd) == 0);
+    assert(unlink(path) == 0);
+
+    SfWal wal;
+    assert(!sf_wal_open(&wal, "/tmp/semfs-wal-missing-file", false, false));
+    assert(sf_wal_open(&wal, path, true, true));
+    assert(!sf_wal_append(&wal, 9, "x", 1, "y", 1, NULL));
+    assert(!sf_wal_append(&wal, SF_WAL_PUT, "", 0, NULL, 0, NULL));
+    assert(!sf_wal_append(&wal, SF_WAL_DELETE, "x", 1, "y", 1, NULL));
+    assert(!sf_wal_append(&wal, SF_WAL_PUT, "k", 1, "v",
+                          SF_WAL_VALUE_MAX + 1, NULL));
+    append_text(&wal, SF_WAL_PUT, "docs/readme", "hello", 1);
+    uint8_t binary[4] = {0, 1, 2, 3};
+    uint64_t seq = 0;
+    assert(sf_wal_append(&wal, SF_WAL_PUT, "graph/node/1", 12, binary,
+                         sizeof binary, &seq));
+    assert(seq == 2);
+    append_text(&wal, SF_WAL_DELETE, "docs/readme", NULL, 3);
+    uint8_t empty = 0;
+    assert(sf_wal_append(&wal, SF_WAL_PUT, "empty", 5, &empty, 0, &seq));
+    assert(seq == 4);
+    assert(sf_wal_sync(&wal));
+    assert(sf_wal_close(&wal));
+
+    assert(sf_wal_open(&wal, path, false, false));
+    assert(wal.next_seq == 5 && wal.valid_end > SF_WAL_HEADER);
+    Trace trace;
+    memset(&trace, 0, sizeof trace);
+    assert(sf_wal_scan(&wal, apply, &trace));
+    assert(trace.count == 4);
+    expect_record(&trace, 0, SF_WAL_PUT, 1, "docs/readme", "hello");
+    assert(trace.key_len[1] == 12 && !memcmp(trace.value[1], binary, 4));
+    expect_record(&trace, 2, SF_WAL_DELETE, 3, "docs/readme", "");
+    assert(trace.op[3] == SF_WAL_PUT && trace.value_len[3] == 0);
+    append_text(&wal, SF_WAL_PUT, "after", "ok", 5);
+    assert(sf_wal_close(&wal));
+
+    struct stat st;
+    assert(stat(path, &st) == 0);
+    uint64_t good_size = (uint64_t)st.st_size;
+
+    int raw = open(path, O_WRONLY | O_APPEND);
+    assert(raw >= 0);
+    const uint8_t junk[7] = {'S', 'F', 'W', '1', 1, SF_WAL_PUT, 0};
+    assert(write(raw, junk, sizeof junk) == (ssize_t)sizeof junk);
+    assert(close(raw) == 0);
+    assert(!sf_wal_open(&wal, path, false, false));
+    assert(sf_wal_open(&wal, path, false, true));
+    assert(wal.next_seq == 6 && wal.valid_end == good_size);
+    memset(&trace, 0, sizeof trace);
+    assert(sf_wal_scan(&wal, apply, &trace) && trace.count == 5);
+    append_text(&wal, SF_WAL_PUT, "tail", "bad", 6);
+    assert(sf_wal_close(&wal));
+
+    assert(stat(path, &st) == 0 && (uint64_t)st.st_size > good_size);
+    int flip = open(path, O_RDWR);
+    assert(flip >= 0);
+    assert(lseek(flip, (off_t)(st.st_size - 1), SEEK_SET) >= 0);
+    uint8_t byte = 0;
+    assert(read(flip, &byte, 1) == 1);
+    byte ^= 0x80;
+    assert(lseek(flip, (off_t)(st.st_size - 1), SEEK_SET) >= 0);
+    assert(write(flip, &byte, 1) == 1);
+    assert(close(flip) == 0);
+    assert(!sf_wal_open(&wal, path, false, false));
+    assert(sf_wal_open(&wal, path, false, true));
+    assert(wal.next_seq == 6 && wal.valid_end == good_size);
+    memset(&trace, 0, sizeof trace);
+    assert(sf_wal_scan(&wal, apply, &trace) && trace.count == 5);
+    assert(sf_wal_close(&wal));
+    assert(stat(path, &st) == 0 && (uint64_t)st.st_size == good_size);
+
+    // Crash zero-fill at the tail is repairable.
+    raw = open(path, O_WRONLY | O_APPEND);
+    assert(raw >= 0);
+    const uint8_t zeros[64] = {0};
+    assert(write(raw, zeros, sizeof zeros) == (ssize_t)sizeof zeros);
+    assert(close(raw) == 0);
+    assert(sf_wal_open(&wal, path, false, true));
+    assert(wal.next_seq == 6 && wal.valid_end == good_size);
+    // Torn record followed by unwritten (zero) extents, not at EOF: power
+    // loss without fsync between appends. Repairable too.
+    append_text(&wal, SF_WAL_PUT, "torn", "value-lost", 6);
+    assert(sf_wal_close(&wal));
+    raw = open(path, O_WRONLY | O_APPEND);
+    assert(raw >= 0);
+    assert(write(raw, zeros, sizeof zeros) == (ssize_t)sizeof zeros);
+    assert(close(raw) == 0);
+    raw = open(path, O_WRONLY); // pwrite ignores the offset under O_APPEND on Linux
+    assert(raw >= 0);
+    assert(pwrite(raw, zeros, 4, (off_t)good_size + SF_WAL_HEADER + 4) == 4);
+    assert(close(raw) == 0);
+    assert(sf_wal_open(&wal, path, false, true));
+    assert(wal.next_seq == 6 && wal.valid_end == good_size);
+    assert(sf_wal_close(&wal));
+
+    // A damaged record in the middle is corruption: never truncated away.
+    flip = open(path, O_RDWR);
+    assert(flip >= 0);
+    assert(lseek(flip, SF_WAL_HEADER + 1, SEEK_SET) >= 0);
+    assert(read(flip, &byte, 1) == 1);
+    byte ^= 0x01;
+    assert(lseek(flip, SF_WAL_HEADER + 1, SEEK_SET) >= 0);
+    assert(write(flip, &byte, 1) == 1);
+    assert(close(flip) == 0);
+    assert(!sf_wal_open(&wal, path, false, true));
+    assert(stat(path, &st) == 0 && (uint64_t)st.st_size == good_size);
+    assert(unlink(path) == 0);
+
+    Trace bad;
+    memset(&bad, 0, sizeof bad);
+    assert(!sf_wal_open(&wal, path, false, false));
+    test_v2();
+    puts("wal tests passed");
+    return bad.count;
+}

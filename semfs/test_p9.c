@@ -1,0 +1,502 @@
+#define _POSIX_C_SOURCE 200809L
+#define _XOPEN_SOURCE 700 // glibc < 2.12 shows pread/mkstemp only with XSI
+#include "p9.h"
+#include "fallback.h"
+
+#undef NDEBUG // checks have side effects: never compile them out
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static SfP9Session session;
+static uint8_t request[SF_P9_MAX_MSG];
+static uint8_t response[SF_P9_MAX_MSG];
+
+static uint16_t le16_test(const uint8_t *p)
+{
+    return (uint16_t)(p[0] | (uint16_t)p[1] << 8);
+}
+
+static uint32_t le32_test(const uint8_t *p)
+{
+    return (uint32_t)p[0] | (uint32_t)p[1] << 8 |
+           (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+static void put16(uint8_t *p, uint16_t value)
+{
+    p[0] = (uint8_t)value;
+    p[1] = (uint8_t)(value >> 8);
+}
+
+static void put32(uint8_t *p, uint32_t value)
+{
+    p[0] = (uint8_t)value;
+    p[1] = (uint8_t)(value >> 8);
+    p[2] = (uint8_t)(value >> 16);
+    p[3] = (uint8_t)(value >> 24);
+}
+
+static void put64(uint8_t *p, uint64_t value)
+{
+    put32(p, (uint32_t)value);
+    put32(p + 4, (uint32_t)(value >> 32));
+}
+
+static void w16(size_t *pos, uint16_t value)
+{
+    put16(request + *pos, value);
+    *pos += 2;
+}
+
+static void w32(size_t *pos, uint32_t value)
+{
+    put32(request + *pos, value);
+    *pos += 4;
+}
+
+static void w64(size_t *pos, uint64_t value)
+{
+    put64(request + *pos, value);
+    *pos += 8;
+}
+
+static void wstr(size_t *pos, const char *text)
+{
+    size_t len = strlen(text);
+    w16(pos, (uint16_t)len);
+    memcpy(request + *pos, text, len);
+    *pos += len;
+}
+
+static size_t frame_begin(uint8_t type, uint16_t tag)
+{
+    memset(request, 0, sizeof request);
+    request[4] = type;
+    put16(request + 5, tag);
+    return 7;
+}
+
+static size_t frame_end(size_t pos)
+{
+    put32(request, (uint32_t)pos);
+    return pos;
+}
+
+static size_t exchange(size_t req_len, uint8_t expected_type, uint16_t tag)
+{
+    size_t out_len = 0;
+    assert(sf_p9_handle(&session, request, req_len, response,
+                        sizeof response, &out_len));
+    assert(out_len >= 7 && le32_test(response) == out_len);
+    assert(response[4] == expected_type && le16_test(response + 5) == tag);
+    return out_len;
+}
+
+static uint16_t r16(size_t *pos)
+{
+    uint16_t value = le16_test(response + *pos);
+    *pos += 2;
+    return value;
+}
+
+static uint32_t r32(size_t *pos)
+{
+    uint32_t value = le32_test(response + *pos);
+    *pos += 4;
+    return value;
+}
+
+static const uint8_t *rstring(size_t *pos, size_t *len)
+{
+    *len = r16(pos);
+    const uint8_t *text = response + *pos;
+    *pos += *len;
+    return text;
+}
+
+static void expect_name(const uint8_t *text, size_t len, const char *name)
+{
+    assert(len == strlen(name) && !memcmp(text, name, len));
+}
+
+static void send_version(void)
+{
+    size_t pos = frame_begin(SF_P9_TVERSION, SF_P9_NOTAG);
+    w32(&pos, 8192);
+    wstr(&pos, "9P2000");
+    size_t len = exchange(frame_end(pos), SF_P9_RVERSION, SF_P9_NOTAG);
+    pos = 7;
+    assert(r32(&pos) == 8192);
+    size_t slen = 0;
+    const uint8_t *version = rstring(&pos, &slen);
+    expect_name(version, slen, "9P2000");
+    assert(pos == len);
+}
+
+static void attach_fid(uint32_t fid)
+{
+    size_t pos = frame_begin(SF_P9_TATTACH, 1);
+    w32(&pos, fid);
+    w32(&pos, SF_P9_NOFID);
+    wstr(&pos, "semfs");
+    wstr(&pos, "");
+    size_t len = exchange(frame_end(pos), SF_P9_RATTACH, 1);
+    assert(len == 7 + 13);
+    assert(response[7] == 0x80);
+}
+
+static void walk(uint32_t fid, uint32_t newfid, const char **names,
+                 size_t count, uint16_t expected_qids, uint16_t tag)
+{
+    size_t pos = frame_begin(SF_P9_TWALK, tag);
+    w32(&pos, fid);
+    w32(&pos, newfid);
+    w16(&pos, (uint16_t)count);
+    for (size_t i = 0; i < count; i++)
+        wstr(&pos, names[i]);
+    if (count && !expected_qids) { // walk(5): first name failing is Rerror
+        exchange(frame_end(pos), SF_P9_RERROR, tag);
+        return;
+    }
+    size_t len = exchange(frame_end(pos), SF_P9_RWALK, tag);
+    assert(le16_test(response + 7) == expected_qids);
+    assert(len == 7 + 2 + 13 * (size_t)expected_qids);
+    if (expected_qids)
+        assert(response[9] == (names[0][0] == 'd' ? 0x80 : 0));
+}
+
+static void open_fid(uint32_t fid, uint8_t mode, bool ok)
+{
+    size_t pos = frame_begin(SF_P9_TOPEN, 2);
+    w32(&pos, fid);
+    request[pos++] = mode;
+    if (ok) {
+        size_t len = exchange(frame_end(pos), SF_P9_ROPEN, 2);
+        assert(len == 7 + 13 + 4);
+    } else {
+        exchange(frame_end(pos), SF_P9_RERROR, 2);
+    }
+}
+
+static void parse_stat(const uint8_t *data, size_t len, const char *name,
+                       bool is_dir, uint64_t length, uint32_t mode_mask)
+{
+    assert(len >= 2 && le16_test(data) == len - 2);
+    assert(le16_test(data + 2) == 0 && le32_test(data + 4) == 0);
+    assert(data[8] == (is_dir ? 0x80 : 0));
+    assert(le32_test(data + 21) == mode_mask);
+    uint64_t file_len = (uint64_t)le32_test(data + 33) |
+                        (uint64_t)le32_test(data + 37) << 32;
+    assert(file_len == length);
+    assert(le16_test(data + 41) == strlen(name));
+    assert(!memcmp(data + 43, name, strlen(name)));
+    size_t pos = 43 + strlen(name);
+    size_t slen = le16_test(data + pos);
+    pos += 2;
+    assert(slen == 5 && !memcmp(data + pos, "semfs", 5));
+    pos += slen;
+    assert(le16_test(data + pos) == 5);
+    pos += 7;
+    assert(le16_test(data + pos) == 5);
+    assert(pos + 7 == len);
+}
+
+static void stat_fid(uint32_t fid, const char *name, bool is_dir,
+                     uint64_t length, uint32_t mode_mask, uint16_t tag)
+{
+    size_t pos = frame_begin(SF_P9_TSTAT, tag);
+    w32(&pos, fid);
+    size_t len = exchange(frame_end(pos), SF_P9_RSTAT, tag);
+    // Rstat is nstat[2] stat[nstat], and stat starts with its own size[2].
+    assert(len >= 9 && le16_test(response + 7) == len - 9);
+    parse_stat(response + 9, len - 9, name, is_dir, length, mode_mask);
+}
+
+static void read_fid(uint32_t fid, uint64_t offset, uint32_t count,
+                     const uint8_t **data, size_t *len_out, uint16_t tag)
+{
+    size_t pos = frame_begin(SF_P9_TREAD, tag);
+    w32(&pos, fid);
+    w64(&pos, offset);
+    w32(&pos, count);
+    size_t len = exchange(frame_end(pos), SF_P9_RREAD, tag);
+    pos = 7;
+    *len_out = r32(&pos);
+    *data = response + pos;
+    assert(pos + *len_out == len);
+}
+
+static void read_error(uint32_t fid, uint64_t offset, uint32_t count,
+                       uint16_t tag)
+{
+    size_t pos = frame_begin(SF_P9_TREAD, tag);
+    w32(&pos, fid);
+    w64(&pos, offset);
+    w32(&pos, count);
+    exchange(frame_end(pos), SF_P9_RERROR, tag);
+}
+
+static void write_fid(uint32_t fid, uint64_t offset, const void *data,
+                      uint32_t count, bool ok, uint16_t tag)
+{
+    size_t pos = frame_begin(SF_P9_TWRITE, tag);
+    w32(&pos, fid);
+    w64(&pos, offset);
+    w32(&pos, count);
+    memcpy(request + pos, data, count);
+    pos += count;
+    exchange(frame_end(pos), ok ? SF_P9_RWRITE : SF_P9_RERROR, tag);
+}
+
+static void wstat_fid(uint32_t fid, const char *name, uint64_t length,
+                      bool ok, uint16_t tag)
+{
+    size_t pos = frame_begin(SF_P9_TWSTAT, tag);
+    w32(&pos, fid);
+    size_t n = pos;
+    w16(&pos, 0);
+    size_t start = pos;
+    w16(&pos, 0);
+    memset(request + pos, 0xff, 31); // type dev qid mode atime mtime: don't touch
+    pos += 31;
+    w64(&pos, length);
+    wstr(&pos, name);
+    wstr(&pos, "");
+    wstr(&pos, "");
+    wstr(&pos, "");
+    put16(request + n, (uint16_t)(pos - start));
+    put16(request + start, (uint16_t)(pos - start - 2));
+    exchange(frame_end(pos), ok ? SF_P9_RWSTAT : SF_P9_RERROR, tag);
+}
+
+static void create_fid(uint32_t fid, const char *name, uint32_t perm,
+                       uint8_t mode, bool ok, uint16_t tag)
+{
+    size_t pos = frame_begin(SF_P9_TCREATE, tag);
+    w32(&pos, fid);
+    wstr(&pos, name);
+    w32(&pos, perm);
+    request[pos++] = mode;
+    size_t len = exchange(frame_end(pos), ok ? SF_P9_RCREATE : SF_P9_RERROR,
+                          tag);
+    if (ok)
+        assert(len == 7 + 13 + 4 &&
+               response[7] == (perm & 0x80000000u ? 0x80 : 0));
+}
+
+static void remove_fid(uint32_t fid, bool ok, uint16_t tag)
+{
+    size_t pos = frame_begin(SF_P9_TREMOVE, tag);
+    w32(&pos, fid);
+    exchange(frame_end(pos), ok ? SF_P9_RREMOVE : SF_P9_RERROR, tag);
+}
+
+int main(void)
+{
+    char tmp[] = "/tmp/semfs-p9-XXXXXX";
+    int fd = mkstemp(tmp);
+    assert(fd >= 0);
+    assert(close(fd) == 0);
+    assert(unlink(tmp) == 0);
+
+    SfWal wal;
+    static SfIndex index;
+    assert(sf_wal_open(&wal, tmp, true, true));
+    uint64_t seq = 0;
+    assert(sf_wal_append(&wal, SF_WAL_PUT, "p/docs/readme", 13,
+                         "hello", 5, &seq) && seq == 1);
+    assert(sf_wal_append(&wal, SF_WAL_PUT, "p/docs/guide", 12,
+                         "guide", 5, &seq) && seq == 2);
+    assert(sf_wal_append(&wal, SF_WAL_PUT, "p/projects/a", 12,
+                         "A", 1, &seq) && seq == 3);
+    assert(sf_index_load(&index, &wal));
+    assert(sf_p9_init(&session, &wal, &index));
+
+    send_version();
+    attach_fid(1);
+    stat_fid(1, "/", true, 0, UINT32_C(0x80000000) | 0755u, 3);
+
+    const char *readme_path[] = {"docs", "readme"};
+    walk(1, 2, readme_path, 2, 2, 4);
+    open_fid(2, 0, true);
+    stat_fid(2, "readme", false, 5, 0644u, 5);
+
+    const uint8_t *data = NULL;
+    size_t len = 0;
+    read_fid(2, 0, 100, &data, &len, 6);
+    assert(len == 5 && !memcmp(data, "hello", 5));
+    read_fid(2, 2, 2, &data, &len, 7);
+    assert(len == 2 && !memcmp(data, "ll", 2));
+
+    const char *docs_path[] = {"docs"};
+    walk(1, 3, docs_path, 1, 1, 8);
+    open_fid(3, 0, true);
+    read_fid(3, 0, 4096, &data, &len, 9);
+    assert(len >= 2);
+    size_t first = 2 + le16_test(data);
+    assert(first < len);
+    assert(data[8] == 0);
+    assert(le16_test(data + 41) == 5 && !memcmp(data + 43, "guide", 5));
+    const uint8_t *second = data + first;
+    assert(le16_test(second) == len - first - 2);
+    assert(le16_test(second + 41) == 6 &&
+           !memcmp(second + 43, "readme", 6));
+
+    walk(1, 4, readme_path, 2, 2, 10);
+    open_fid(4, 1, true);
+    size_t pos = frame_begin(SF_P9_TWRITE, 11);
+    w32(&pos, 4);
+    w64(&pos, 0);
+    w32(&pos, 7);
+    memcpy(request + pos, "updated", 7);
+    pos += 7;
+    size_t wlen = exchange(frame_end(pos), SF_P9_RWRITE, 11);
+    assert(wlen == 11);
+    size_t body = 7;
+    assert(r32(&body) == 7);
+    const uint8_t *value = NULL;
+    size_t value_len = 0;
+    assert(sf_index_lookup(&index, "/docs/readme", &value, &value_len));
+    assert(value_len == 7 && !memcmp(value, "updated", 7));
+    assert(index.last_seq == 5); // 3 seeded + IDENT (first local write) + write
+    stat_fid(4, "readme", false, 7, 0644u, 12);
+    walk(1, 8, readme_path, 2, 2, 18);
+    open_fid(8, 0, true);
+    read_fid(8, 0, 10, &data, &len, 19);
+    assert(len == 7 && !memcmp(data, "updated", 7));
+    read_fid(8, 100, 10, &data, &len, 20);
+    assert(len == 0);
+
+    walk(1, 7, readme_path, 2, 2, 21);
+    open_fid(7, 1, true);
+    read_error(7, 0, 10, 22);
+
+    pos = frame_begin(SF_P9_TWRITE, 23);
+    w32(&pos, 7);
+    w64(&pos, SF_WAL_VALUE_MAX);
+    w32(&pos, 1);
+    request[pos++] = 'x';
+    exchange(frame_end(pos), SF_P9_RERROR, 23);
+
+    walk(1, 5, docs_path, 1, 1, 24);
+    open_fid(5, 1, false);
+    const char *missing_path[] = {"docs", "missing"};
+    walk(1, 6, missing_path, 2, 1, 25);
+    pos = frame_begin(SF_P9_TCLUNK, 26);
+    w32(&pos, 6);
+    exchange(frame_end(pos), SF_P9_RERROR, 26);
+    const char *nope_path[] = {"nope"};
+    walk(1, 6, nope_path, 1, 0, 27);
+    // Walk in place (newfid == fid) moves the fid itself.
+    walk(1, 30, NULL, 0, 0, 27);
+    walk(30, 30, docs_path, 1, 1, 27);
+    pos = frame_begin(SF_P9_TCLUNK, 27);
+    w32(&pos, 30);
+    exchange(frame_end(pos), SF_P9_RCLUNK, 27);
+
+    pos = frame_begin(SF_P9_TFLUSH, 28);
+    w16(&pos, 4);
+    size_t flen = exchange(frame_end(pos), SF_P9_RFLUSH, 28);
+    assert(flen == 7);
+    pos = frame_begin(SF_P9_TAUTH, 29);
+    w32(&pos, 1);
+    wstr(&pos, "semfs");
+    wstr(&pos, "");
+    exchange(frame_end(pos), SF_P9_RERROR, 29);
+    pos = frame_begin(SF_P9_TWSTAT, 30);
+    w32(&pos, 1);
+    exchange(frame_end(pos), SF_P9_RERROR, 30);
+
+    // OTRUNC empties; writes follow pwrite (overwrite, append, keep tail).
+    const char *guide_path[] = {"docs", "guide"};
+    walk(1, 9, guide_path, 2, 2, 31);
+    open_fid(9, 1 | SF_P9_OTRUNC, true);
+    assert(sf_index_lookup(&index, "/docs/guide", &value, &value_len) &&
+           value_len == 0);
+    static uint8_t big[600];
+    memset(big, 'g', sizeof big);
+    write_fid(9, 0, big, sizeof big, true, 32);
+    write_fid(9, sizeof big, "!", 1, true, 33);
+    write_fid(9, 5, "x", 1, true, 34);
+    assert(sf_index_lookup(&index, "/docs/guide", &value, &value_len) &&
+           value_len == 601 && value[600] == '!' && value[5] == 'x' &&
+           value[6] == 'g');
+    walk(1, 11, docs_path, 1, 1, 35);
+    open_fid(11, 0 | SF_P9_OTRUNC, false);
+
+    // Directory reads return whole entries only and resume at entry offsets.
+    read_fid(3, 0, 4096, &data, &len, 36);
+    size_t total = len;
+    first = 2 + le16_test(data);
+    read_fid(3, 0, (uint32_t)first, &data, &len, 37);
+    assert(len == first);
+    read_fid(3, first, 4096, &data, &len, 38);
+    assert(len == total - first && 2u + le16_test(data) == len);
+    read_fid(3, total, 4096, &data, &len, 39);
+    assert(len == 0);
+    read_error(3, 1, 4096, 40);
+    read_error(3, 0, 10, 41);
+
+    // Replies never exceed the negotiated msize.
+    pos = frame_begin(SF_P9_TVERSION, SF_P9_NOTAG);
+    w32(&pos, 256);
+    wstr(&pos, "9P2000");
+    exchange(frame_end(pos), SF_P9_RVERSION, SF_P9_NOTAG);
+    // Tversion is a new session: old fids are gone, attach again.
+    pos = frame_begin(SF_P9_TCLUNK, 42);
+    w32(&pos, 3);
+    exchange(frame_end(pos), SF_P9_RERROR, 42);
+    attach_fid(1);
+    walk(1, 10, guide_path, 2, 2, 42);
+    open_fid(10, 0, true);
+    read_fid(10, 0, 60000, &data, &len, 43);
+    assert(len == 256 - 11 && le32_test(response) == 256);
+
+    SfMount mount;
+    sf_mount_init(&mount, &wal, &index);
+    assert(sf_mount_lookup(&mount, "/projects/a", &value, &value_len));
+    assert(value_len == 1 && value[0] == 'A');
+    assert(sf_mount_write(&mount, "/projects/a", 0, "B", 1, &seq) && seq == 10);
+    assert(sf_mount_lookup(&mount, "/projects/a", &value, &value_len));
+    assert(value_len == 1 && value[0] == 'B');
+
+    assert(sf_wal_close(&wal));
+    assert(sf_wal_open(&wal, tmp, false, false));
+    assert(sf_index_load(&index, &wal));
+    assert(sf_index_lookup(&index, "/docs/readme", &value, &value_len));
+    assert(value_len == 7 && !memcmp(value, "updated", 7));
+    assert(sf_index_lookup(&index, "/projects/a", &value, &value_len));
+    assert(value_len == 1 && value[0] == 'B');
+    assert(index.last_seq == 10);
+
+    // Tcreate opens the new file on the fid; Twstat renames and resizes.
+    walk(1, 12, NULL, 0, 0, 44);
+    create_fid(12, "new", 0644, 1, true, 45);
+    write_fid(12, 0, "abc", 3, true, 46);
+    wstat_fid(12, "renamed", 1, true, 47);
+    assert(sf_index_lookup(&index, "/renamed", &value, &value_len) &&
+           value_len == 1 && value[0] == 'a');
+    assert(!sf_index_lookup(&index, "/new", &value, &value_len));
+    wstat_fid(12, "", UINT64_MAX, true, 48);
+    walk(1, 13, NULL, 0, 0, 49);
+    create_fid(13, "renamed", 0644, 1, false, 50);
+    create_fid(13, "dsub", 0x80000000u | 0755, 0, true, 51);
+    wstat_fid(13, "", 0, false, 52);
+    const char *dsub_path[] = {"dsub"};
+    walk(1, 14, dsub_path, 1, 1, 53);
+    create_fid(14, "f", 0644, 2, true, 54);
+    remove_fid(13, false, 55); // non-empty; the fid is clunked anyway
+    remove_fid(13, false, 56);
+    remove_fid(14, true, 57);
+    walk(1, 15, dsub_path, 1, 1, 58);
+    remove_fid(15, true, 59);
+    bool is_dir = false;
+    assert(!sf_index_exists(&index, "/dsub", &is_dir));
+    assert(sf_wal_close(&wal));
+    assert(unlink(tmp) == 0);
+    puts("p9 tests passed");
+    return 0;
+}

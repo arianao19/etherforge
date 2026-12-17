@@ -1,0 +1,295 @@
+// Randomized convergence check for N-node replication (property test).
+//
+// Each seed runs NODES replicas through random local writes/deletes, random
+// per-link log delivery (in order per link, with duplicates), restarts
+// (index rebuilt from the WAL) and, at quiescent points, tombstone GC. At the
+// end every replica must equal an independent oracle: for each key, the
+// write with the highest (lamport, origin) stamp ever made. Usage:
+//   ./test_converge [seeds] [steps]
+#define _POSIX_C_SOURCE 200809L
+#define _XOPEN_SOURCE 700 // glibc < 2.12 shows pread/mkstemp only with XSI
+#include "index.h"
+
+#undef NDEBUG // checks have side effects: never compile them out
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+enum { NODES = 4, KEYS = 24 };
+
+typedef struct {
+    char path[64];
+    SfWal wal;
+    SfIndex index;
+} Node;
+
+typedef struct {
+    bool written, deleted;
+    SfStamp stamp;
+    char value[32];
+} Truth;
+
+static Node nodes[NODES];
+static uint64_t cursor[NODES][NODES]; // next seq of j's WAL to deliver to i
+static Truth truth[KEYS];
+static uint64_t rng;
+static unsigned stats_writes, stats_deletes, stats_merged, stats_noops,
+    stats_restarts, stats_gc;
+
+static uint64_t next_random(void)
+{
+    rng ^= rng << 13;
+    rng ^= rng >> 7;
+    rng ^= rng << 17;
+    return rng;
+}
+
+static void key_path(unsigned k, char *out)
+{
+    snprintf(out, 16, "/k%u", k);
+}
+
+static void last_stamp(Node *n, SfStamp *stamp)
+{
+    static uint8_t record[SF_WAL_RECORD_MAX];
+    size_t len = 0;
+    assert(sf_wal_read(&n->wal, n->wal.next_seq - 1, record, sizeof record,
+                       &len));
+    sf_wal_record_stamp(record, stamp);
+}
+
+static bool newer(const SfStamp *a, const SfStamp *b)
+{
+    return a->lamport > b->lamport ||
+           (a->lamport == b->lamport && a->origin > b->origin);
+}
+
+static void observe(unsigned k, bool deleted, const char *value,
+                    const SfStamp *stamp)
+{
+    Truth *t = &truth[k];
+    if (t->written && !newer(stamp, &t->stamp))
+        return;
+    t->written = true;
+    t->deleted = deleted;
+    t->stamp = *stamp;
+    snprintf(t->value, sizeof t->value, "%s", value ? value : "");
+}
+
+static uint64_t seed_now;
+
+static void open_node(unsigned i)
+{
+    Node *n = &nodes[i];
+    assert(sf_wal_open(&n->wal, n->path, true, true));
+    if (n->wal.next_seq == 1) {
+        // Seed-derived origin ids keep runs reproducible (real ids are random).
+        SfStamp ident = {(uint32_t)(seed_now * NODES + i + 1), 0, 0};
+        assert(sf_wal_append_stamped(&n->wal, &ident, SF_WAL_IDENT, NULL, 0,
+                                     NULL, 0, NULL));
+    }
+    assert(sf_index_load(&n->index, &n->wal));
+    n->index.gc_candidate = 0; // replicated: GC only at proven horizons
+}
+
+static void local_write(unsigned i, unsigned step)
+{
+    Node *n = &nodes[i];
+    unsigned k = (unsigned)(next_random() % KEYS);
+    char path[16], value[32];
+    key_path(k, path);
+    snprintf(value, sizeof value, "n%us%u", i, step);
+    if (!sf_index_write(&n->index, &n->wal, path, 0, value, strlen(value),
+                        NULL)) {
+        assert(!"local write failed"); // KEYS slots always fit
+        return;
+    }
+    SfStamp stamp;
+    last_stamp(n, &stamp);
+    observe(k, false, value, &stamp);
+    stats_writes++;
+}
+
+static void local_delete(unsigned i)
+{
+    Node *n = &nodes[i];
+    unsigned k = (unsigned)(next_random() % KEYS);
+    char path[16];
+    key_path(k, path);
+    const uint8_t *value = NULL;
+    size_t len = 0;
+    if (!sf_index_lookup(&n->index, path, &value, &len))
+        return;
+    assert(sf_index_remove(&n->index, &n->wal, path, NULL));
+    SfStamp stamp;
+    last_stamp(n, &stamp);
+    observe(k, true, NULL, &stamp);
+    stats_deletes++;
+}
+
+// One record over link j -> i; returns false when the link is drained.
+static bool deliver(unsigned i, unsigned j, bool duplicate)
+{
+    static uint8_t record[SF_WAL_RECORD_MAX];
+    Node *from = &nodes[j], *to = &nodes[i];
+    uint64_t seq = cursor[i][j];
+    if (duplicate && seq > 1)
+        seq--; // the stream replays an already merged record
+    if (seq >= from->wal.next_seq)
+        return false;
+    size_t len = 0;
+    assert(sf_wal_read(&from->wal, seq, record, sizeof record, &len));
+    enum SfIndexRemote r = sf_index_commit_remote(&to->index, &to->wal,
+                                                  record, len);
+    assert(r != SF_INDEX_REMOTE_REJECTED);
+    assert(seq == cursor[i][j] || r == SF_INDEX_REMOTE_DUPLICATE);
+    if (r == SF_INDEX_REMOTE_APPLIED) {
+        stats_merged++;
+        static uint8_t mine[SF_WAL_RECORD_MAX];
+        size_t mine_len = 0;
+        unsigned op = 0;
+        assert(sf_wal_read(&to->wal, to->wal.next_seq - 1, mine, sizeof mine,
+                           &mine_len) &&
+               sf_wal_parse_record(mine, mine_len, &op, NULL, NULL, NULL,
+                                   NULL, NULL));
+        stats_noops += op == SF_WAL_NOOP;
+    }
+    if (seq == cursor[i][j])
+        cursor[i][j]++;
+    return true;
+}
+
+static void quiesce(void)
+{
+    bool moved = true;
+    while (moved) {
+        moved = false;
+        for (unsigned i = 0; i < NODES; i++)
+            for (unsigned j = 0; j < NODES; j++)
+                while (i != j && deliver(i, j, false))
+                    moved = true;
+    }
+}
+
+// Every write now sits on every node, so no in-flight write can be stamped
+// at or below the smallest clock: that is a safe horizon for everyone.
+static void collect_tombstones(void)
+{
+    quiesce();
+    uint64_t horizon = UINT64_MAX;
+    for (unsigned i = 0; i < NODES; i++)
+        if (nodes[i].index.lamport < horizon)
+            horizon = nodes[i].index.lamport;
+    for (unsigned i = 0; i < NODES; i++)
+        nodes[i].index.gc_candidate = horizon;
+    stats_gc++;
+}
+
+static void snapshot(const Node *n, char out[KEYS][32], bool present[KEYS])
+{
+    for (unsigned k = 0; k < KEYS; k++) {
+        char path[16];
+        key_path(k, path);
+        const uint8_t *value = NULL;
+        size_t len = 0;
+        present[k] = sf_index_lookup(&n->index, path, &value, &len);
+        memset(out[k], 0, 32);
+        if (present[k]) {
+            assert(len < 32);
+            memcpy(out[k], value, len);
+        }
+    }
+}
+
+static void restart(unsigned i)
+{
+    static char before[KEYS][32], after[KEYS][32];
+    bool had[KEYS], has[KEYS];
+    Node *n = &nodes[i];
+    snapshot(n, before, had);
+    uint64_t lamport = n->index.lamport, candidate = n->index.gc_candidate;
+    uint32_t self = n->index.self;
+    assert(sf_wal_close(&n->wal));
+    open_node(i);
+    n->index.gc_candidate = candidate;
+    snapshot(n, after, has);
+    // Replay (including logged GC horizons) rebuilds exactly the live state.
+    assert(!memcmp(had, has, sizeof had) && !memcmp(before, after, sizeof before));
+    assert(n->index.lamport == lamport && n->index.self == self);
+    stats_restarts++;
+}
+
+static void check_converged(void)
+{
+    static char state[KEYS][32];
+    bool present[KEYS];
+    for (unsigned i = 0; i < NODES; i++) {
+        snapshot(&nodes[i], state, present);
+        for (unsigned k = 0; k < KEYS; k++) {
+            const Truth *t = &truth[k];
+            bool expect = t->written && !t->deleted;
+            assert(present[k] == expect);
+            if (expect)
+                assert(!strcmp(state[k], t->value));
+        }
+        for (unsigned j = 0; j < NODES; j++) {
+            uint32_t origin = nodes[j].index.self;
+            assert(sf_index_vv(&nodes[i].index, origin) ==
+                   sf_index_vv(&nodes[j].index, origin));
+        }
+    }
+}
+
+static void run_seed(uint64_t seed, unsigned steps)
+{
+    rng = seed * UINT64_C(0x9e3779b97f4a7c15) | 1;
+    seed_now = seed;
+    memset(truth, 0, sizeof truth);
+    for (unsigned i = 0; i < NODES; i++) {
+        Node *n = &nodes[i];
+        snprintf(n->path, sizeof n->path, "/tmp/semfs-conv-%u-XXXXXX", i);
+        int fd = mkstemp(n->path);
+        assert(fd >= 0 && close(fd) == 0 && unlink(n->path) == 0);
+        open_node(i);
+        for (unsigned j = 0; j < NODES; j++)
+            cursor[i][j] = 1;
+    }
+    for (unsigned step = 0; step < steps; step++) {
+        unsigned i = (unsigned)(next_random() % NODES);
+        unsigned r = (unsigned)(next_random() % 100);
+        if (r < 30) {
+            local_write(i, step);
+        } else if (r < 45) {
+            local_delete(i);
+        } else if (r < 93) {
+            unsigned j = (unsigned)(next_random() % NODES);
+            if (j != i)
+                (void)deliver(i, j, next_random() % 10 == 0);
+        } else if (r < 97) {
+            restart(i);
+        } else {
+            collect_tombstones();
+        }
+    }
+    quiesce();
+    check_converged();
+    for (unsigned i = 0; i < NODES; i++) {
+        restart(i);
+        assert(sf_wal_close(&nodes[i].wal) && unlink(nodes[i].path) == 0);
+    }
+}
+
+int main(int argc, char **argv)
+{
+    unsigned seeds = argc > 1 ? (unsigned)strtoul(argv[1], NULL, 10) : 25;
+    unsigned steps = argc > 2 ? (unsigned)strtoul(argv[2], NULL, 10) : 300;
+    for (unsigned seed = 1; seed <= seeds; seed++)
+        run_seed(seed, steps);
+    printf("converge tests passed: %u seeds x %u steps, %u nodes, entries %u; "
+           "writes %u deletes %u merged %u (noop %u) restarts %u gc %u\n",
+           seeds, steps, NODES, (unsigned)SF_INDEX_MAX_ENTRIES, stats_writes,
+           stats_deletes, stats_merged, stats_noops, stats_restarts, stats_gc);
+    return 0;
+}
