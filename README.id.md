@@ -69,37 +69,40 @@ Dependensi antarmodul: `semfs` memakai `wirebus` (transport dan `monotime.h`), `
 
 Kode memakai C11 + POSIX.1-2008, dengan fallback C99 + POSIX.1-2001 untuk sistem lama. Byte order selalu diserialisasi eksplisit, jadi tidak bergantung pada endianness, dan `off_t` 64-bit dipaksa lewat `-D_FILE_OFFSET_BITS=64`. Satu-satunya bagian non-POSIX adalah adapter FUSE (opsional).
 
-Matriks yang **sudah diverifikasi** (17 Desember 2026, setelah perubahan kode terakhir):
+Matriks yang **sudah diverifikasi** (17 Desember 2026). Baris bertanda † dijalankan sebelum perbaikan portabilitas terakhir (Cygwin, pacing timer kasar) dan belum diulang; sisanya dijalankan pada kode final:
 
 | OS | Arsitektur | Kompiler / libc | `make test` C11 | C99 (`STD=-std=c99`) | ASan + UBSan | FUSE nyata |
 |---|---|---|---|---|---|---|
 | macOS 27 | arm64 | Apple clang | ✅ | ✅ | ✅ | ✅ macFUSE |
 | Debian 12 (Raspberry Pi OS) | aarch64 | gcc 12.2, glibc 2.36 | ✅ | ✅ | ✅ | ✅ fuse3, v9fs (9P) |
 | FreeBSD 15.1 | amd64 | clang 19.1 | ✅ | ✅ | ✅ | ✅ fusefs |
-| FreeBSD 15.1 (lib32) | i386 | clang 19.1 `-m32` | ✅ | - | - | - |
-| Userland FreeBSD 10.4, 2017 (chroot) | amd64 | clang 3.4.1 | ✅ | ✅ | - | - |
-| Userland FreeBSD 9.3, 2014 (chroot) | amd64 | gcc 4.2.1, clang 3.4.1 | ✅ clang | ✅ gcc, clang | - | - |
-| Debian 12 (container) | aarch64 | gcc 12.2, glibc 2.36 | ✅ | ✅ | - | - |
-| Alpine 3.25 (container) | aarch64 | gcc 15.2, **musl** | ✅ | ✅ | - | - |
-| Alpine 3.25 (QEMU) | x86_64 | gcc 15.2, musl | ✅ | ✅ | - | - |
-| Alpine 3.25 (QEMU) | **s390x big-endian** | gcc 15.2, musl | ✅ | ✅ | - | - |
-| Debian 8 jessie, 2015 (container) | aarch64 | gcc 4.9.2, glibc 2.19 | ✅ | ✅ | - | - |
-| Ubuntu 14.04, 2014 (container) | aarch64 | gcc 4.8.4, glibc 2.19 | ✅ | ✅ | - | - |
-| CentOS 7, 2014 (container) | aarch64 | gcc 4.8.5, glibc 2.17 | ✅ | ✅ | - | - |
-| Debian 7 wheezy, 2013 (QEMU, `LDLIBS=-lrt`) | i386 | gcc 4.7.2, glibc 2.13 | ✅ | ✅ | - | - |
-| Debian 6 squeeze, 2011 (QEMU, `LDLIBS=-lrt`) | i386 | gcc 4.4.5, glibc 2.11 | - (tanpa C11) | ✅ | - | - |
+| FreeBSD 15.1 (lib32) † | i386 | clang 19.1 `-m32` | ✅ | - | - | - |
+| FreeBSD 13.0 (VM UTM) | arm64 | clang 11.0.1 | ✅ | ✅ | - | - |
+| OpenBSD 8.0 (VM UTM) | arm64 | clang 22.1.6 | ✅ | ✅ | - (tidak ada ASan di target ini) | - |
+| Mac OS X 10.6.8 Snow Leopard (VM UTM) † | x86_64 | clang dengan SDK 10.6, di-build di macOS 27 | ✅ | ✅ | - | - |
+| Windows XP + Cygwin 2.5.2 (VM UTM) | i386 | gcc 5.4.0, newlib | ✅ | ✅ | - | - |
+| Userland FreeBSD 10.4, 2017 (chroot) † | amd64 | clang 3.4.1 | ✅ | ✅ | - | - |
+| Userland FreeBSD 9.3, 2014 (chroot) † | amd64 | gcc 4.2.1, clang 3.4.1 | ✅ clang | ✅ gcc, clang | - | - |
+| Debian 12 (container) † | aarch64 | gcc 12.2, glibc 2.36 | ✅ | ✅ | - | - |
+| Alpine 3.25 (container) † | aarch64 | gcc 15.2, **musl** | ✅ | ✅ | - | - |
+| Alpine 3.25 (QEMU) † | x86_64 | gcc 15.2, musl | ✅ | ✅ | - | - |
+| Alpine 3.25 (QEMU) † | **s390x big-endian** | gcc 15.2, musl | ✅ | ✅ | - | - |
+| Debian 8 jessie, 2015 (container) † | aarch64 | gcc 4.9.2, glibc 2.19 | ✅ | ✅ | - | - |
+| Ubuntu 14.04, 2014 (container) † | aarch64 | gcc 4.8.4, glibc 2.19 | ✅ | ✅ | - | - |
+| CentOS 7, 2014 (container) † | aarch64 | gcc 4.8.5, glibc 2.17 | ✅ | ✅ | - | - |
+| Debian 7 wheezy, 2013 (QEMU, `LDLIBS=-lrt`) † | i386 | gcc 4.7.2, glibc 2.13 | ✅ | ✅ | - | - |
+| Debian 6 squeeze, 2011 (QEMU, `LDLIBS=-lrt`) † | i386 | gcc 4.4.5, glibc 2.11 | - (tanpa C11) | ✅ | - | - |
 
-Dengan `-Werror` di semua baris. gcc 4.8 tidak punya `<stdatomic.h>`: fmdsp otomatis memakai fallback `volatile` (aman karena hanya load/store relaxed int32 selaras). Jalur jam Darwin lama (`mach_absolute_time`) dijalankan di `test_frame` dengan `CLOCK_MONOTONIC` disembunyikan. Tes properti dan stress: lihat [Build dan tes](#build-dan-tes).
+Dengan `-Werror` di semua baris. gcc 4.8 tidak punya `<stdatomic.h>`: fmdsp otomatis memakai fallback `volatile` (aman karena hanya load/store relaxed int32 selaras). Jalur jam Darwin lama (`mach_absolute_time`) dijalankan di `test_frame` dengan `CLOCK_MONOTONIC` disembunyikan. Binary Snow Leopard di-cross-build di macOS 27 (target deployment 10.6, jadi memakai jalur jam `mach_absolute_time`) lalu dijalankan di instalasi 10.6.8 asli. XP butuh paket Cygwin `gcc-core`, `make`, dan `diffutils`. Tes properti dan stress: lihat [Build dan tes](#build-dan-tes).
 
 **Sistem lama dan khusus** (belum ada mesinnya untuk diuji, jadi statusnya *belum diverifikasi*; jalur kodenya sudah ada):
 
 | Sistem | Cara build | Catatan |
 |---|---|---|
-| Mac OS X 10.6 Snow Leopard (Xcode 3.2, gcc 4.2 / clang 1.x) | `make test STD=-std=c99` | Tanpa `clock_gettime` (baru ada di 10.12): otomatis memakai `mach_absolute_time`. FUSE: OSXFUSE lama tidak menyediakan fuse3, jadi pakai 9P |
+| Toolchain native Mac OS X 10.6 (Xcode 3.2, gcc 4.2 / clang 1.x) | `make test STD=-std=c99` | Berjalan di 10.6.8 sudah diverifikasi di atas dengan binary hasil cross-build; build dengan Xcode 3.2 sendiri belum diuji. FUSE: OSXFUSE lama tidak menyediakan fuse3, jadi pakai 9P |
 | Linux lebih lama, glibc < 2.11 (CentOS 5, kernel 2.6.18) | `make test STD=-std=c99 LDLIBS=-lrt` | `-lrt` untuk `clock_gettime`. glibc 2.11 dengan gcc 4.4 sudah diverifikasi (Debian 6 di atas); gcc 4.1 seharusnya bisa dengan C99, tetapi belum diuji |
 | Kernel FreeBSD lama (8 sampai 10) | `make test` (clang) atau `STD=-std=c99` (gcc 4.2 base) | Userland 9.3 dan 10.4 (libc, compiler) sudah diverifikasi di atas, tetapi di chroot pada kernel 15.1; kernel lamanya sendiri belum diuji. API yang dipakai (`poll`, `pread`, `writev`, `fcntl` lock, `getaddrinfo`, `CLOCK_MONOTONIC`) sudah ada sejak FreeBSD 7 |
-| OpenBSD lama | `make test STD=-std=c99` (gcc 4.2.1 base di rilis lama) | Sama dengan FreeBSD. `make` BSD didukung |
-| Windows XP | Cygwin 2.5.2 (rilis terakhir untuk XP) + `make test` | Windows tidak POSIX secara native. Cygwin menyediakan `fcntl` lock, `poll`, `AF_UNIX`, `pread`/`writev`. Tanpa FUSE |
+| OpenBSD lama (sebelum 8.0) | `make test STD=-std=c99` (gcc 4.2.1 base di rilis lama) | OpenBSD 8.0 sudah diverifikasi di atas. VM OpenBSD 6.0 sudah dicoba, tapi instalasinya tidak selesai. `make` BSD didukung |
 | Windows 10/11 | WSL2 (direkomendasikan) atau Cygwin/MSYS2 | - |
 | Big-endian lain (PowerPC, MIPS, SPARC) | `make test` | s390x big-endian sudah lulus; format sama karena diserialisasi byte demi byte |
 

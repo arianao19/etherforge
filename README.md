@@ -69,37 +69,40 @@ Module dependencies: `semfs` uses `wirebus` (transport and `monotime.h`), `chron
 
 The code uses C11 + POSIX.1-2008, with a C99 + POSIX.1-2001 fallback for old systems. Byte order is always serialized explicitly, so nothing depends on endianness, and 64-bit `off_t` is forced through `-D_FILE_OFFSET_BITS=64`. The only non-POSIX part is the FUSE adapter (optional).
 
-**Verified** matrix (17 December 2026, after the last code change):
+**Verified** matrix (17 December 2026). Rows marked † ran before the last portability fixes (Cygwin, coarse-timer pacing) and were not rerun; the rest ran on the final code:
 
 | OS | Architecture | Compiler / libc | `make test` C11 | C99 (`STD=-std=c99`) | ASan + UBSan | Real FUSE |
 |---|---|---|---|---|---|---|
 | macOS 27 | arm64 | Apple clang | ✅ | ✅ | ✅ | ✅ macFUSE |
 | Debian 12 (Raspberry Pi OS) | aarch64 | gcc 12.2, glibc 2.36 | ✅ | ✅ | ✅ | ✅ fuse3, v9fs (9P) |
 | FreeBSD 15.1 | amd64 | clang 19.1 | ✅ | ✅ | ✅ | ✅ fusefs |
-| FreeBSD 15.1 (lib32) | i386 | clang 19.1 `-m32` | ✅ | - | - | - |
-| FreeBSD 10.4 userland, 2017 (chroot) | amd64 | clang 3.4.1 | ✅ | ✅ | - | - |
-| FreeBSD 9.3 userland, 2014 (chroot) | amd64 | gcc 4.2.1, clang 3.4.1 | ✅ clang | ✅ gcc, clang | - | - |
-| Debian 12 (container) | aarch64 | gcc 12.2, glibc 2.36 | ✅ | ✅ | - | - |
-| Alpine 3.25 (container) | aarch64 | gcc 15.2, **musl** | ✅ | ✅ | - | - |
-| Alpine 3.25 (QEMU) | x86_64 | gcc 15.2, musl | ✅ | ✅ | - | - |
-| Alpine 3.25 (QEMU) | **s390x big-endian** | gcc 15.2, musl | ✅ | ✅ | - | - |
-| Debian 8 jessie, 2015 (container) | aarch64 | gcc 4.9.2, glibc 2.19 | ✅ | ✅ | - | - |
-| Ubuntu 14.04, 2014 (container) | aarch64 | gcc 4.8.4, glibc 2.19 | ✅ | ✅ | - | - |
-| CentOS 7, 2014 (container) | aarch64 | gcc 4.8.5, glibc 2.17 | ✅ | ✅ | - | - |
-| Debian 7 wheezy, 2013 (QEMU, `LDLIBS=-lrt`) | i386 | gcc 4.7.2, glibc 2.13 | ✅ | ✅ | - | - |
-| Debian 6 squeeze, 2011 (QEMU, `LDLIBS=-lrt`) | i386 | gcc 4.4.5, glibc 2.11 | - (no C11) | ✅ | - | - |
+| FreeBSD 15.1 (lib32) † | i386 | clang 19.1 `-m32` | ✅ | - | - | - |
+| FreeBSD 13.0 (UTM VM) | arm64 | clang 11.0.1 | ✅ | ✅ | - | - |
+| OpenBSD 8.0 (UTM VM) | arm64 | clang 22.1.6 | ✅ | ✅ | - (no ASan on this target) | - |
+| Mac OS X 10.6.8 Snow Leopard (UTM VM) † | x86_64 | clang with the 10.6 SDK, built on macOS 27 | ✅ | ✅ | - | - |
+| Windows XP + Cygwin 2.5.2 (UTM VM) | i386 | gcc 5.4.0, newlib | ✅ | ✅ | - | - |
+| FreeBSD 10.4 userland, 2017 (chroot) † | amd64 | clang 3.4.1 | ✅ | ✅ | - | - |
+| FreeBSD 9.3 userland, 2014 (chroot) † | amd64 | gcc 4.2.1, clang 3.4.1 | ✅ clang | ✅ gcc, clang | - | - |
+| Debian 12 (container) † | aarch64 | gcc 12.2, glibc 2.36 | ✅ | ✅ | - | - |
+| Alpine 3.25 (container) † | aarch64 | gcc 15.2, **musl** | ✅ | ✅ | - | - |
+| Alpine 3.25 (QEMU) † | x86_64 | gcc 15.2, musl | ✅ | ✅ | - | - |
+| Alpine 3.25 (QEMU) † | **s390x big-endian** | gcc 15.2, musl | ✅ | ✅ | - | - |
+| Debian 8 jessie, 2015 (container) † | aarch64 | gcc 4.9.2, glibc 2.19 | ✅ | ✅ | - | - |
+| Ubuntu 14.04, 2014 (container) † | aarch64 | gcc 4.8.4, glibc 2.19 | ✅ | ✅ | - | - |
+| CentOS 7, 2014 (container) † | aarch64 | gcc 4.8.5, glibc 2.17 | ✅ | ✅ | - | - |
+| Debian 7 wheezy, 2013 (QEMU, `LDLIBS=-lrt`) † | i386 | gcc 4.7.2, glibc 2.13 | ✅ | ✅ | - | - |
+| Debian 6 squeeze, 2011 (QEMU, `LDLIBS=-lrt`) † | i386 | gcc 4.4.5, glibc 2.11 | - (no C11) | ✅ | - | - |
 
-All rows use `-Werror`. gcc 4.8 has no `<stdatomic.h>`: fmdsp automatically uses a `volatile` fallback (safe because it only does relaxed loads/stores of aligned int32). The old Darwin clock path (`mach_absolute_time`) is exercised in `test_frame` with `CLOCK_MONOTONIC` hidden. Property and stress tests: see [Build and test](#build-and-test).
+All rows use `-Werror`. gcc 4.8 has no `<stdatomic.h>`: fmdsp automatically uses a `volatile` fallback (safe because it only does relaxed loads/stores of aligned int32). The old Darwin clock path (`mach_absolute_time`) is exercised in `test_frame` with `CLOCK_MONOTONIC` hidden. The Snow Leopard binaries were cross-built on macOS 27 (deployment target 10.6, so the `mach_absolute_time` clock path) and run on a real 10.6.8 install. XP needs Cygwin packages `gcc-core`, `make` and `diffutils`. Property and stress tests: see [Build and test](#build-and-test).
 
 **Old and special systems** (no machine available to test yet, so the status is *not verified*; the code paths exist):
 
 | System | How to build | Notes |
 |---|---|---|
-| Mac OS X 10.6 Snow Leopard (Xcode 3.2, gcc 4.2 / clang 1.x) | `make test STD=-std=c99` | No `clock_gettime` (added in 10.12): `mach_absolute_time` is used automatically. FUSE: old OSXFUSE does not provide fuse3, so use 9P |
+| Mac OS X 10.6 native toolchain (Xcode 3.2, gcc 4.2 / clang 1.x) | `make test STD=-std=c99` | Running on 10.6.8 is verified above with cross-built binaries; building with Xcode 3.2 itself is not tested. FUSE: old OSXFUSE does not provide fuse3, so use 9P |
 | Older Linux, glibc < 2.11 (CentOS 5, kernel 2.6.18) | `make test STD=-std=c99 LDLIBS=-lrt` | `-lrt` for `clock_gettime`. glibc 2.11 with gcc 4.4 is verified (Debian 6 above); gcc 4.1 should work with C99 but is not tested |
 | Old FreeBSD kernels (8 to 10) | `make test` (clang) or `STD=-std=c99` (base gcc 4.2) | The 9.3 and 10.4 userlands (libc, compilers) are verified above, but in a chroot on a 15.1 kernel; an old kernel itself is not tested. The APIs used (`poll`, `pread`, `writev`, `fcntl` lock, `getaddrinfo`, `CLOCK_MONOTONIC`) have existed since FreeBSD 7 |
-| Old OpenBSD | `make test STD=-std=c99` (base gcc 4.2.1 in old releases) | Same as FreeBSD. BSD `make` is supported |
-| Windows XP | Cygwin 2.5.2 (last release for XP) + `make test` | Windows is not natively POSIX. Cygwin provides `fcntl` lock, `poll`, `AF_UNIX`, `pread`/`writev`. No FUSE |
+| Old OpenBSD (before 8.0) | `make test STD=-std=c99` (base gcc 4.2.1 in old releases) | OpenBSD 8.0 is verified above. An OpenBSD 6.0 VM was tried, but the install did not complete. BSD `make` is supported |
 | Windows 10/11 | WSL2 (recommended) or Cygwin/MSYS2 | - |
 | Other big-endian (PowerPC, MIPS, SPARC) | `make test` | s390x big-endian already passes; the format is the same because it is serialized byte by byte |
 
