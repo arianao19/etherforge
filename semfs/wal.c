@@ -155,7 +155,7 @@ static bool read_at(int fd, void *buf, size_t len, uint64_t offset)
         ssize_t n = pread(fd, p, len, (off_t)offset);
         if (n < 0 && errno == EINTR)
             continue;
-        if (n <= 0)
+        if (n <= 0 || (size_t)n > len) // more than asked: broken pread
             return false;
         p += (size_t)n;
         len -= (size_t)n;

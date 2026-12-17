@@ -147,7 +147,7 @@ static int connect_once(const char *path)
     memset(&address, 0, sizeof address);
     address.sun_family = AF_UNIX;
     assert(strlen(path) < sizeof address.sun_path);
-    strcpy(address.sun_path, path);
+    memcpy(address.sun_path, path, strlen(path)); // zeroed: stays terminated
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0)
         return -1;

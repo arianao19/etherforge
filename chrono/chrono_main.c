@@ -2,6 +2,7 @@
 #define _DARWIN_C_SOURCE
 #else
 #define _POSIX_C_SOURCE 200809L
+#define _XOPEN_SOURCE 700 // newlib (Cygwin 2.5) declares sigaction only with XSI
 #endif
 #include "chrono.h"
 #include "chrono_wal.h"

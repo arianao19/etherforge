@@ -15,9 +15,13 @@ trap cleanup EXIT
 test "$(wc -c < "$tmp1")" -eq 128
 cmp "$tmp1" "$tmp2"
 
-tail_bytes=$(dd if="$tmp1" bs=1 skip=80 count=48 2>/dev/null | od -An -v -t u1 | tr -d ' \n')
-test "${#tail_bytes}" -eq 48 # 48 bytes read, each printed as "0"
-test "${tail_bytes#*[!0]}" = "$tail_bytes"
+# Released tail is silent: 48 bytes, all zero. od pads differently per OS
+# ("0" or "000"), so compare values, not text.
+set -- $(dd if="$tmp1" bs=1 skip=80 count=48 2>/dev/null | od -An -v -t u1)
+test "$#" -eq 48
+for byte in "$@"; do
+    test "$byte" -eq 0
+done
 
 size=$(./fmdsp_cli --frames 16 --rate 8000 --freq 220 | wc -c | tr -d ' ')
 test "$size" -eq 32

@@ -182,7 +182,7 @@ static bool parse_peer(const char *text, PeerOption *peer)
     hints.ai_flags = AI_NUMERICSERV;
     if (getaddrinfo(host, colon + 1, &hints, &found) || !found)
         return false;
-    bool ok = found->ai_addrlen <= sizeof peer->addr;
+    bool ok = (size_t)found->ai_addrlen <= sizeof peer->addr; // signed on Cygwin
     if (ok) {
         memcpy(&peer->addr, found->ai_addr, found->ai_addrlen);
         peer->addr_len = (socklen_t)found->ai_addrlen;
@@ -391,7 +391,11 @@ static bool open_auth(Daemon *daemon, const Options *options)
     if (daemon->epoch_fd < 0)
         return false;
     char text[EPOCH_LINE * (SF_SYNC_PEERS_MAX + 1) + 1] = {0};
-    ssize_t got = pread(daemon->epoch_fd, text, sizeof text - 1, 0);
+    // Cygwin 2.5 (XP) returns garbage from pread on an empty file, not 0.
+    struct stat st;
+    ssize_t got = fstat(daemon->epoch_fd, &st) != 0 ? -1
+                  : st.st_size == 0 ? 0
+                  : pread(daemon->epoch_fd, text, sizeof text - 1, 0);
     uint32_t own = 0, legacy = 0, peer_epoch[SF_SYNC_PEERS_MAX] = {0};
     bool ok = got >= 0 && got % EPOCH_LINE == 0 &&
               (!got || sscanf(text, "%" SCNu32 " %" SCNu32, &own, &legacy) == 2);
@@ -839,8 +843,6 @@ static bool link_send(Link *link, uint64_t now, const uint8_t *payload,
 static void tx_step(Daemon *daemon, Link *link, uint64_t now)
 {
     link->next_send += 2500;
-    if (link->next_send <= now)
-        link->next_send = now + 2500;
     uint8_t payload[SF_SYNC_HEADER + SF_SYNC_CHUNK];
     size_t payload_len = 0;
     if (link->resend_pending && now >= link->last_resend + 20000) {
@@ -987,8 +989,13 @@ static void sync_service(Daemon *daemon)
     uint64_t now = now_us();
     for (unsigned i = 0; i < daemon->link_count; i++) {
         Link *link = &daemon->links[i];
-        if (now >= link->next_send)
+        // The receiver plays one slot per 2.5 ms. poll() may sleep a whole
+        // 10-20 ms tick (OpenBSD, old Linux, Windows), so send every slot
+        // that came due; after a longer stall, restart the pace instead.
+        for (unsigned burst = 0; now >= link->next_send && burst < 64; burst++)
             tx_step(daemon, link, now);
+        if (now >= link->next_send)
+            link->next_send = now + 2500;
         WbPacket packet;
         while (wb_retry(&link->out_tx, now, &packet)) {
             if (!send_udp(daemon, link, &packet))

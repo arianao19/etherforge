@@ -41,7 +41,7 @@ static socklen_t address(const char *ip, int port, struct sockaddr_storage *out)
     hints.ai_socktype = SOCK_DGRAM;
     hints.ai_flags = AI_NUMERICHOST | AI_NUMERICSERV;
     bool ok = !getaddrinfo(ip, service, &hints, &res) && res &&
-              res->ai_addrlen <= sizeof *out;
+              (size_t)res->ai_addrlen <= sizeof *out; // socklen_t is signed on Cygwin
     socklen_t len = ok ? (socklen_t)res->ai_addrlen : 0;
     if (ok) {
         memset(out, 0, sizeof *out);
