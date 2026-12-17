@@ -40,7 +40,7 @@ Bila Anda menyentuh kode merge, sync, atau GC, jalankan juga `make -C semfs stre
 
 Bahasa Inggris adalah bahasa utama; setiap dokumen punya terjemahan bahasa Indonesia di sebelahnya (`*.id.md`). Perbarui file bahasa Inggris sesuai perubahan Anda. Memperbarui terjemahannya juga sangat membantu; bila tidak bisa, sebutkan di patch dan maintainer akan mengerjakannya.
 
-Format dan protokol dispesifikasikan di dokumen modul (`semfs/DESIGN.md`, `wirebus/README.md`). Perubahan format harus memperbarui spesifikasinya di patch yang sama dan harus menjaga file WAL lama tetap bisa dibaca.
+Format dan protokol dispesifikasikan di dokumen modul (`semfs/DESIGN.md`, `wirebus/DESIGN.md`). Perubahan format harus memperbarui spesifikasinya di patch yang sama dan harus menjaga file WAL lama tetap bisa dibaca.
 
 ## Lisensi
 

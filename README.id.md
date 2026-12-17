@@ -58,7 +58,7 @@ Kumpulan komponen sistem kecil dalam C11 murni untuk jaringan rumah/lab: transpo
 
 | Modul | Isi | Dokumen |
 |---|---|---|
-| [`wirebus`](wirebus/) | Transport UDP v2: jitter buffer adaptif, SACK, retry berbasis deadline, paritas XOR, `probe` untuk benchmark | [README](wirebus/README.id.md) |
+| [`wirebus`](wirebus/) | Transport UDP v2: jitter buffer adaptif, SACK, retry berbasis deadline, paritas XOR, `probe` untuk benchmark | [DESIGN](wirebus/DESIGN.id.md) |
 | [`semfs`](semfs/) | WAL `SFW1`, graph/directory index, server 9P2000, daemon `semfsd` dengan sync N node (version vector + LWW + GC tombstone), adapter FUSE | [DESIGN](semfs/DESIGN.id.md) |
 | [`chrono`](chrono/) | Tracer `chrono run -- CMD`: event START/EXIT/RESOURCE (48 byte per event) di ring buffer, bisa ditulis ke WAL semfs | [DESIGN](chrono/DESIGN.id.md) |
 | [`fmdsp`](fmdsp/) | Inti synth FM 6 operator fixed-point (deterministik lintas arsitektur), envelope, CLI render PCM | [DESIGN](fmdsp/DESIGN.id.md) |
@@ -291,7 +291,7 @@ cd wirebus && make probe
 sh mesh.sh 30 42                                           # uji 3 node (butuh SSH ke node)
 ```
 
-Cara membaca hasil dan baseline pengukuran ada di [wirebus/README.id.md](wirebus/README.id.md).
+Cara membaca hasil dan baseline pengukuran ada di [wirebus/DESIGN.id.md](wirebus/DESIGN.id.md).
 
 ## Jaminan data
 
@@ -394,7 +394,7 @@ etherforge/
 
 - [docs/WALKTHROUGH.id.md](docs/WALKTHROUGH.id.md): urutan membaca, satu tulisan diikuti dari awal sampai akhir, invarian, lab, tempat membuat perubahan
 - [CONTRIBUTING.id.md](CONTRIBUTING.id.md): aturan kode, perintah tes yang dijalankan sebelum patch
-- [wirebus/README.id.md](wirebus/README.id.md): format datagram, transport v2, profil, hasil pengukuran
+- [wirebus/DESIGN.id.md](wirebus/DESIGN.id.md): format datagram, transport v2, profil, hasil pengukuran
 - [semfs/DESIGN.id.md](semfs/DESIGN.id.md): format WAL, index, 9P, sync, resolusi konflik, daemon, FUSE
 - [chrono/DESIGN.id.md](chrono/DESIGN.id.md): struktur event, format output, integrasi WAL
 - [fmdsp/DESIGN.id.md](fmdsp/DESIGN.id.md): model FM fixed-point, envelope, API

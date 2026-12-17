@@ -58,7 +58,7 @@ A set of small system components in plain C11 for home/lab networks: real-time U
 
 | Module | Contents | Document |
 |---|---|---|
-| [`wirebus`](wirebus/) | UDP transport v2: adaptive jitter buffer, SACK, deadline-based retry, XOR parity, `probe` for benchmarks | [README](wirebus/README.md) |
+| [`wirebus`](wirebus/) | UDP transport v2: adaptive jitter buffer, SACK, deadline-based retry, XOR parity, `probe` for benchmarks | [DESIGN](wirebus/DESIGN.md) |
 | [`semfs`](semfs/) | `SFW1` WAL, graph/directory index, 9P2000 server, `semfsd` daemon with N-node sync (version vector + LWW + tombstone GC), FUSE adapter | [DESIGN](semfs/DESIGN.md) |
 | [`chrono`](chrono/) | `chrono run -- CMD` tracer: START/EXIT/RESOURCE events (48 bytes per event) in a ring buffer, can be written to the semfs WAL | [DESIGN](chrono/DESIGN.md) |
 | [`fmdsp`](fmdsp/) | 6-operator fixed-point FM synth core (deterministic across architectures), envelope, PCM render CLI | [DESIGN](fmdsp/DESIGN.md) |
@@ -291,7 +291,7 @@ cd wirebus && make probe
 sh mesh.sh 30 42                                           # 3-node test (needs SSH to the nodes)
 ```
 
-How to read the results, and measurement baselines, are in [wirebus/README.md](wirebus/README.md).
+How to read the results, and measurement baselines, are in [wirebus/DESIGN.md](wirebus/DESIGN.md).
 
 ## Data guarantees
 
@@ -394,7 +394,7 @@ etherforge/
 
 - [docs/WALKTHROUGH.md](docs/WALKTHROUGH.md): reading order, one write followed end to end, invariants, labs, where to make a change
 - [CONTRIBUTING.md](CONTRIBUTING.md): code rules, the test commands to run before a patch
-- [wirebus/README.md](wirebus/README.md): datagram format, transport v2, profiles, measurement results
+- [wirebus/DESIGN.md](wirebus/DESIGN.md): datagram format, transport v2, profiles, measurement results
 - [semfs/DESIGN.md](semfs/DESIGN.md): WAL format, index, 9P, sync, conflict resolution, daemon, FUSE
 - [chrono/DESIGN.md](chrono/DESIGN.md): event structure, output format, WAL integration
 - [fmdsp/DESIGN.md](fmdsp/DESIGN.md): fixed-point FM model, envelope, API

@@ -1,6 +1,6 @@
 # wirebus
 
-[English](README.md) | Bahasa Indonesia
+[English](DESIGN.md) | Bahasa Indonesia
 
 Prototipe C11 untuk UDP (IPv4 dan IPv6) di LAN tepercaya. Probe mendukung RTT v1 serta pengukuran aliran v2 dengan jitter buffer adaptif, SACK, retransmisi dan paritas XOR. `LOCAL_IP` dan `PEER_IP` harus satu keluarga; IPv6 link-local memakai zona (`fe80::1%en0`). Transport ini sendiri tidak mengenkripsi; `semfsd --sync-key` menambahkan enkripsi + autentikasi di atasnya.
 
