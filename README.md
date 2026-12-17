@@ -69,27 +69,27 @@ Module dependencies: `semfs` uses `wirebus` (transport and `monotime.h`), `chron
 
 The code uses C11 + POSIX.1-2008, with a C99 + POSIX.1-2001 fallback for old systems. Byte order is always serialized explicitly, so nothing depends on endianness, and 64-bit `off_t` is forced through `-D_FILE_OFFSET_BITS=64`. The only non-POSIX part is the FUSE adapter (optional).
 
-**Verified** matrix (17 December 2026). Rows marked † ran before the last portability fixes (Cygwin, coarse-timer pacing) and were not rerun; the rest ran on the final code:
+**Verified** matrix (17 December 2026). Rows marked † ran on an earlier revision (before the Cygwin, coarse-timer and sync-performance changes) and were not rerun; the rest ran on the final code:
 
 | OS | Architecture | Compiler / libc | `make test` C11 | C99 (`STD=-std=c99`) | ASan + UBSan | Real FUSE |
 |---|---|---|---|---|---|---|
 | macOS 27 | arm64 | Apple clang | ✅ | ✅ | ✅ | ✅ macFUSE |
 | Debian 12 (Raspberry Pi OS) | aarch64 | gcc 12.2, glibc 2.36 | ✅ | ✅ | ✅ | ✅ fuse3, v9fs (9P) |
 | FreeBSD 15.1 | amd64 | clang 19.1 | ✅ | ✅ | ✅ | ✅ fusefs |
-| FreeBSD 15.1 (lib32) † | i386 | clang 19.1 `-m32` | ✅ | - | - | - |
+| FreeBSD 15.1 (lib32) | i386 | clang 19.1 `-m32` | ✅ | - | - | - |
 | FreeBSD 13.0 (UTM VM) | arm64 | clang 11.0.1 | ✅ | ✅ | - | - |
 | OpenBSD 8.0 (UTM VM) | arm64 | clang 22.1.6 | ✅ | ✅ | - (no ASan on this target) | - |
 | Mac OS X 10.6.8 Snow Leopard (UTM VM) † | x86_64 | clang with the 10.6 SDK, built on macOS 27 | ✅ | ✅ | - | - |
-| Windows XP + Cygwin 2.5.2 (UTM VM) | i386 | gcc 5.4.0, newlib | ✅ | ✅ | - | - |
+| Windows XP + Cygwin 2.5.2 (UTM VM) † | i386 | gcc 5.4.0, newlib | ✅ | ✅ | - | - |
 | FreeBSD 10.4 userland, 2017 (chroot) † | amd64 | clang 3.4.1 | ✅ | ✅ | - | - |
 | FreeBSD 9.3 userland, 2014 (chroot) † | amd64 | gcc 4.2.1, clang 3.4.1 | ✅ clang | ✅ gcc, clang | - | - |
-| Debian 12 (container) † | aarch64 | gcc 12.2, glibc 2.36 | ✅ | ✅ | - | - |
-| Alpine 3.25 (container) † | aarch64 | gcc 15.2, **musl** | ✅ | ✅ | - | - |
+| Debian 12 (container) | aarch64 | gcc 12.2, glibc 2.36 | ✅ | ✅ | - | - |
+| Alpine 3.25 (container) | aarch64 | gcc 15.2, **musl** | ✅ | ✅ | - | - |
 | Alpine 3.25 (QEMU) † | x86_64 | gcc 15.2, musl | ✅ | ✅ | - | - |
 | Alpine 3.25 (QEMU) † | **s390x big-endian** | gcc 15.2, musl | ✅ | ✅ | - | - |
-| Debian 8 jessie, 2015 (container) † | aarch64 | gcc 4.9.2, glibc 2.19 | ✅ | ✅ | - | - |
-| Ubuntu 14.04, 2014 (container) † | aarch64 | gcc 4.8.4, glibc 2.19 | ✅ | ✅ | - | - |
-| CentOS 7, 2014 (container) † | aarch64 | gcc 4.8.5, glibc 2.17 | ✅ | ✅ | - | - |
+| Debian 8 jessie, 2015 (container) | aarch64 | gcc 4.9.2, glibc 2.19 | ✅ | ✅ | - | - |
+| Ubuntu 14.04, 2014 (container) | aarch64 | gcc 4.8.4, glibc 2.19 | ✅ | ✅ | - | - |
+| CentOS 7, 2014 (container) | aarch64 | gcc 4.8.5, glibc 2.17 | ✅ | ✅ | - | - |
 | Debian 7 wheezy, 2013 (QEMU, `LDLIBS=-lrt`) † | i386 | gcc 4.7.2, glibc 2.13 | ✅ | ✅ | - | - |
 | Debian 6 squeeze, 2011 (QEMU, `LDLIBS=-lrt`) † | i386 | gcc 4.4.5, glibc 2.11 | - (no C11) | ✅ | - | - |
 
@@ -168,11 +168,12 @@ The semfs suite has also been run with large capacity (`SF_WAL_VALUE_MAX=1 MiB`,
 
 | Operation | macOS arm64, USB SSD | Pi 4 aarch64, USB SSD | FreeBSD amd64, ZFS |
 |---|---:|---:|---:|
-| create / rewrite | 3.9 / 3.7 ms | 1.0 / 1.2 ms | 0.81 / 0.81 ms |
-| random lookup | 0.10 µs | 0.68 µs | 0.48 µs |
-| WAL replay at startup | 1.3 µs/record | 4.9 µs/record | 6.8 µs/record |
+| create / rewrite | 3.8 / 3.8 ms | 1.1 / 1.2 ms | 0.81 / 0.82 ms |
+| random lookup (includes `snprintf` of the name) | 0.15 µs | 0.67 µs | 0.55 µs |
+| WAL replay at startup | 0.44 µs/record | 1.25 µs/record | 1.21 µs/record |
+| sync, 316-byte records, 2 nodes on localhost | 363 KB/s | - | - |
 
-Write time is the physical cost of flushing the disk cache (without `F_FULLFSYNC`, macOS records 16 µs, but the data is still in cache and can be lost on power failure). Apart from the flush, CPU per write is about 16 µs. Lookup uses FNV-1a open addressing hashing, replay uses slicing-by-8 CRC with two `pread` calls per record (header, then the rest), and the write path does one `writev` per record.
+Write time is the physical cost of flushing the disk cache (without `F_FULLFSYNC`, macOS records 16 µs, but the data is still in cache and can be lost on power failure). Apart from the flush, CPU per write is about 16 µs. Lookup uses FNV-1a open addressing hashing, replay uses slicing-by-8 CRC and reads the log through a 320 KiB window (before: two `pread` calls per record, 3.4x to 5.6x slower), and the write path does one `writev` per record. Sync sends one payload per 2.5 ms slot and packs small records into it, so a link carries at most about 400 KB/s; that is the `wirebus` pacing, not CPU.
 
 ## Usage
 
@@ -314,6 +315,7 @@ How to read the results, and measurement baselines, are in [wirebus/DESIGN.md](w
 | Capacity | Fixed at compile time (defaults below). Writes that exceed the limit are rejected before reaching the WAL | Heap-free arena. Raise it through `CPPFLAGS`, see [Capacity](#capacity) |
 | Large files in sync | A record is sent whole. If one fragment is lost, the whole record is resent | With a large `SF_WAL_VALUE_MAX` on a network that drops packets often, sync gets slower (data stays correct) |
 | N-node sync | Max. 8 direct peers and 32 origins (writer nodes) over the WAL's lifetime. Records from a 33rd origin are rejected before reaching the WAL (the WAL can still be replayed); retired origins keep their slot | Fixed arena limit; raise `SF_SYNC_PEERS_MAX`/`SF_INDEX_ORIGINS_MAX` through `CPPFLAGS` |
+| Sync throughput | About 400 KB/s per link: one 1020-byte payload per 2.5 ms slot (small records are packed) | `wirebus` is an isochronous stream sized for latency, not bulk transfer. Bulk transfer would need several payloads per slot (not implemented) |
 | Nodes gone for good | Hold back tombstone GC until the operator runs `semfsd --retire` (see [semfsd](#semfsd-filesystem--sync)). Retire is only safe if that node is really dead and all its writes have spread (the `writes` count in `--members` is the same on all nodes) | Same as Cassandra's `removenode`. A node that turns out to be alive becomes read-only; it rejoins with a new WAL |
 | Conflicts | Last-writer-wins per key: losing concurrent writes are not visible (they remain in the WAL as NOOP) | Deliberate choice; file contents are not merged at the byte level |
 | Concurrent rename | Rename = write new name + delete old name. Two nodes renaming the same file at the same time can produce two copies | Data is never lost (Kleppmann et al. 2022 discuss an atomic *move* operation) |

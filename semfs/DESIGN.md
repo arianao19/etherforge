@@ -52,7 +52,7 @@ Semantics:
 - The writer only appends records at the end of the file; `next_seq = last_seq + 1`.
 - `seq` is the local log number, not the `wirebus` packet number.
 - `sf_wal_open` holds a POSIX write lock (`fcntl F_SETLK`) over the whole file, so a second process (e.g. `chrono --wal` while `semfsd` is running) fails closed. Within one process, a dev/inode registry rejects a second `SfWal` before `open()`, because a POSIX lock is released when *any* fd to that file is closed.
-- `sf_wal_read` keeps the last (seq, offset) cursor; sequential reads (sync send, resend) continue from the cursor, so they are O(1) amortized. Append writes header+key+value with a single `writev`; replay reads one record with two `pread` calls.
+- `sf_wal_read` keeps up to `SF_WAL_CURSORS` (16) (seq, offset) cursors and resumes from the nearest one at or before the requested seq, so each sync link and resend reads sequentially in O(1) amortized even when links sit at different positions. Append writes header+key+value with a single `writev`; replay reads the log through a 320 KiB window, one `pread` per window.
 - `fsync`: user writes (`sf_index_write`, used by 9P/FUSE) are flushed before success is returned, via `sf_wal_durable`: `F_FULLFSYNC` on Darwin (`fsync` there does not empty the disk cache; Apple's man fsync(2)), `fsync` on other systems. Records from peers are not fsynced per record, but `semfsd` fsyncs the WAL before any packet (record or heartbeat) is sent, so a crash never takes back a dot or Lamport value a peer has already seen.
 - `DELETE` is written as a tombstone with an empty value.
 - Replay validates magic, version, lengths, seq order, and CRC before calling the callback.
@@ -152,6 +152,8 @@ Prototype limits: one session per `SfP9Session`, no xattr/lock/symlink yet.
 | 20 | <=1000 | chunk | slice of the WAL record |
 
 The maximum fragment payload is 1020 bytes, which fits in the `wirebus` payload (`WB_BODY` 1184, or 1182 with XOR). A large record is split in order; the receiver reassembles it in the fixed `SfSyncRx` buffer, then validates the WAL header/CRC/seq.
+
+**Packing.** `semfsd` sends one payload per 2.5 ms slot, so one record per payload capped sync at 400 records/s. A payload therefore carries either one fragment of a split record, or several whole records back to back, each as a one-fragment frame (`frag_count` 1, header + `total_len` bytes), up to 1020 bytes. The receiver applies the frames in order and stops at the first one that is neither merged nor a duplicate (a gap or an invalid frame); records before it stay merged. A frame with `frag_count` > 1 is only valid alone. Measured on localhost with 316-byte records: 122 KB/s before, 363 KB/s after.
 
 ### N-node replication (version vector + LWW)
 

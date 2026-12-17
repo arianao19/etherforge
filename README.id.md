@@ -69,27 +69,27 @@ Dependensi antarmodul: `semfs` memakai `wirebus` (transport dan `monotime.h`), `
 
 Kode memakai C11 + POSIX.1-2008, dengan fallback C99 + POSIX.1-2001 untuk sistem lama. Byte order selalu diserialisasi eksplisit, jadi tidak bergantung pada endianness, dan `off_t` 64-bit dipaksa lewat `-D_FILE_OFFSET_BITS=64`. Satu-satunya bagian non-POSIX adalah adapter FUSE (opsional).
 
-Matriks yang **sudah diverifikasi** (17 Desember 2026). Baris bertanda † dijalankan sebelum perbaikan portabilitas terakhir (Cygwin, pacing timer kasar) dan belum diulang; sisanya dijalankan pada kode final:
+Matriks yang **sudah diverifikasi** (17 Desember 2026). Baris bertanda † dijalankan pada revisi sebelumnya (sebelum perubahan Cygwin, timer kasar, dan performa sync) dan belum diulang; sisanya dijalankan pada kode final:
 
 | OS | Arsitektur | Kompiler / libc | `make test` C11 | C99 (`STD=-std=c99`) | ASan + UBSan | FUSE nyata |
 |---|---|---|---|---|---|---|
 | macOS 27 | arm64 | Apple clang | ✅ | ✅ | ✅ | ✅ macFUSE |
 | Debian 12 (Raspberry Pi OS) | aarch64 | gcc 12.2, glibc 2.36 | ✅ | ✅ | ✅ | ✅ fuse3, v9fs (9P) |
 | FreeBSD 15.1 | amd64 | clang 19.1 | ✅ | ✅ | ✅ | ✅ fusefs |
-| FreeBSD 15.1 (lib32) † | i386 | clang 19.1 `-m32` | ✅ | - | - | - |
+| FreeBSD 15.1 (lib32) | i386 | clang 19.1 `-m32` | ✅ | - | - | - |
 | FreeBSD 13.0 (VM UTM) | arm64 | clang 11.0.1 | ✅ | ✅ | - | - |
 | OpenBSD 8.0 (VM UTM) | arm64 | clang 22.1.6 | ✅ | ✅ | - (tidak ada ASan di target ini) | - |
 | Mac OS X 10.6.8 Snow Leopard (VM UTM) † | x86_64 | clang dengan SDK 10.6, di-build di macOS 27 | ✅ | ✅ | - | - |
-| Windows XP + Cygwin 2.5.2 (VM UTM) | i386 | gcc 5.4.0, newlib | ✅ | ✅ | - | - |
+| Windows XP + Cygwin 2.5.2 (VM UTM) † | i386 | gcc 5.4.0, newlib | ✅ | ✅ | - | - |
 | Userland FreeBSD 10.4, 2017 (chroot) † | amd64 | clang 3.4.1 | ✅ | ✅ | - | - |
 | Userland FreeBSD 9.3, 2014 (chroot) † | amd64 | gcc 4.2.1, clang 3.4.1 | ✅ clang | ✅ gcc, clang | - | - |
-| Debian 12 (container) † | aarch64 | gcc 12.2, glibc 2.36 | ✅ | ✅ | - | - |
-| Alpine 3.25 (container) † | aarch64 | gcc 15.2, **musl** | ✅ | ✅ | - | - |
+| Debian 12 (container) | aarch64 | gcc 12.2, glibc 2.36 | ✅ | ✅ | - | - |
+| Alpine 3.25 (container) | aarch64 | gcc 15.2, **musl** | ✅ | ✅ | - | - |
 | Alpine 3.25 (QEMU) † | x86_64 | gcc 15.2, musl | ✅ | ✅ | - | - |
 | Alpine 3.25 (QEMU) † | **s390x big-endian** | gcc 15.2, musl | ✅ | ✅ | - | - |
-| Debian 8 jessie, 2015 (container) † | aarch64 | gcc 4.9.2, glibc 2.19 | ✅ | ✅ | - | - |
-| Ubuntu 14.04, 2014 (container) † | aarch64 | gcc 4.8.4, glibc 2.19 | ✅ | ✅ | - | - |
-| CentOS 7, 2014 (container) † | aarch64 | gcc 4.8.5, glibc 2.17 | ✅ | ✅ | - | - |
+| Debian 8 jessie, 2015 (container) | aarch64 | gcc 4.9.2, glibc 2.19 | ✅ | ✅ | - | - |
+| Ubuntu 14.04, 2014 (container) | aarch64 | gcc 4.8.4, glibc 2.19 | ✅ | ✅ | - | - |
+| CentOS 7, 2014 (container) | aarch64 | gcc 4.8.5, glibc 2.17 | ✅ | ✅ | - | - |
 | Debian 7 wheezy, 2013 (QEMU, `LDLIBS=-lrt`) † | i386 | gcc 4.7.2, glibc 2.13 | ✅ | ✅ | - | - |
 | Debian 6 squeeze, 2011 (QEMU, `LDLIBS=-lrt`) † | i386 | gcc 4.4.5, glibc 2.11 | - (tanpa C11) | ✅ | - | - |
 
@@ -168,11 +168,12 @@ Suite semfs juga pernah dijalankan dengan kapasitas besar (`SF_WAL_VALUE_MAX=1 M
 
 | Operasi | macOS arm64, SSD USB | Pi 4 aarch64, SSD USB | FreeBSD amd64, ZFS |
 |---|---:|---:|---:|
-| create / rewrite | 3,9 / 3,7 ms | 1,0 / 1,2 ms | 0,81 / 0,81 ms |
-| lookup acak | 0,10 µs | 0,68 µs | 0,48 µs |
-| replay WAL saat start | 1,3 µs/record | 4,9 µs/record | 6,8 µs/record |
+| create / rewrite | 3,8 / 3,8 ms | 1,1 / 1,2 ms | 0,81 / 0,82 ms |
+| lookup acak (termasuk `snprintf` nama) | 0,15 µs | 0,67 µs | 0,55 µs |
+| replay WAL saat start | 0,44 µs/record | 1,25 µs/record | 1,21 µs/record |
+| sync, record 316 byte, 2 node di localhost | 363 KB/s | - | - |
 
-Waktu tulis adalah biaya fisik flush cache disk (tanpa `F_FULLFSYNC`, macOS mencatat 16 µs, tetapi data masih di cache dan bisa hilang saat listrik padam). Di luar flush, CPU per tulisan sekitar 16 µs. Lookup memakai hash FNV-1a open addressing, replay memakai CRC slicing-by-8 dengan dua `pread` per record (header, lalu sisanya), dan jalur tulis satu `writev` per record.
+Waktu tulis adalah biaya fisik flush cache disk (tanpa `F_FULLFSYNC`, macOS mencatat 16 µs, tetapi data masih di cache dan bisa hilang saat listrik padam). Di luar flush, CPU per tulisan sekitar 16 µs. Lookup memakai hash FNV-1a open addressing, replay memakai CRC slicing-by-8 dan membaca log lewat window 320 KiB (sebelumnya dua `pread` per record, 3,4x sampai 5,6x lebih lambat), dan jalur tulis satu `writev` per record. Sync mengirim satu payload per slot 2,5 ms dan mengemas record kecil ke dalamnya, jadi satu link membawa paling banyak sekitar 400 KB/s; itu batas pacing `wirebus`, bukan CPU.
 
 ## Pemakaian
 
@@ -314,6 +315,7 @@ Cara membaca hasil dan baseline pengukuran ada di [wirebus/DESIGN.id.md](wirebus
 | Kapasitas | Tetap saat compile (default di bawah). Penulisan yang melebihi batas ditolak sebelum masuk WAL | Arena tanpa heap. Naikkan lewat `CPPFLAGS`, lihat [Kapasitas](#kapasitas) |
 | File besar di sync | Satu record dikirim utuh. Bila satu fragmen hilang, seluruh record dikirim ulang | Dengan `SF_WAL_VALUE_MAX` besar di jaringan yang sering drop paket, sync jadi lebih lambat (data tetap benar) |
 | Sync N node | Maks. 8 peer langsung dan 32 origin (node penulis) seumur WAL. Record dari origin ke-33 ditolak sebelum masuk WAL (WAL tetap bisa di-replay); origin yang sudah di-retire tetap menempati slot | Batas arena tetap; naikkan `SF_SYNC_PEERS_MAX`/`SF_INDEX_ORIGINS_MAX` lewat `CPPFLAGS` |
+| Throughput sync | Sekitar 400 KB/s per link: satu payload 1020 byte per slot 2,5 ms (record kecil dikemas) | `wirebus` adalah stream isokron yang dirancang untuk latensi, bukan transfer massal. Transfer massal butuh beberapa payload per slot (belum diimplementasikan) |
 | Node yang hilang selamanya | Menahan GC tombstone sampai operator menjalankan `semfsd --retire` (lihat [semfsd](#semfsd-filesystem--sync)). Retire hanya aman bila node itu benar-benar mati dan semua tulisannya sudah tersebar (jumlah `writes` di `--members` sama di semua node) | Sama dengan `removenode` Cassandra. Node yang ternyata masih hidup menjadi baca-saja; bergabung lagi dengan WAL baru |
 | Konflik | Last-writer-wins per key: tulisan konkuren yang kalah tidak terlihat (tetap ada di WAL sebagai NOOP) | Pilihan sengaja; merge isi file tidak dikenal di level byte |
 | Rename konkuren | Rename = tulis nama baru + hapus nama lama. Dua node me-rename file yang sama secara bersamaan bisa menghasilkan dua salinan | Tidak pernah kehilangan data (Kleppmann dkk. 2022 membahas operasi *move* atomik) |

@@ -52,7 +52,7 @@ Semantik:
 - Writer hanya menambah record di akhir file; `next_seq = last_seq + 1`.
 - `seq` adalah nomor log lokal, bukan nomor paket `wirebus`.
 - `sf_wal_open` memegang lock tulis POSIX (`fcntl F_SETLK`) atas seluruh file sehingga proses kedua (mis. `chrono --wal` saat `semfsd` jalan) gagal fail-closed. Di dalam satu proses, registri dev/inode menolak `SfWal` kedua sebelum `open()`, karena lock POSIX lepas ketika fd *mana pun* ke file itu ditutup.
-- `sf_wal_read` menyimpan cursor (seq, offset) terakhir; pembacaan berurutan (kirim sync, resend) melanjutkan dari cursor, jadi O(1) amortized. Append menulis header+key+value dengan satu `writev`; replay membaca satu record dengan dua `pread`.
+- `sf_wal_read` menyimpan sampai `SF_WAL_CURSORS` (16) cursor (seq, offset) dan melanjutkan dari cursor terdekat di atau sebelum seq yang diminta, jadi tiap link sync dan resend membaca berurutan dengan O(1) amortized walaupun posisi link berbeda-beda. Append menulis header+key+value dengan satu `writev`; replay membaca log lewat window 320 KiB, satu `pread` per window.
 - `fsync`: tulisan pengguna (`sf_index_write`, dipakai 9P/FUSE) di-flush sebelum sukses dibalas lewat `sf_wal_durable`: `F_FULLFSYNC` di Darwin (`fsync` di sana tidak mengosongkan cache disk; man fsync(2) Apple), `fsync` di sistem lain. Record dari peer tidak di-fsync per record, tetapi `semfsd` mem-`fsync` WAL sebelum paket apa pun (record atau heartbeat) dikirim, sehingga crash tidak pernah menarik kembali dot atau nilai Lamport yang sudah dilihat peer.
 - `DELETE` ditulis sebagai tombstone dengan value kosong.
 - Replay memvalidasi magic, versi, panjang, urutan seq, dan CRC sebelum memanggil callback.
@@ -152,6 +152,8 @@ Header fragmen 20 byte big-endian:
 | 20 | <=1000 | chunk | potongan record WAL |
 
 Payload fragmen maksimum 1020 byte, muat di payload `wirebus` (`WB_BODY` 1184, atau 1182 dengan XOR). Satu record besar dipecah berurutan; receiver merakit di buffer tetap `SfSyncRx`, lalu memvalidasi WAL header/CRC/seq.
+
+**Packing.** `semfsd` mengirim satu payload per slot 2,5 ms, jadi satu record per payload membatasi sync di 400 record/detik. Karena itu satu payload berisi satu fragmen dari record yang dipecah, atau beberapa record utuh berurutan, masing-masing sebagai frame satu fragmen (`frag_count` 1, header + `total_len` byte), sampai 1020 byte. Receiver menerapkan frame berurutan dan berhenti di frame pertama yang bukan hasil merge atau duplikat (gap atau frame tidak valid); record sebelumnya tetap ter-merge. Frame dengan `frag_count` > 1 hanya sah jika sendirian. Diukur di localhost dengan record 316 byte: 122 KB/s sebelumnya, 363 KB/s sesudahnya.
 
 ### Replikasi N node (version vector + LWW)
 
