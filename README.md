@@ -1,7 +1,5 @@
 # etherforge
 
-English | [Bahasa Indonesia](README.id.md)
-
 A set of small system components in plain C11 for home/lab networks: real-time UDP transport, a WAL-based virtual filesystem synced between nodes, and a process tracer. No module has external dependencies (except the optional FUSE), none uses the heap on the hot path, and all are designed to *fail closed*.
 
 > **Status:** a prototype tested across platforms. Sync between nodes can be encrypted and authenticated with `--sync-key`. See [Security](#security).
@@ -349,7 +347,7 @@ The process's static memory is roughly `SF_INDEX_VALUE_BYTES + SF_INDEX_KEY_BYTE
 
 ```
 etherforge/
-├── README.md            this document (README.id.md: Indonesian)
+├── README.md            this document
 ├── LICENSE              0BSD
 ├── CONTRIBUTING.md      how to report bugs and send patches
 ├── SECURITY.md          what is protected, how to report a vulnerability

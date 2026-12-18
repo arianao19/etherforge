@@ -1,7 +1,5 @@
 # Walkthrough
 
-English | [Bahasa Indonesia](WALKTHROUGH.id.md)
-
 A guided tour for engineers who want to read, change, or review etherforge. The README says what the project does and the module docs specify formats and protocols. This document gives the order to read the code in, follows one write through the whole system, and lists the rules a change must keep.
 
 Plan on reading about 6,000 lines of C. Every function named here exists; `grep -n 'name(' */*.c` finds it.

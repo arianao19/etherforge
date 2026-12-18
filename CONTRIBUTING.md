@@ -1,7 +1,5 @@
 # Contributing
 
-English | [Bahasa Indonesia](CONTRIBUTING.id.md)
-
 Patches, bug reports and questions are welcome. Start with [docs/WALKTHROUGH.md](docs/WALKTHROUGH.md); it shows where things live and which rules a change has to keep.
 
 ## Reporting a bug
@@ -37,8 +35,6 @@ make clean
 If you touched merge, sync or GC code, also run `make -C semfs stress`. If you touched portability code, run the suite on at least one Linux and one BSD or macOS system and say which ones in the patch description. CI runs Linux and macOS (C11, C99, sanitizers) and FreeBSD.
 
 ## Documentation
-
-English is the primary language; each document has an Indonesian translation next to it (`*.id.md`). Update the English file with your change. Updating the translation too is welcome; if you cannot, say so in the patch and a maintainer will.
 
 Formats and protocols are specified in the module docs (`semfs/DESIGN.md`, `wirebus/DESIGN.md`). A change to a format must update the spec in the same patch and must keep old WAL files readable.
 

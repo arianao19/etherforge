@@ -1,7 +1,5 @@
 # semfs: offline-first cross-OS semantic and graph filesystem
 
-English | [Bahasa Indonesia](DESIGN.id.md)
-
 ## Goal
 
 `semfs` provides a single cross-OS virtual workspace (`~/brain`) for files, metadata, and graph relations. Data stays readable and writable while a remote node or the Wi-Fi network is down. Inter-node sync uses `wirebus` v2 as a transport pipe, not as the store of truth.
@@ -10,7 +8,6 @@ English | [Bahasa Indonesia](DESIGN.id.md)
 
 - The storage and index core is written in C11 with no external dependencies and no heap allocation on the packet/replay path.
 - The mount layer is separate from the storage core.
-- Nothing here installs packages or changes system or firewall configuration.
 - `wirebus` v2 (P1/P2) is frozen; P3 FEC interleaving stays an optional backlog item.
 - `wirebus` itself provides no authentication or encryption. `semfsd --sync-key` seals every datagram on top of it (see [Sync security](#sync-security)); without a key, use it only on a LAN or a trusted overlay.
 - The wire representation uses explicit widths and big-endian; no pointers or ABI padding.

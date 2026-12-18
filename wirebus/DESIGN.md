@@ -1,7 +1,5 @@
 # wirebus
 
-English | [Bahasa Indonesia](DESIGN.id.md)
-
 C11 prototype for UDP (IPv4 and IPv6) on a trusted LAN. The probe supports v1 RTT and v2 stream measurement with an adaptive jitter buffer, SACK, retransmission and XOR parity. `LOCAL_IP` and `PEER_IP` must be the same family; IPv6 link-local uses a zone (`fe80::1%en0`). The transport itself does not encrypt; `semfsd --sync-key` adds encryption + authentication on top of it.
 
 ## Running

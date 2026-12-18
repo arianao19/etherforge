@@ -1,7 +1,5 @@
 # chrono: C11 ring buffer tracer
 
-English | [Bahasa Indonesia](DESIGN.id.md)
-
 ## Goal
 
 `chrono` is the foundation of a lightweight system/performance tracer for `etherforge`:
@@ -16,7 +14,6 @@ English | [Bahasa Indonesia](DESIGN.id.md)
 - Fixed-size 48-byte event record; `CLOCK_MONOTONIC` timestamp in nanoseconds.
 - The ring has a fixed capacity; when full, the oldest event is overwritten and the `dropped` counter increases.
 - `seq` is monotonic starting at 1, assigned by the ring; `seq` gaps do not occur in the local ring because overwrites are marked as `dropped`.
-- No changes to system configuration, firewall or router; no packages installed.
 - The tracer does not attach to processes owned by other users; only to child processes it creates itself.
 
 ## Event structure
