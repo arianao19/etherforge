@@ -1,0 +1,40 @@
+name: Bug report
+description: Something does not work as documented.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: For security problems use "Report a vulnerability" under the Security tab instead.
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: The commit or release you built.
+    validations:
+      required: true
+  - type: textarea
+    id: platform
+    attributes:
+      label: Platform
+      description: Output of `uname -a` and `cc --version`, and the `make` command you ran. For sync problems, the same for every node involved.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected and what happened
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Output
+      description: Full output of the failing command. For a WAL that will not open, say whether the machine lost power or the process was killed, and keep a copy of the file.
+      render: text
