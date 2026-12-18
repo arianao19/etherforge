@@ -29,6 +29,110 @@ static bool present(const char *path)
     return sf_index_lookup(&index_state, path, &value, &len);
 }
 
+static size_t tag_count(const char *path)
+{
+    SfIndexRef refs[8];
+    size_t count = 0;
+    assert(sf_index_tags(&index_state, path, refs, 8, &count));
+    return count;
+}
+
+static void open_replicated(SfWal *wal, char *path)
+{
+    strcpy(path, "/tmp/semfs-gc3-XXXXXX");
+    int fd = mkstemp(path);
+    assert(fd >= 0 && close(fd) == 0 && unlink(path) == 0);
+    assert(sf_wal_open(wal, path, true, true));
+    SfStamp ident = {55, 0, 0};
+    assert(sf_wal_append_stamped(wal, &ident, SF_WAL_IDENT, NULL, 0, NULL, 0,
+                                 NULL));
+    assert(sf_index_load(&index_state, wal));
+    index_state.gc_candidate = 0; // peers have acked nothing yet
+}
+
+// A rename adds one key per moved tag/edge and its old keys stay as
+// tombstones. Short of slots it must fail before writing anything, not
+// after moving the file and some of its tags.
+static void test_rename_full(void)
+{
+    char path[32];
+    SfWal wal;
+    open_replicated(&wal, path);
+    static const uint8_t tag_x[] = "t/a\0x", tag_y[] = "t/a\0y";
+    assert(put(&wal, "/a"));
+    assert(sf_index_commit(&index_state, &wal, SF_WAL_PUT, tag_x,
+                           sizeof tag_x - 1, NULL, 0, NULL));
+    assert(sf_index_commit(&index_state, &wal, SF_WAL_PUT, tag_y,
+                           sizeof tag_y - 1, NULL, 0, NULL));
+    assert(put(&wal, "/o1") && put(&wal, "/o2") && put(&wal, "/o3"));
+    // 6 live, 2 free; the rename needs 3 new keys.
+    uint64_t tip = wal.next_seq;
+    assert(!sf_index_rename(&index_state, &wal, "/a", "/b", NULL, NULL));
+    assert(wal.next_seq == tip && present("/a") && !present("/b") &&
+           tag_count("/a") == 2 && tag_count("/b") == 0);
+    // Once the peers have seen the removes, their tombstones make room.
+    assert(sf_index_remove(&index_state, &wal, "/o1", NULL) &&
+           sf_index_remove(&index_state, &wal, "/o2", NULL) &&
+           sf_index_remove(&index_state, &wal, "/o3", NULL));
+    index_state.gc_candidate = index_state.lamport;
+    assert(sf_index_rename(&index_state, &wal, "/a", "/b", NULL, NULL));
+    assert(!present("/a") && present("/b") && tag_count("/a") == 0 &&
+           tag_count("/b") == 2);
+    uint32_t entries = index_state.entry_count;
+    assert(sf_wal_close(&wal) && sf_wal_open(&wal, path, false, false));
+    assert(sf_index_load(&index_state, &wal));
+    assert(index_state.entry_count == entries && present("/b") &&
+           tag_count("/b") == 2 && !present("/a"));
+    assert(sf_wal_close(&wal) && unlink(path) == 0);
+}
+
+// A peer's delete of a key we never saw must keep a tombstone (it may still
+// win). With every slot holding a live key it is refused, and nothing is
+// logged, so the peer resends it once there is room.
+static void test_remote_delete_full(void)
+{
+    char path[32];
+    SfWal wal;
+    open_replicated(&wal, path);
+    char name[16];
+    for (unsigned i = 0; i < SF_INDEX_MAX_ENTRIES; i++) {
+        snprintf(name, sizeof name, "/f%u", i);
+        assert(put(&wal, name));
+    }
+    assert(!put(&wal, "/one-more"));
+    char other_path[] = "/tmp/semfs-gc4-XXXXXX";
+    int fd = mkstemp(other_path);
+    assert(fd >= 0 && close(fd) == 0 && unlink(other_path) == 0);
+    SfWal other;
+    assert(sf_wal_open(&other, other_path, true, true));
+    SfStamp stamp = {66, 1, index_state.lamport + 1};
+    assert(sf_wal_append_stamped(&other, &stamp, SF_WAL_DELETE, "p/zz", 4,
+                                 NULL, 0, NULL));
+    static uint8_t record[SF_WAL_RECORD_MAX];
+    size_t len = 0;
+    assert(sf_wal_read(&other, 1, record, sizeof record, &len));
+    uint64_t tip = wal.next_seq;
+    assert(sf_index_commit_remote(&index_state, &wal, record, len) ==
+           SF_INDEX_REMOTE_REJECTED);
+    assert(wal.next_seq == tip && sf_index_vv(&index_state, 66) == 0);
+    // A delete of a key we hold needs no new slot.
+    stamp.lamport = index_state.lamport + 1;
+    assert(sf_wal_truncate(&other, 1));
+    assert(sf_wal_append_stamped(&other, &stamp, SF_WAL_DELETE, "p/f0", 4,
+                                 NULL, 0, NULL));
+    assert(sf_wal_read(&other, 1, record, sizeof record, &len));
+    assert(sf_index_commit_remote(&index_state, &wal, record, len) ==
+           SF_INDEX_REMOTE_APPLIED);
+    assert(!present("/f0") && sf_index_vv(&index_state, 66) == 1);
+    // A damaged record is refused before it can touch the WAL.
+    record[len - 1] ^= 1;
+    tip = wal.next_seq;
+    assert(sf_index_commit_remote(&index_state, &wal, record, len) ==
+           SF_INDEX_REMOTE_REJECTED && wal.next_seq == tip);
+    assert(sf_wal_close(&other) && unlink(other_path) == 0);
+    assert(sf_wal_close(&wal) && unlink(path) == 0);
+}
+
 int main(void)
 {
     char path[] = "/tmp/semfs-gc-XXXXXX";
@@ -149,6 +253,8 @@ int main(void)
     sf_index_init(&index_state);
     assert(sf_index_load(&index_state, &wal));
     assert(sf_wal_close(&wal) && unlink(path) == 0);
+    test_rename_full();
+    test_remote_delete_full();
     puts("gc tests passed");
     return 0;
 }

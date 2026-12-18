@@ -88,13 +88,47 @@ int main(void)
            read_len == 7 && !memcmp(buffer, "updated", 7));
     assert(!sf_mount_write(&mount, "/docs", 0, "x", 1, &seq));
     assert(!sf_mount_write(&mount, "/missing", 0, "x", 1, &seq));
+
+    // Truncate: grow zero-fills, shrink cuts; directories and missing paths
+    // are refused and log nothing.
+    uint64_t tip = wal.next_seq;
+    assert(!sf_mount_truncate(&mount, "/docs", 0));
+    assert(!sf_mount_truncate(&mount, "/missing", 0));
+    assert(!sf_mount_truncate(&mount, "/docs/readme", SF_WAL_VALUE_MAX + 1));
+    assert(wal.next_seq == tip);
+    assert(sf_mount_truncate(&mount, "/docs/readme", 9));
+    assert(sf_mount_read(&mount, "/docs/readme", 0, buffer, 16, &read_len) &&
+           read_len == 9 && !memcmp(buffer, "updated\0\0", 9));
+    assert(sf_mount_truncate(&mount, "/docs/readme", 2));
+    assert(sf_mount_info(&mount, "/docs/readme", &is_dir, &size) &&
+           !is_dir && size == 2);
+    // A zero-length read needs no buffer.
+    assert(sf_mount_read(&mount, "/docs/readme", 0, NULL, 0, &read_len) &&
+           read_len == 0);
+    // Missing arguments, or a mount with no WAL/index, fail cleanly.
+    SfMount empty;
+    sf_mount_init(&empty, NULL, NULL);
+    sf_mount_init(NULL, &wal, &index);
+    assert(!sf_mount_info(&empty, "/", &is_dir, &size));
+    assert(!sf_mount_info(&mount, NULL, &is_dir, &size));
+    assert(!sf_mount_info(&mount, "/", NULL, &size));
+    assert(!sf_mount_read(&empty, "/docs/readme", 0, buffer, 16, &read_len));
+    assert(!sf_mount_read(&mount, "/docs/readme", 0, NULL, 16, &read_len));
+    assert(!sf_mount_read(&mount, "/docs/readme", 0, buffer, 16, NULL));
+    assert(!sf_mount_write(&empty, "/docs/readme", 0, "x", 1, NULL));
+    assert(!sf_mount_write(&mount, NULL, 0, "x", 1, NULL));
+    assert(!sf_mount_truncate(&empty, "/docs/readme", 0));
+    assert(!sf_mount_truncate(NULL, "/docs/readme", 0));
+    assert(!sf_mount_lookup(NULL, "/docs/readme", &value, &value_len));
+    assert(!sf_mount_list(NULL, "/", entries, 8, &count));
+    assert(wal.next_seq == tip + 2);
     assert(sf_wal_close(&wal));
 
     assert(sf_wal_open(&wal, path, false, false));
     assert(sf_index_load(&index, &wal));
     sf_mount_init(&mount, &wal, &index);
     assert(sf_mount_read(&mount, "/docs/readme", 0, buffer, 16, &read_len) &&
-           read_len == 7 && !memcmp(buffer, "updated", 7));
+           read_len == 2 && !memcmp(buffer, "up", 2));
     assert(sf_wal_close(&wal));
     assert(unlink(path) == 0);
     puts("mount tests passed");

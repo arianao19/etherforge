@@ -249,6 +249,24 @@ static void read_drop(const SfWal *wal)
         read_win.owner = NULL;
 }
 
+// A whole record with a later seq inside bytes that claim to be one torn
+// record: a length field was damaged, not an append cut short.
+static bool holds_record(const uint8_t *p, size_t len, uint64_t last_seq)
+{
+    for (size_t i = 1; i + SF_WAL_HEADER <= len; i++) {
+        Head head;
+        if (p[i] != magic[0] || !head_parse(p + i, &head) ||
+            head.seq <= last_seq ||
+            (uint64_t)head.header_len + head.key_len + head.value_len > len - i)
+            continue;
+        const uint8_t *key = p + i + head.header_len;
+        if (crc_record(p + i, head.header_len, key, head.key_len,
+                       key + head.key_len, head.value_len) == get32(p + i + 24))
+            return true;
+    }
+    return false;
+}
+
 // torn_out: the bad bytes can only be an interrupted append (they reach EOF
 // or are crash zero-fill). Anything else is corruption and is never truncated.
 static bool scan_fd(int fd, SfWalApply apply, void *ctx, uint64_t *records_out,
@@ -277,14 +295,22 @@ static bool scan_fd(int fd, SfWalApply apply, void *ctx, uint64_t *records_out,
             return false;
         Head head;
         if (!head_parse(record, &head)) {
+            // Zeros from inside the header on: power loss tore the header at
+            // a sector edge. Like a short tail, nothing after it is lost.
             malformed = true;
-            torn = all_zero(fd, offset, size);
+            torn = all_zero(fd, offset + SF_WAL_HEADER, size);
             break;
         }
         uint64_t total = (uint64_t)head.header_len + head.key_len +
                          head.value_len;
         if (total > size - offset) {
-            malformed = torn = true;
+            // size - offset < total <= SF_WAL_RECORD_MAX: fits the window.
+            record = scan_fetch(fd, win, sizeof win, &win_off, &win_len, size,
+                                offset, (size_t)(size - offset));
+            if (!record)
+                return false;
+            malformed = true;
+            torn = !holds_record(record, (size_t)(size - offset), last_seq);
             break;
         }
         record = scan_fetch(fd, win, sizeof win, &win_off, &win_len, size,
@@ -302,6 +328,7 @@ static bool scan_fd(int fd, SfWalApply apply, void *ctx, uint64_t *records_out,
             // is corruption, never a torn write.
             malformed = true;
             torn = crc != get32(record + 24) &&
+                   !holds_record(record, (size_t)total, last_seq) &&
                    (offset + total == size || all_zero(fd, offset + total, size));
             break;
         }

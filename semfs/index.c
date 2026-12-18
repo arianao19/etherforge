@@ -289,21 +289,28 @@ static bool slots_full(const SfIndex *index, size_t key_len)
            index->key_used + key_len > SF_INDEX_KEY_BYTES;
 }
 
-// Room for one more key after compaction at horizon (O(n) only when full).
-static bool room_for_key(const SfIndex *index, size_t key_len, uint64_t horizon)
+// Room for `keys` more keys of key_bytes in all after compaction at horizon
+// (O(n) only when full).
+static bool room_for_keys(const SfIndex *index, uint64_t keys,
+                          uint64_t key_bytes, uint64_t horizon)
 {
-    if (!slots_full(index, key_len))
+    if (index->entry_count + keys <= SF_INDEX_MAX_ENTRIES &&
+        index->key_used + key_bytes <= SF_INDEX_KEY_BYTES)
         return true;
-    uint32_t count = 0;
-    uint64_t bytes = 0;
+    uint64_t count = 0, bytes = 0;
     for (uint32_t i = 0; i < index->entry_count; i++) {
         if (!droppable(&index->slots[i], horizon)) {
             count++;
             bytes += index->slots[i].key_len;
         }
     }
-    return count < SF_INDEX_MAX_ENTRIES &&
-           bytes + key_len <= SF_INDEX_KEY_BYTES;
+    return count + keys <= SF_INDEX_MAX_ENTRIES &&
+           bytes + key_bytes <= SF_INDEX_KEY_BYTES;
+}
+
+static bool room_for_key(const SfIndex *index, size_t key_len, uint64_t horizon)
+{
+    return room_for_keys(index, 1, key_len, horizon);
 }
 
 static bool store_new(SfIndex *index, unsigned op, const uint8_t *key,
@@ -779,22 +786,45 @@ static bool relinked_key(const uint8_t *key, size_t key_len, const char *path,
     return true;
 }
 
-// Moves (to != NULL) or drops (to == NULL) every tag and edge naming path,
-// so unlink/rename never leave dangling graph entries. Checks key lengths
-// before writing anything.
-static bool relink_fits(const SfIndex *index, const char *path,
-                        const char *to)
+// Rename moves every tag and edge naming path. Checks key lengths and
+// capacity before writing anything: running out halfway left the file moved
+// and some tags on the old name. Old keys stay as tombstones (they may still
+// win against a peer), so none count as freed. src/dst: keys of the names
+// (the file's own value is checked by the first commit, before any write).
+static bool relink_fits(SfIndex *index, const char *path, const char *to,
+                        uint8_t *src, uint8_t *dst, size_t src_len,
+                        size_t dst_len)
 {
     uint8_t moved[SF_WAL_KEY_MAX];
     size_t path_len = strlen(path), moved_len = 0;
+    uint64_t keys = 0, key_bytes = 0, values = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        src[0] = dst[0] = pass ? 'd' : 'p';
+        const SfIndexSlot *from = find_slot(index, src, src_len);
+        if (from && from->live && !find_slot(index, dst, dst_len)) {
+            keys++;
+            key_bytes += dst_len;
+        }
+    }
     for (uint32_t i = 0; i < index->entry_count; i++) {
         const SfIndexSlot *slot = &index->slots[i];
-        if (slot->live &&
-            !relinked_key(slot_key(index, slot), slot->key_len, path,
+        if (!slot->live)
+            continue;
+        if (!relinked_key(slot_key(index, slot), slot->key_len, path,
                           path_len, to, moved, &moved_len))
             return false;
+        if (moved_len && !find_slot(index, moved, moved_len)) {
+            keys++;
+            key_bytes += moved_len;
+        }
+        if (moved_len)
+            values += slot->val_len;
     }
-    return true;
+    uint64_t horizon = index->gc_candidate > index->gc_horizon
+                           ? index->gc_candidate
+                           : index->gc_horizon;
+    return room_for_keys(index, keys, key_bytes, horizon) &&
+           index->value_bytes + values <= SF_INDEX_VALUE_BYTES;
 }
 
 static bool relink(SfIndex *index, SfWal *wal, const char *path,
@@ -886,7 +916,7 @@ bool sf_index_rename(SfIndex *index, SfWal *wal, const char *from,
         return false;
     if ((sf_index_exists(index, to, &to_dir) &&
          (to_dir != from_dir || has_children(index, to, dst_len - 1))) ||
-        !relink_fits(index, from, to))
+        !relink_fits(index, from, to, src, dst, src_len, dst_len))
         return false;
     for (int pass = 0; pass < 2; pass++) {
         src[0] = dst[0] = pass ? 'd' : 'p';

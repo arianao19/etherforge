@@ -7,7 +7,9 @@
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <signal.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -189,8 +191,384 @@ static void test_fs_ops(const char *tmp)
     assert(unlink(tmp) == 0);
 }
 
+static void fresh(char *path)
+{
+    strcpy(path, "/tmp/semfs-indexb-XXXXXX");
+    int fd = mkstemp(path);
+    assert(fd >= 0 && close(fd) == 0 && unlink(path) == 0);
+}
+
+// Malformed paths and arguments are refused by every query, never matched.
+static void test_bad_paths(void)
+{
+    static const char *bad[] = {"", "a", "/a/", "//a", "/a//b", "/a/./b",
+                                "/a/../b", "/.", "/.."};
+    SfIndexEntry entries[2];
+    SfIndexRef refs[2];
+    const uint8_t *value = NULL;
+    size_t count = 9, len = 0;
+    bool is_dir = false;
+    sf_index_init(&index_state);
+    for (unsigned i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        assert(!sf_index_lookup(&index_state, bad[i], &value, &len));
+        assert(!sf_index_exists(&index_state, bad[i], &is_dir));
+        assert(!sf_index_list(&index_state, bad[i], entries, 2, &count) &&
+               count == 0);
+        count = 9;
+        assert(!sf_index_tags(&index_state, bad[i], refs, 2, &count) &&
+               count == 0);
+        count = 9;
+        assert(!sf_index_edges(&index_state, bad[i], refs, 2, &count) &&
+               count == 0);
+    }
+    static char long_path[SF_WAL_KEY_MAX + 1];
+    memset(long_path, 'x', SF_WAL_KEY_MAX);
+    long_path[0] = '/'; // 1024 bytes: key 'p' + path is one over the limit
+    assert(!sf_index_lookup(&index_state, long_path, &value, &len));
+    assert(!sf_index_exists(&index_state, long_path, &is_dir));
+    // A NUL inside a raw key's path, or an empty key, is not a valid key.
+    static const uint8_t nul_key[] = "p/a\0b";
+    assert(!sf_index_can_apply(&index_state, SF_WAL_PUT, nul_key,
+                               sizeof nul_key - 1, 0));
+    assert(!sf_index_can_apply(&index_state, SF_WAL_PUT, NULL, 0, 0));
+    assert(!sf_index_lookup(NULL, "/a", &value, &len) &&
+           !sf_index_lookup(&index_state, NULL, &value, &len) &&
+           !sf_index_exists(&index_state, "/a", NULL) &&
+           !sf_index_list(&index_state, "/", NULL, 0, &count) &&
+           !sf_index_tags(&index_state, "/a", refs, 2, NULL) &&
+           !sf_index_backlinks(NULL, "/a", refs, 2, &count) &&
+           !sf_index_load(NULL, NULL) && !sf_index_ensure_self(NULL, NULL));
+    sf_index_init(NULL);
+    assert(sf_index_vv(NULL, 1) == 0 && !sf_index_retired(NULL, 1, NULL));
+}
+
+// Limits at exactly their edge: the largest key and value fit, one more
+// byte does not, and lists report a full caller buffer instead of cutting.
+static void test_edges_of_limits(void)
+{
+    char tmp[32];
+    fresh(tmp);
+    SfWal wal;
+    assert(sf_wal_open(&wal, tmp, true, true));
+    assert(sf_index_load(&index_state, &wal));
+    static char path[SF_WAL_KEY_MAX + 1];
+    memset(path, 'x', SF_WAL_KEY_MAX);
+    path[0] = '/';
+    path[SF_WAL_KEY_MAX - 1] = 0; // 1023 bytes + 'p' = SF_WAL_KEY_MAX
+    assert(sf_index_write(&index_state, &wal, path, 0, "v", 1, NULL));
+    path[SF_WAL_KEY_MAX - 1] = 'x';
+    assert(!sf_index_write(&index_state, &wal, path, 0, "v", 1, NULL));
+    assert(!sf_index_write(&index_state, &wal, "", 0, "v", 1, NULL));
+    static uint8_t big[SF_WAL_VALUE_MAX];
+    memset(big, 'b', sizeof big);
+    assert(sf_index_write(&index_state, &wal, "/max", 0, big, sizeof big,
+                          NULL));
+    assert(!sf_index_write(&index_state, &wal, "/max", 1, big, sizeof big,
+                           NULL));
+    assert(!sf_index_truncate(&index_state, &wal, "/max",
+                              SF_WAL_VALUE_MAX + 1, NULL));
+    assert(sf_index_truncate(&index_state, &wal, "/max", 2, NULL));
+    expect_value("/max", "bb");
+
+    static const uint8_t tags[2][8] = {"t/max\0a", "t/max\0b"};
+    static const uint8_t edges[2][10] = {"e/max\0/x1", "e/max\0/x2"};
+    for (unsigned i = 0; i < 2; i++) {
+        assert(sf_index_commit(&index_state, &wal, SF_WAL_PUT, tags[i], 7,
+                               NULL, 0, NULL));
+        assert(sf_index_commit(&index_state, &wal, SF_WAL_PUT, edges[i], 9,
+                               NULL, 0, NULL));
+    }
+    SfIndexEntry entries[2];
+    SfIndexRef refs[2];
+    size_t count = 0;
+    assert(!sf_index_list(&index_state, "/", entries, 1, &count) &&
+           count == 1);
+    assert(sf_index_list(&index_state, "/", entries, 2, &count) && count == 2);
+    assert(!sf_index_tags(&index_state, "/max", refs, 1, &count) &&
+           count == 1);
+    assert(!sf_index_edges(&index_state, "/max", refs, 1, &count) &&
+           count == 1);
+    assert(sf_index_backlinks(&index_state, "/x1", refs, 1, &count) &&
+           count == 1 && key_is(&refs[0], "/max"));
+    assert(!sf_index_backlinks(&index_state, "/x1", refs, 0, &count) &&
+           count == 0);
+    assert(sf_wal_close(&wal) && unlink(tmp) == 0);
+}
+
+// Same FNV-1a as index.c: finds keys whose probe chain wraps the table end.
+static uint32_t bucket_of(const char *path)
+{
+    uint32_t h = UINT32_C(2166136261);
+    h = (h ^ 'p') * UINT32_C(16777619);
+    for (const char *p = path; *p; p++)
+        h = (h ^ (uint8_t)*p) * UINT32_C(16777619);
+    return h % SF_INDEX_HASH_SLOTS;
+}
+
+static void test_hash_wrap(void)
+{
+    char tmp[32];
+    fresh(tmp);
+    SfWal wal;
+    assert(sf_wal_open(&wal, tmp, true, true));
+    assert(sf_index_load(&index_state, &wal));
+    char names[3][16];
+    unsigned found = 0;
+    for (unsigned i = 0; found < 3; i++) {
+        snprintf(names[found], sizeof names[0], "/w%u", i);
+        if (bucket_of(names[found]) == SF_INDEX_HASH_SLOTS - 1)
+            found++;
+    }
+    for (unsigned i = 0; i < 3; i++)
+        assert(sf_index_write(&index_state, &wal, names[i], 0, names[i] + 1,
+                              strlen(names[i] + 1), NULL));
+    // The middle key's tombstone stays in the chain; the last stays reachable.
+    assert(sf_index_remove(&index_state, &wal, names[1], NULL));
+    for (unsigned pass = 0; pass < 2; pass++) {
+        const uint8_t *value = NULL;
+        size_t len = 0;
+        expect_value(names[0], names[0] + 1);
+        expect_value(names[2], names[2] + 1);
+        assert(!sf_index_lookup(&index_state, names[1], &value, &len));
+        assert(sf_wal_close(&wal) && sf_wal_open(&wal, tmp, false, false) &&
+               sf_index_load(&index_state, &wal));
+    }
+    assert(sf_wal_close(&wal) && unlink(tmp) == 0);
+}
+
+// Replay of a log this build cannot hold (written by a build with bigger
+// arenas, or by hand) fails as a whole and leaves an empty index: semfsd
+// refuses to start rather than serve part of the log.
+static void test_replay_over_capacity(void)
+{
+    char tmp[32];
+    fresh(tmp);
+    SfWal wal;
+    uint8_t key[32];
+    char name[16];
+    assert(sf_wal_open(&wal, tmp, true, true));
+    for (unsigned i = 0; i <= SF_INDEX_MAX_ENTRIES; i++) {
+        snprintf(name, sizeof name, "/n%u", i);
+        assert(sf_wal_append(&wal, SF_WAL_PUT, key, path_key(key, name), "",
+                             0, NULL));
+    }
+    assert(!sf_index_load(&index_state, &wal));
+    assert(index_state.entry_count == 0 && index_state.last_seq == 0);
+    assert(sf_wal_close(&wal) && unlink(tmp) == 0);
+
+    // Value arena exactly full: /a 1 byte, then maximal values, then the rest
+    // (defaults: 63 x 64 KiB and 64 KiB - 1).
+    static uint8_t big[SF_WAL_VALUE_MAX];
+    memset(big, 'v', sizeof big);
+    assert(sf_wal_open(&wal, tmp, true, true));
+    assert(sf_wal_append(&wal, SF_WAL_PUT, key, path_key(key, "/a"), "1", 1,
+                         NULL));
+    size_t rest = SF_INDEX_VALUE_BYTES - 1;
+    for (unsigned i = 0; rest; i++) {
+        size_t len = rest < sizeof big ? rest : sizeof big;
+        snprintf(name, sizeof name, "/v%u", i);
+        assert(sf_wal_append(&wal, SF_WAL_PUT, key, path_key(key, name), big,
+                             len, NULL));
+        rest -= len;
+    }
+    assert(sf_index_load(&index_state, &wal) &&
+           index_state.value_bytes == SF_INDEX_VALUE_BYTES);
+    uint64_t seq = 0;
+    assert(sf_wal_append(&wal, SF_WAL_PUT, key, path_key(key, "/a"), "12", 2,
+                         &seq)); // grows a value: no room
+    assert(!sf_index_load(&index_state, &wal));
+    assert(sf_wal_truncate(&wal, seq));
+    assert(sf_wal_append(&wal, SF_WAL_PUT, key, path_key(key, "/c"), "1", 1,
+                         &seq)); // new key with a value: no room
+    assert(!sf_index_load(&index_state, &wal));
+    assert(sf_wal_truncate(&wal, seq));
+    assert(sf_wal_append(&wal, SF_WAL_PUT, key, path_key(key, "/a"), "2", 1,
+                         &seq)); // same size: fits in place
+    assert(sf_index_load(&index_state, &wal));
+    expect_value("/a", "2");
+    // The live index refuses the same writes before they reach the WAL.
+    uint64_t tip = wal.next_seq;
+    assert(!sf_index_write(&index_state, &wal, "/a", 0, "12", 2, NULL));
+    assert(!sf_index_write(&index_state, &wal, "/c", 0, "1", 1, NULL));
+    assert(wal.next_seq == tip); // refused before even the IDENT record
+    assert(sf_wal_close(&wal) && unlink(tmp) == 0);
+}
+
+// Records replay must reject; each is cut off again before the next.
+static void test_replay_rejects(void)
+{
+    char tmp[32];
+    fresh(tmp);
+    SfWal wal;
+    assert(sf_wal_open(&wal, tmp, true, true));
+    SfStamp ident = {5, 0, 0}, other_ident = {6, 0, 0}, zero_ident = {0, 0, 0};
+    assert(sf_wal_append_stamped(&wal, &ident, SF_WAL_IDENT, NULL, 0, NULL, 0,
+                                 NULL));
+    const uint8_t no_origin[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+    SfStamp write1 = {5, 1, 1}, gap = {5, 3, 2};
+    uint64_t seq = 0;
+    for (unsigned c = 0; c < 4; c++) {
+        bool ok = c == 0 ? sf_wal_append_stamped(&wal, &other_ident,
+                                                 SF_WAL_IDENT, NULL, 0, NULL,
+                                                 0, &seq)
+                : c == 1 ? sf_wal_append_stamped(&wal, &zero_ident,
+                                                 SF_WAL_IDENT, NULL, 0, NULL,
+                                                 0, &seq)
+                : c == 2 ? sf_wal_append_stamped(&wal, &write1, SF_WAL_RETIRE,
+                                                 NULL, 0, no_origin, 12, &seq)
+                         : sf_wal_append_stamped(&wal, &gap, SF_WAL_NOOP, NULL,
+                                                 0, NULL, 0, &seq);
+        assert(ok && !sf_index_load(&index_state, &wal));
+        assert(sf_wal_truncate(&wal, seq));
+    }
+    assert(sf_index_load(&index_state, &wal) && index_state.self == 5);
+    assert(!sf_index_apply(&index_state, 9, wal.next_seq, &write1, NULL, 0,
+                           NULL, 0));
+    assert(sf_wal_close(&wal) && unlink(tmp) == 0);
+}
+
+static bool limit_file(uint64_t size, struct rlimit *saved)
+{
+    struct rlimit small;
+    assert(getrlimit(RLIMIT_FSIZE, saved) == 0);
+    small = *saved;
+    small.rlim_cur = (rlim_t)size;
+    // Cygwin 2.5 refuses the limit (EINVAL): then nothing fails below.
+    return setrlimit(RLIMIT_FSIZE, &small) == 0;
+}
+
+// Disk full (EFBIG under RLIMIT_FSIZE here, ENOSPC in the field) at each
+// step: the failed write is not in the index or the WAL, and a rename cut
+// between its two records leaves both names, never neither.
+static void test_disk_full(void)
+{
+    char tmp[32];
+    fresh(tmp);
+    SfWal wal;
+    struct rlimit saved;
+    void (*old)(int) = signal(SIGXFSZ, SIG_IGN); // EFBIG instead of a kill
+    assert(sf_wal_open(&wal, tmp, true, true));
+    assert(sf_index_load(&index_state, &wal));
+    // First write of a fresh WAL: its IDENT record does not fit.
+    bool limited = limit_file(20, &saved);
+    bool wrote = sf_index_write(&index_state, &wal, "/r", 0, "data", 4, NULL);
+    assert(setrlimit(RLIMIT_FSIZE, &saved) == 0);
+    assert(limited || wrote); // some systems do not enforce the limit
+    if (!wrote)
+        assert(index_state.self == 0 && wal.valid_end == 0 &&
+               !sf_index_exists(&index_state, "/r", &(bool){0}));
+    if (!wrote)
+        assert(sf_index_write(&index_state, &wal, "/r", 0, "data", 4, NULL));
+
+    // Overwrite that does not fit: old contents stay, in memory and on disk.
+    uint64_t end = wal.valid_end;
+    static uint8_t big[4096];
+    memset(big, 'z', sizeof big);
+    limited = limit_file(end + 100, &saved);
+    wrote = sf_index_write(&index_state, &wal, "/r", 0, big, sizeof big, NULL);
+    assert(setrlimit(RLIMIT_FSIZE, &saved) == 0);
+    assert(limited || wrote);
+    if (!wrote) {
+        assert(wal.valid_end == end);
+        expect_value("/r", "data");
+    }
+
+    // Rename: PUT p/s (48 + 3 + 4 bytes) fits, DELETE p/r (48 + 3) does not.
+    assert(sf_index_write(&index_state, &wal, "/r", 0, "data", 4, NULL));
+    end = wal.valid_end;
+    limited = limit_file(end + 55 + 20, &saved);
+    bool renamed = sf_index_rename(&index_state, &wal, "/r", "/s", NULL, NULL);
+    assert(setrlimit(RLIMIT_FSIZE, &saved) == 0);
+    signal(SIGXFSZ, old);
+    assert(limited || renamed);
+    assert(sf_wal_close(&wal) && sf_wal_open(&wal, tmp, false, false));
+    assert(sf_index_load(&index_state, &wal));
+    expect_value("/s", "data");
+    if (!renamed)
+        expect_value("/r", "data"); // both names; the caller retries
+    assert(sf_wal_close(&wal) && unlink(tmp) == 0);
+}
+
+// If the preflight ever let through a record that replay rejects, the record
+// is taken back out of the WAL. Forced here by moving last_seq past the WAL.
+static void test_rollback(void)
+{
+    char tmp[32];
+    fresh(tmp);
+    SfWal wal;
+    assert(sf_wal_open(&wal, tmp, true, true));
+    assert(sf_index_load(&index_state, &wal));
+    assert(sf_index_write(&index_state, &wal, "/k", 0, "old", 3, NULL));
+    uint64_t tip = wal.next_seq, end = wal.valid_end;
+    index_state.last_seq = UINT64_MAX - 1;
+    assert(!sf_index_write(&index_state, &wal, "/k", 0, "new", 3, NULL));
+    assert(wal.next_seq == tip && wal.valid_end == end &&
+           index_state.last_seq == tip - 1);
+    expect_value("/k", "old");
+    assert(sf_index_write(&index_state, &wal, "/k", 0, "new", 3, NULL));
+    assert(sf_wal_close(&wal) && sf_wal_open(&wal, tmp, false, false) &&
+           sf_index_load(&index_state, &wal));
+    expect_value("/k", "new");
+    assert(sf_wal_close(&wal) && unlink(tmp) == 0);
+}
+
+// Rename argument edges, and a tag carrying a value moving with its path.
+static void test_rename_args(void)
+{
+    char tmp[32];
+    fresh(tmp);
+    SfWal wal;
+    assert(sf_wal_open(&wal, tmp, true, true));
+    assert(sf_index_load(&index_state, &wal));
+    assert(sf_index_write(&index_state, &wal, "/a", 0, "A", 1, NULL));
+    static const uint8_t tag[] = "t/a\0color";
+    assert(sf_index_commit(&index_state, &wal, SF_WAL_PUT, tag,
+                           sizeof tag - 1, (const uint8_t *)"red", 3, NULL));
+    uint64_t tip = wal.next_seq;
+    assert(!sf_index_rename(&index_state, &wal, "/a", "/b/../c", NULL, NULL));
+    assert(!sf_index_rename(&index_state, &wal, "/a", "/", NULL, NULL));
+    assert(!sf_index_rename(&index_state, &wal, "/missing", "/c", NULL, NULL));
+    assert(!sf_index_rename(NULL, &wal, "/a", "/c", NULL, NULL));
+    assert(sf_index_rename(&index_state, &wal, "/a", "/a", NULL, NULL));
+    assert(wal.next_seq == tip); // nothing logged by any of the above
+    assert(sf_index_rename(&index_state, &wal, "/a", "/c", NULL, NULL));
+    SfIndexRef refs[2];
+    size_t count = 0;
+    assert(sf_index_tags(&index_state, "/c", refs, 2, &count) && count == 1 &&
+           key_is(&refs[0], "color"));
+    static const uint8_t moved[] = "t/c\0color";
+    unsigned hits = 0;
+    for (uint32_t i = 0; i < index_state.entry_count; i++) {
+        const SfIndexSlot *slot = &index_state.slots[i];
+        if (slot->live && slot->key_len == sizeof moved - 1 &&
+            !memcmp(index_state.keys + slot->key_off, moved, slot->key_len))
+            hits += slot->val_len == 3 &&
+                    !memcmp(index_state.values + slot->val_off, "red", 3);
+    }
+    assert(hits == 1); // the tag's value moved with it
+    // Listing: a name that prefixes another sorts first; a raw key for "/"
+    // itself is not a child of "/".
+    static const uint8_t root_dir[] = "d/";
+    assert(sf_index_commit(&index_state, &wal, SF_WAL_PUT, root_dir,
+                           sizeof root_dir - 1, NULL, 0, NULL));
+    assert(sf_index_write(&index_state, &wal, "/cab", 0, "x", 1, NULL));
+    SfIndexEntry entries[4];
+    assert(sf_index_list(&index_state, "/", entries, 4, &count) &&
+           count == 2 && child_is(&entries[0], "c", SF_INDEX_FILE) &&
+           child_is(&entries[1], "cab", SF_INDEX_FILE));
+    assert(sf_wal_close(&wal) && unlink(tmp) == 0);
+}
+
 int main(void)
 {
+    test_bad_paths();
+    test_edges_of_limits();
+    test_hash_wrap();
+    test_replay_over_capacity();
+    test_replay_rejects();
+    test_disk_full();
+    test_rollback();
+    test_rename_args();
     char tmp[] = "/tmp/semfs-index-XXXXXX";
     int fd = mkstemp(tmp);
     assert(fd >= 0);

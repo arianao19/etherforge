@@ -290,8 +290,271 @@ static void test_window(void)
     assert(sf_wal_close(&wal) && unlink(path) == 0);
 }
 
+static void write_bytes(const char *path, const uint8_t *bytes, size_t len)
+{
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    assert(fd >= 0 && write(fd, bytes, len) == (ssize_t)len && close(fd) == 0);
+}
+
+// Every record shape (v1/v2, meta, RETIRE, a value crossing a 512-byte
+// sector); ends[i] is the file size after record i + 1.
+enum { SHAPES = 7 };
+static size_t build_shapes(const char *path, uint64_t *ends, uint8_t *bytes,
+                           size_t capacity)
+{
+    static uint8_t value[700];
+    for (size_t i = 0; i < sizeof value; i++)
+        value[i] = (uint8_t)(i * 13 + 1);
+    const uint8_t cut[12] = {0, 0, 0, 42, 0, 0, 0, 0, 0, 0, 0, 3};
+    SfStamp ident = {7, 0, 0}, put = {7, 1, 1}, noop = {9, 1, 2},
+            retire = {7, 2, 3};
+    SfWal wal;
+    assert(sf_wal_open(&wal, path, true, true));
+    assert(sf_wal_append(&wal, SF_WAL_PUT, "pa", 2, "1", 1, NULL));
+    ends[0] = wal.valid_end;
+    assert(sf_wal_append_stamped(&wal, &ident, SF_WAL_IDENT, NULL, 0, NULL, 0,
+                                 NULL));
+    ends[1] = wal.valid_end;
+    assert(sf_wal_append_stamped(&wal, &put, SF_WAL_PUT, "pk", 2, value,
+                                 sizeof value, NULL));
+    ends[2] = wal.valid_end;
+    assert(sf_wal_append(&wal, SF_WAL_DELETE, "pa", 2, NULL, 0, NULL));
+    ends[3] = wal.valid_end;
+    assert(sf_wal_append_stamped(&wal, &noop, SF_WAL_NOOP, NULL, 0, NULL, 0,
+                                 NULL));
+    ends[4] = wal.valid_end;
+    assert(sf_wal_append_stamped(&wal, &retire, SF_WAL_RETIRE, NULL, 0, cut,
+                                 sizeof cut, NULL));
+    ends[5] = wal.valid_end;
+    assert(sf_wal_append(&wal, SF_WAL_PUT, "pz", 2, "last", 4, NULL));
+    ends[6] = wal.valid_end;
+    assert(sf_wal_close(&wal));
+    int fd = open(path, O_RDONLY);
+    assert(fd >= 0 && ends[6] <= capacity &&
+           read(fd, bytes, (size_t)ends[6]) == (ssize_t)ends[6] &&
+           close(fd) == 0);
+    return (size_t)ends[6];
+}
+
+// Records wholly inside the first len bytes.
+static unsigned whole_records(const uint64_t *ends, size_t len)
+{
+    unsigned k = 0;
+    while (k < SHAPES && ends[k] <= len)
+        k++;
+    return k;
+}
+
+// Repair kept exactly k records, and the log takes appends again.
+static void expect_repaired(const char *path, const uint64_t *ends, unsigned k)
+{
+    SfWal wal;
+    assert(sf_wal_open(&wal, path, false, true));
+    assert(wal.next_seq == k + 1 && wal.valid_end == (k ? ends[k - 1] : 0));
+    struct stat st;
+    assert(stat(path, &st) == 0 && (uint64_t)st.st_size == wal.valid_end);
+    assert(sf_wal_append(&wal, SF_WAL_PUT, "pn", 2, "new", 3, NULL));
+    assert(sf_wal_close(&wal));
+    assert(sf_wal_open(&wal, path, false, false) && wal.next_seq == k + 2);
+    unsigned count = 0;
+    assert(sf_wal_scan(&wal, count_records, &count) && count == k + 1);
+    expect_value(&wal, k + 1, "new");
+    assert(sf_wal_close(&wal));
+}
+
+// Power loss at every byte of an append: the file ends there (size not yet
+// grown further) or keeps its size with zeros from there on (extent
+// allocated, data never written). Both shapes repair to the whole records
+// before the cut, and the log accepts appends after it.
+static void test_crash_every_byte(void)
+{
+    char path[] = "/tmp/semfs-walc-XXXXXX";
+    int fd = mkstemp(path);
+    assert(fd >= 0 && close(fd) == 0 && unlink(path) == 0);
+    static uint8_t bytes[2048], damaged[2048];
+    uint64_t ends[SHAPES];
+    size_t size = build_shapes(path, ends, bytes, sizeof bytes);
+    SfWal wal;
+    for (size_t cut = 0; cut <= size; cut++) {
+        unsigned k = whole_records(ends, cut);
+        write_bytes(path, bytes, cut);
+        bool boundary = cut == (k ? ends[k - 1] : 0);
+        // Without repair only a clean record boundary opens.
+        assert(sf_wal_open(&wal, path, false, false) == boundary);
+        if (boundary)
+            assert(sf_wal_close(&wal));
+        expect_repaired(path, ends, k);
+
+        memcpy(damaged, bytes, cut);
+        memset(damaged + cut, 0, size - cut);
+        write_bytes(path, damaged, size);
+        // A record whose cut-off bytes were zero anyway is still whole.
+        while (k < SHAPES && !memcmp(damaged, bytes, (size_t)ends[k]))
+            k++;
+        expect_repaired(path, ends, k);
+    }
+    assert(unlink(path) == 0);
+}
+
+static void put_be32(uint8_t *p, uint32_t value)
+{
+    for (unsigned i = 0; i < 4; i++)
+        p[i] = (uint8_t)(value >> (24 - 8 * i));
+}
+
+// A flipped bit anywhere in a record that has records after it is
+// corruption: open fails and the file keeps every byte, even when the flip
+// lands in a length field and makes the record run past EOF. In the last
+// record a flip may read as a torn append: then only that record goes.
+static void test_bit_flips(void)
+{
+    char path[] = "/tmp/semfs-walb-XXXXXX";
+    int fd = mkstemp(path);
+    assert(fd >= 0 && close(fd) == 0 && unlink(path) == 0);
+    static uint8_t bytes[2048], damaged[2048];
+    uint64_t ends[SHAPES];
+    size_t size = build_shapes(path, ends, bytes, sizeof bytes);
+    SfWal wal;
+    struct stat st;
+    const uint8_t masks[] = {0x01, 0x10, 0x80};
+    for (size_t at = 0; at < size; at++)
+        for (unsigned m = 0; m < sizeof masks; m++) {
+            memcpy(damaged, bytes, size);
+            damaged[at] ^= masks[m];
+            write_bytes(path, damaged, size);
+            assert(!sf_wal_open(&wal, path, false, false));
+            bool last = at >= ends[SHAPES - 2];
+            if (sf_wal_open(&wal, path, false, true)) {
+                assert(last && wal.valid_end == ends[SHAPES - 2]);
+                assert(sf_wal_close(&wal));
+            } else {
+                assert(stat(path, &st) == 0 && (uint64_t)st.st_size == size);
+            }
+        }
+    // Length fields stretched so a middle record ends exactly at EOF, or
+    // past it: the records swallowed by the bad length are still there.
+    for (unsigned r = 0; r + 1 < SHAPES; r++) {
+        uint64_t start = r ? ends[r - 1] : 0;
+        if (bytes[start + 5] == SF_WAL_RETIRE ||
+            bytes[start + 5] == SF_WAL_NOOP || bytes[start + 5] == SF_WAL_IDENT)
+            continue; // fixed lengths: a stretched one fails to parse
+        uint32_t key_len = 2;
+        uint32_t header = bytes[start + 4] == 1 ? SF_WAL_HEADER
+                                                : SF_WAL_HEADER_V2;
+        uint32_t to_eof = (uint32_t)(size - start) - header - key_len;
+        uint32_t lens[] = {to_eof, to_eof + 1, to_eof + 4096};
+        for (unsigned i = 0; i < 3; i++) {
+            memcpy(damaged, bytes, size);
+            put_be32(damaged + start + 20, lens[i]);
+            write_bytes(path, damaged, size);
+            assert(!sf_wal_open(&wal, path, false, true));
+            assert(stat(path, &st) == 0 && (uint64_t)st.st_size == size);
+        }
+    }
+    assert(unlink(path) == 0);
+}
+
+// The file changed under an open WAL (another tool, bit rot): reads fail
+// instead of returning bad bytes, and the next open still sees the damage.
+static void test_changed_under_us(void)
+{
+    char path[] = "/tmp/semfs-walx-XXXXXX";
+    int fd = mkstemp(path);
+    assert(fd >= 0 && close(fd) == 0 && unlink(path) == 0);
+    SfWal wal;
+    assert(sf_wal_open(&wal, path, true, true));
+    for (unsigned i = 0; i < 3; i++)
+        assert(sf_wal_append(&wal, SF_WAL_PUT, "k", 1, "abc", 3, NULL));
+    static uint8_t record[SF_WAL_RECORD_MAX];
+    size_t len = 0;
+    // Records are 32 bytes. Cut to 40: reads past the cut fail.
+    assert(truncate(path, 40) == 0);
+    assert(!sf_wal_read(&wal, 3, record, sizeof record, &len));
+    assert(sf_wal_close(&wal));
+    // Record 1 whole, then a cut record: torn, repaired to 32.
+    assert(sf_wal_open(&wal, path, false, true) && wal.valid_end == 32);
+    assert(sf_wal_read(&wal, 1, record, sizeof record, &len) && len == 32);
+    assert(!sf_wal_read(&wal, 1, record, 31, &len)); // buffer too small
+    assert(!sf_wal_read(&wal, 0, record, sizeof record, &len));
+    assert(!sf_wal_read(&wal, 2, record, sizeof record, &len));
+    for (unsigned i = 0; i < 2; i++)
+        assert(sf_wal_append(&wal, SF_WAL_PUT, "k", 1, "abc", 3, NULL));
+    assert(sf_wal_close(&wal));
+    // A byte of record 2 rots after open validated the log.
+    assert(sf_wal_open(&wal, path, false, false));
+    int raw = open(path, O_RDWR);
+    uint8_t byte = 'X';
+    assert(raw >= 0 && pwrite(raw, &byte, 1, 2 * 32 - 1) == 1 &&
+           close(raw) == 0);
+    assert(!sf_wal_read(&wal, 2, record, sizeof record, &len)); // bad CRC
+    assert(!sf_wal_scan(&wal, NULL, NULL));
+    assert(sf_wal_close(&wal));
+    assert(!sf_wal_open(&wal, path, false, true));
+    struct stat st;
+    assert(stat(path, &st) == 0 && st.st_size == 96 && unlink(path) == 0);
+}
+
+// A process holds at most 16 WALs; the same file never twice (one close
+// would drop the POSIX lock of the other).
+static void test_held_limit(void)
+{
+    char paths[17][32];
+    SfWal wals[17];
+    for (unsigned i = 0; i < 17; i++) {
+        strcpy(paths[i], "/tmp/semfs-walh-XXXXXX");
+        int fd = mkstemp(paths[i]);
+        assert(fd >= 0 && close(fd) == 0);
+    }
+    for (unsigned i = 0; i < 16; i++)
+        assert(sf_wal_open(&wals[i], paths[i], false, false));
+    assert(!sf_wal_open(&wals[16], paths[16], false, false));
+    SfWal again;
+    assert(sf_wal_close(&wals[3]) && sf_wal_open(&wals[16], paths[16], false, false));
+    assert(!sf_wal_open(&again, paths[16], false, false));
+    // Seq exhaustion fails closed, also after a reopen.
+    wals[16].next_seq = UINT64_MAX - 1;
+    uint64_t seq = 0;
+    assert(sf_wal_append(&wals[16], SF_WAL_PUT, "k", 1, NULL, 0, &seq) &&
+           seq == UINT64_MAX - 1);
+    assert(!sf_wal_append(&wals[16], SF_WAL_PUT, "k", 1, NULL, 0, NULL));
+    assert(sf_wal_close(&wals[16]));
+    assert(sf_wal_open(&wals[16], paths[16], false, false) &&
+           wals[16].next_seq == UINT64_MAX);
+    assert(!sf_wal_append(&wals[16], SF_WAL_PUT, "k", 1, NULL, 0, NULL));
+    for (unsigned i = 0; i < 17; i++) {
+        if (i != 3)
+            assert(sf_wal_close(&wals[i]));
+        assert(unlink(paths[i]) == 0);
+    }
+    // Closed or missing handles refuse every call.
+    assert(!sf_wal_open(NULL, paths[0], true, true) &&
+           !sf_wal_open(&again, NULL, true, true));
+    assert(!sf_wal_append(&again, SF_WAL_PUT, "k", 1, NULL, 0, NULL));
+    assert(!sf_wal_scan(&again, NULL, NULL) && !sf_wal_scan(NULL, NULL, NULL));
+    assert(!sf_wal_sync(&again) && !sf_wal_truncate(&again, 1));
+    assert(sf_wal_close(&again) && !sf_wal_close(NULL));
+}
+
+static void test_sync_dir(void)
+{
+    assert(sf_wal_sync_dir("/tmp/semfs-no-such-file")); // /tmp exists
+    assert(sf_wal_sync_dir("/top-level-name"));        // "/"
+    assert(sf_wal_sync_dir("relative-name"));          // "."
+    assert(!sf_wal_sync_dir("/tmp/semfs-no-such-dir/x"));
+    static char deep[5000];
+    memset(deep, 'd', sizeof deep - 1);
+    deep[0] = '/';
+    deep[sizeof deep - 3] = '/';
+    assert(!sf_wal_sync_dir(deep)); // directory name over 4095 bytes
+}
+
 int main(void)
 {
+    test_changed_under_us();
+    test_held_limit();
+    test_sync_dir();
+    test_crash_every_byte();
+    test_bit_flips();
     test_window();
     test_read_window();
     test_failed_append();
