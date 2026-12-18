@@ -109,6 +109,7 @@ typedef struct {
     bool bulk_in;        // the peer streams its log to us over TCP
     uint64_t bulk_retry; // no outgoing catch-up to this peer before then
     uint64_t rejected;   // last record logged as rejected
+    uint64_t reread;     // last record refused once and read again from 1
     uint64_t peer_run;   // run id in the peer's heartbeats; 0: none seen yet
     uint32_t run_epoch;  // highest peer epoch whose restart reset `rx`
 } Link;
@@ -1309,6 +1310,7 @@ static void peer_restarted(Link *link)
     sf_sync_rx_init(&link->rx);
     link->peer_run = 0;
     link->rejected = 0;
+    link->reread = 0;
     request_resend(link);
 }
 
@@ -1342,7 +1344,14 @@ static enum SfSyncResult merge_payload(Daemon *daemon, Link *link,
         &link->rx, &daemon->wal, &daemon->index, bytes, len, &seq);
     if (applied == SF_SYNC_GAP)
         request_resend(link);
-    else if (applied == SF_SYNC_INVALID && seq && seq != link->rejected) {
+    else if (applied == SF_SYNC_INVALID && seq && seq != link->reread) {
+        // A peer that restarted before we heard its new run id is read on past
+        // its new log's start; the refused record keeps it busy, and it sends
+        // that id only when idle. Read it once more from 1: dots dedup.
+        link->reread = seq;
+        sf_sync_rx_init(&link->rx);
+        request_resend(link);
+    } else if (applied == SF_SYNC_INVALID && seq && seq != link->rejected) {
         // The stalled link offers the same record again every 20 ms (and
         // every TCP retry); one line per record, not ~30 a second forever.
         link->rejected = seq;

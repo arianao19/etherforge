@@ -2011,6 +2011,43 @@ static void remove_node(const char *wal, bool keyed)
     assert(unlink(wal) == 0 && (!keyed || unlink(epoch) == 0));
 }
 
+// Without a key, B restarts with another, longer WAL after its old wirebus
+// stream timed out at A. A heard B's run id and read B's old log to its end,
+// so it skips as many new records and refuses the next (a gap in origin n).
+// B sends its new run id only when idle, so A must read B again on its own.
+static void test_peer_longer(void)
+{
+    char wal_a[48], wal_b[48], wal_n[48], sock_a[56], sock_b[56];
+    temp_name(wal_a, sizeof wal_a, "ra");
+    temp_name(wal_b, sizeof wal_b, "rb");
+    temp_name(wal_n, sizeof wal_n, "rn");
+    snprintf(sock_a, sizeof sock_a, "%s.sock", wal_a);
+    snprintf(sock_b, sizeof sock_b, "%s.sock", wal_b);
+    uint32_t origins[3] = {seed_files(wal_a, 'a', 10),
+                           seed_files(wal_b, 'b', 20),
+                           seed_files(wal_n, 'n', 1200)};
+    uint16_t port_a = free_port(), port_b = free_port();
+    while (port_b == port_a)
+        port_b = free_port();
+    pid_t pid_a = spawn_daemon(wal_a, sock_a, port_a, port_b, 801, 802);
+    pid_t pid_b = spawn_daemon(wal_b, sock_b, port_b, port_a, 802, 801);
+    assert(wait_named(sock_a, "b19", "b19"));
+    assert(wait_named(sock_b, "a9", "a9"));
+    sleep_ms(500); // B idles: A learns its run id
+    stop_daemon(pid_b);
+    sleep_ms(1500); // A's wirebus stream from B expires
+    pid_b = spawn_daemon(wal_n, sock_b, port_b, port_a, 802, 801);
+    assert(wait_named(sock_a, "n1199", "n1199"));
+    stop_daemon(pid_a);
+    stop_daemon(pid_b);
+    const char *keys[] = {"/a0", "/a9", "/b0", "/b19", "/n0", "/n1199"};
+    expect_same(wal_a, wal_n, origins, 3, keys, 6);
+    expect_dots_once(wal_a, origins, 3);
+    remove_node(wal_a, false);
+    remove_node(wal_b, false);
+    remove_node(wal_n, false);
+}
+
 // B restarts under the same session with another, shorter WAL file: A had
 // merged B's old log past where the new one ends, and over 1000 records
 // ahead, so with a key the new log comes over TCP. Then B restarts with that
@@ -2291,6 +2328,7 @@ int main(int argc, char **argv)
     test_capacity(key_path);
     test_peer_restart(NULL);
     test_peer_restart(key_path);
+    test_peer_longer();
     test_restore_backup();
     assert(unlink(key_path) == 0);
     puts("daemon tests passed");
