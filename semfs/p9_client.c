@@ -5,12 +5,16 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
-#include <poll.h>
 #include <string.h>
+#include <time.h>
+#ifdef _WIN32
+#include "os.h"
+#else
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/un.h>
-#include <time.h>
 #include <unistd.h>
+#endif
 
 enum { ROOT_FID = 0, WORK_FID = 1, MAX_WELEM = 16, NAME_LEN_MAX = 255 };
 #define DMDIR UINT32_C(0x80000000)

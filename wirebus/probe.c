@@ -1,17 +1,21 @@
 #define _POSIX_C_SOURCE 200809L
 #include "frame.h"
 #include "transport.h"
-#include <sys/socket.h>
-#include <netinet/in.h>
-#include <arpa/inet.h>
-#include <netdb.h>
 #include <errno.h>
-#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#ifdef _WIN32
+#include "os.h"
+#else
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <poll.h>
 #include <unistd.h>
+#endif
 #include "monotime.h"
 
 enum { PORT = 39471, COUNT = 20, WAIT_MS = 300 };
@@ -440,6 +444,9 @@ static int sink(int fd, const Run *r)
 
 int main(int argc, char **argv)
 {
+#ifdef _WIN32
+    os_main_init(&argc, &argv);
+#endif
     bool v2 = argc == 8 && !strcmp(argv[1], "v2");
     char **args = argv + (v2 ? 2 : 1);
     Run run;

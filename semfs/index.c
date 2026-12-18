@@ -4,11 +4,16 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <time.h>
-#include <unistd.h>
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifdef _WIN32
+#include "os.h"
+#else
+#include <unistd.h>
+#endif
 
 static bool valid_path(const uint8_t *path, size_t len)
 {
@@ -567,12 +572,17 @@ static bool append_apply(SfIndex *index, SfWal *wal, const SfStamp *stamp,
 static uint32_t new_origin(void)
 {
     uint32_t id = 0;
+#ifdef _WIN32
+    if (!os_random(&id, sizeof id))
+        id = 0;
+#else
     int fd = open("/dev/urandom", O_RDONLY);
     if (fd >= 0) {
         if (read(fd, &id, sizeof id) != (ssize_t)sizeof id)
             id = 0;
         close(fd);
     }
+#endif
     if (!id) { // no /dev/urandom: mix clock and pid instead
         // ISO C + getpid only: works on every system, no -lrt.
         int stack = 0;

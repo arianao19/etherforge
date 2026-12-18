@@ -8,23 +8,27 @@
 #include "sync.h"
 #include "transport.h"
 
-#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
-#include <netdb.h>
-#include <netinet/in.h>
-#include <poll.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#ifdef _WIN32
+#include "os.h"
+#else
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
-#include <time.h>
 #include <unistd.h>
+#endif
 
 #include "monotime.h"
 
@@ -170,6 +174,25 @@ typedef struct {
 static Daemon daemon_state;
 static volatile sig_atomic_t stop_flag;
 
+#ifdef _WIN32
+// Ctrl+C, Ctrl+Break (kill sends it), closing the console, logoff and
+// shutdown all stop the daemon cleanly. The handler runs on its own thread;
+// returning would end the process at once for the last three, so it waits
+// for main to finish (Windows ends it after a few seconds anyway).
+static BOOL WINAPI handle_console(DWORD event)
+{
+    stop_flag = 1;
+    if (event == CTRL_C_EVENT || event == CTRL_BREAK_EVENT)
+        return TRUE;
+    Sleep(INFINITE);
+    return TRUE;
+}
+
+static void install_signals(void)
+{
+    SetConsoleCtrlHandler(handle_console, TRUE);
+}
+#else
 static void handle_signal(int signal_number)
 {
     (void)signal_number;
@@ -186,6 +209,7 @@ static void install_signals(void)
     sigaction(SIGTERM, &action, NULL);
     signal(SIGPIPE, SIG_IGN);
 }
+#endif
 
 static uint64_t now_us(void)
 {
@@ -500,16 +524,22 @@ static bool open_auth(Daemon *daemon, const Options *options)
     return true;
 }
 
-// Only has to differ between two starts: urandom, else clock and pid.
+// Only has to differ between two starts: urandom (BCryptGenRandom on
+// Windows), else clock and pid.
 static uint64_t new_run_id(void)
 {
     uint64_t id = 0;
+#ifdef _WIN32
+    if (!os_random(&id, sizeof id))
+        id = 0;
+#else
     int fd = open("/dev/urandom", O_RDONLY);
     if (fd >= 0) {
         if (read(fd, &id, sizeof id) != (ssize_t)sizeof id)
             id = 0;
         close(fd);
     }
+#endif
     if (!id)
         id = (uint64_t)time(NULL) << 32 ^ (uint64_t)getpid() << 8 ^ now_us();
     return id ? id : 1;
@@ -1942,6 +1972,9 @@ static int admin(const Options *options)
 
 int main(int argc, char **argv)
 {
+#ifdef _WIN32
+    os_main_init(&argc, &argv);
+#endif
     Options options;
     if (!parse_options(argc, argv, &options)) {
         fprintf(stderr, "invalid arguments; use --help\n");

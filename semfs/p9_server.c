@@ -3,10 +3,14 @@
 
 #include <errno.h>
 #include <string.h>
+#ifdef _WIN32
+#include "os.h"
+#else
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
+#endif
 
 int sf_p9_listen(const char *path)
 {
@@ -28,6 +32,19 @@ int sf_p9_listen(const char *path)
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0)
         return -1;
+#ifdef _WIN32
+    // No umask: the owner-only DACL goes on before listen, and Windows
+    // refuses connects until then.
+    if (bind(fd, (const struct sockaddr *)&address, sizeof address) < 0) {
+        close(fd);
+        return -1;
+    }
+    if (chmod(path, 0600) < 0 || listen(fd, 4) < 0) {
+        close(fd);
+        unlink(path);
+        return -1;
+    }
+#else
     // Owner-only from the first instant: no window between bind and chmod.
     mode_t mask = umask(077);
     int bound = bind(fd, (const struct sockaddr *)&address, sizeof address);
@@ -41,5 +58,6 @@ int sf_p9_listen(const char *path)
         unlink(path);
         return -1;
     }
+#endif
     return fd;
 }

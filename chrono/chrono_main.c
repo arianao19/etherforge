@@ -12,12 +12,17 @@
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
+#ifdef _WIN32
+#include "os.h"
+#include <psapi.h>
+#else
 #include <sys/resource.h>
 #include <sys/time.h>
 #include <sys/types.h>
 #include <sys/wait.h>
-#include <time.h>
 #include <unistd.h>
+#endif
 
 static void usage(const char *program)
 {
@@ -64,6 +69,39 @@ static bool parse_filter(const char *text, uint32_t *mask)
     return true;
 }
 
+#ifdef _WIN32
+// Like time(1): Ctrl+C and Ctrl+Break reach the child (same console) while
+// chrono keeps waiting, then reports. A handler, unlike SetConsoleCtrlHandler
+// (NULL, TRUE), is not inherited by the child.
+static BOOL WINAPI keep_waiting(DWORD event)
+{
+    return event == CTRL_C_EVENT || event == CTRL_BREAK_EVENT;
+}
+
+// CreateProcess, not execvp: the command is searched as Windows does (the
+// directory of chrono, the current one, system directories, then PATH, with
+// .exe added). If it cannot start there is no child, so no events: only the
+// error and the shell's 127 (not found) or 126 (not runnable).
+static HANDLE start_child(char **argv, HANDLE job, DWORD *pid, int *status)
+{
+    DWORD error = 0;
+    HANDLE process = os_create_process(argv, NULL, job, -1, -1, -1, 0, pid,
+                                       &error);
+    if (!process) {
+        char text[256] = "";
+        FormatMessageA(FORMAT_MESSAGE_FROM_SYSTEM |
+                           FORMAT_MESSAGE_IGNORE_INSERTS,
+                       NULL, error, 0, text, sizeof text, NULL);
+        text[strcspn(text, "\r\n")] = 0;
+        fprintf(stderr, "chrono: %s: %s\n", argv[0], text);
+        *status = error == ERROR_FILE_NOT_FOUND ||
+                          error == ERROR_PATH_NOT_FOUND
+                      ? 127
+                      : 126;
+    }
+    return process;
+}
+#else
 static uint64_t timeval_ns(struct timeval time)
 {
     if (time.tv_sec < 0 || time.tv_usec < 0)
@@ -82,9 +120,13 @@ static uint64_t maxrss_bytes(long value)
     return (uint64_t)value * 1024u;
 #endif
 }
+#endif
 
 int main(int argc, char **argv)
 {
+#ifdef _WIN32
+    os_main_init(&argc, &argv);
+#endif
     if (argc < 2 || !strcmp(argv[1], "--help") ||
         !strcmp(argv[1], "-h")) {
         usage(argv[0]);
@@ -139,6 +181,39 @@ int main(int argc, char **argv)
     ChronoRing ring;
     if (!chrono_ring_init(&ring, storage, 8))
         return 1;
+#ifdef _WIN32
+    // The job collects CPU time of the child and everything it starts, as
+    // RUSAGE_CHILDREN does for waited-for descendants.
+    HANDLE job = CreateJobObjectW(NULL, NULL);
+    if (!job) {
+        fprintf(stderr, "chrono: CreateJobObject failed (%lu)\n",
+                (unsigned long)GetLastError());
+        return 1;
+    }
+    SetConsoleCtrlHandler(keep_waiting, TRUE);
+    uint64_t started = (uint64_t)time(NULL);
+    uint64_t start = chrono_now_ns();
+    DWORD pid = 0;
+    int failed = 0;
+    HANDLE process = start_child(&argv[command], job, &pid, &failed);
+    if (!process) {
+        CloseHandle(job);
+        return failed;
+    }
+    if (!chrono_record(&ring, start, CHRONO_START, (uint32_t)pid, 0, 0, 0))
+        return 1;
+    DWORD exit_code = 0;
+    if (WaitForSingleObject(process, INFINITE) != WAIT_OBJECT_0 ||
+        !GetExitCodeProcess(process, &exit_code)) {
+        fprintf(stderr, "chrono: wait failed (%lu)\n",
+                (unsigned long)GetLastError());
+        return 1;
+    }
+    SetConsoleCtrlHandler(keep_waiting, FALSE);
+    uint64_t finish = chrono_now_ns();
+    // The full exit code: an NTSTATUS from a crash is not cut to 8 bits.
+    uint64_t code = exit_code;
+#else
     // Like time(1): a terminal ^C or ^\ stops the child; chrono still reports.
     // Ignored before fork, as system(3) does, so no signal lands in between.
     struct sigaction ignore, old_int, old_quit;
@@ -179,10 +254,29 @@ int main(int argc, char **argv)
         code = (uint64_t)WEXITSTATUS(status);
     else if (WIFSIGNALED(status))
         code = 128u + (uint64_t)WTERMSIG(status);
+#endif
     uint64_t duration = finish >= start ? finish - start : 0;
     if (!chrono_record(&ring, finish, CHRONO_EXIT, (uint32_t)pid, code,
                        duration, 0))
         return 1;
+#ifdef _WIN32
+    // CPU times count in 100 ns units. Peak working set is the child's own:
+    // the job does not track a peak resident size.
+    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION cpu;
+    PROCESS_MEMORY_COUNTERS memory;
+    memset(&cpu, 0, sizeof cpu);
+    memset(&memory, 0, sizeof memory);
+    if (!QueryInformationJobObject(job, JobObjectBasicAccountingInformation,
+                                   &cpu, sizeof cpu, NULL))
+        memset(&cpu, 0, sizeof cpu);
+    if (!GetProcessMemoryInfo(process, &memory, sizeof memory))
+        memset(&memory, 0, sizeof memory);
+    CloseHandle(process);
+    CloseHandle(job);
+    uint64_t user_ns = (uint64_t)cpu.TotalUserTime.QuadPart * 100u;
+    uint64_t sys_ns = (uint64_t)cpu.TotalKernelTime.QuadPart * 100u;
+    uint64_t rss = (uint64_t)memory.PeakWorkingSetSize;
+#else
     struct rusage usage;
     memset(&usage, 0, sizeof usage);
     if (getrusage(RUSAGE_CHILDREN, &usage) < 0)
@@ -190,6 +284,7 @@ int main(int argc, char **argv)
     uint64_t user_ns = timeval_ns(usage.ru_utime);
     uint64_t sys_ns = timeval_ns(usage.ru_stime);
     uint64_t rss = maxrss_bytes(usage.ru_maxrss);
+#endif
     if (!chrono_record(&ring, finish, CHRONO_RESOURCE, (uint32_t)pid, sys_ns,
                        rss, user_ns))
         return 1;

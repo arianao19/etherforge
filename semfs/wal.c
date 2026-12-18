@@ -9,9 +9,13 @@
 #include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
+#ifdef _WIN32
+#include "os.h"
+#else
 #include <sys/stat.h>
 #include <sys/uio.h>
 #include <unistd.h>
+#endif
 
 // The Makefile sets _FILE_OFFSET_BITS=64; a build without it on a 32-bit
 // system would wrap offsets at 2 GiB.
@@ -641,6 +645,11 @@ bool sf_wal_sync_dir(const char *path)
 {
     char dir[4096];
     const char *slash = strrchr(path, '/');
+#ifdef _WIN32
+    const char *back = strrchr(path, '\\');
+    if (back && (!slash || back > slash))
+        slash = back;
+#endif
     size_t len = slash ? (size_t)(slash - path) : 0;
     if (len >= sizeof dir)
         return false;
@@ -652,6 +661,14 @@ bool sf_wal_sync_dir(const char *path)
         memcpy(dir, path, len);
         dir[len] = 0;
     }
+#ifdef _WIN32
+    // NTFS logs directory changes in its journal, which FlushFileBuffers on
+    // a file of the volume writes out, and renames are write-through
+    // (os_rename). A directory cannot be flushed without write access to it,
+    // so only check that it exists.
+    struct stat st;
+    return stat(dir, &st) == 0 && S_ISDIR(st.st_mode);
+#else
     int fd = open(dir, O_RDONLY);
     if (fd < 0)
         return false;
@@ -660,6 +677,7 @@ bool sf_wal_sync_dir(const char *path)
     bool ok = sf_wal_durable(fd) || errno == EINVAL || errno == EBADF;
     close(fd);
     return ok;
+#endif
 }
 
 bool sf_wal_durable(int fd)
@@ -744,11 +762,22 @@ bool sf_wal_compact_to(SfWal *wal, const char *path, SfWalKeep keep,
 
 bool sf_wal_replace(SfWal *wal, SfWal *out, const char *tmp, const char *path)
 {
-    if (!wal || !out || wal->fd < 0 || out->fd < 0 || !tmp || !path ||
-        rename(tmp, path) < 0)
+    if (!wal || !out || wal->fd < 0 || out->fd < 0 || !tmp || !path)
+        return false;
+#ifdef _WIN32
+    // Windows cannot rename over a file that is still open: close the old
+    // log first and, if the rename fails, open it again.
+    sf_wal_close(wal);
+    if (rename(tmp, path) < 0) {
+        (void)sf_wal_open(wal, path, false, false);
+        return false;
+    }
+#else
+    if (rename(tmp, path) < 0)
         return false;
     // path now names the copy: appends must go there from here on.
     sf_wal_close(wal);
+#endif
     read_drop(out);
     *wal = *out;
     out->fd = -1;
