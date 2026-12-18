@@ -23,7 +23,7 @@ First public release.
 
 ### Performance (measured, see README Benchmark)
 
-- WAL replay reads through a 320 KiB window instead of two `pread` calls per record: 3.9x to 5.6x faster startup.
+- WAL replay reads through a 320 KiB window instead of two `pread` calls per record: 3.4x to 5.6x faster startup.
 - Sync packs small records into one 2.5 ms slot: 122 to 363 KB/s with 316-byte records.
 - Catch-up over TCP: 100,000 records of 316 B in 0.36 s instead of 85 s (0.363 to 86 MB/s on localhost).
 - `make_durable` runs only when a record not yet on disk is about to leave, not every 2.5 ms slot; `sf_wal_read` reads through a window and append no longer seeks per record. Together with not streaming back to a peer that is streaming to us: 57 to 86 MB/s for the catch-up above.

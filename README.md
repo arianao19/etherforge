@@ -4,7 +4,7 @@ etherforge keeps a set of files in sync between a few machines on a local networ
 
 The code is C11 (C99 for older compilers) on POSIX. FUSE is the only optional dependency.
 
-> **Status:** a prototype tested across platforms. Sync between nodes can be encrypted and authenticated with `--sync-key`. See [Security](#security).
+> **Status:** prototype. Tested platforms are listed under [Supported platforms](#supported-platforms). Sync between nodes can be encrypted and authenticated with `--sync-key`. See [Security](#security).
 
 ## Contents
 
@@ -49,7 +49,7 @@ Module dependencies: `semfs` uses `wirebus` (transport and `monotime.h`), `chron
 
 The code uses C11 + POSIX.1-2008, with a C99 + POSIX.1-2001 fallback for old systems. Byte order is always serialized explicitly, so nothing depends on endianness, and 64-bit `off_t` is forced through `-D_FILE_OFFSET_BITS=64`. The only non-POSIX part is the FUSE adapter (optional).
 
-**Verified** matrix (18 December 2026; every row ran on the final code):
+Tested platforms (18 December 2026; every row ran on the final code):
 
 | OS | Architecture | Compiler / libc | `make test` C11 | C99 (`STD=-std=c99`) | ASan + UBSan | Real FUSE |
 |---|---|---|---|---|---|---|
@@ -64,9 +64,9 @@ The code uses C11 + POSIX.1-2008, with a C99 + POSIX.1-2001 fallback for old sys
 | FreeBSD 10.4 userland, 2017 (chroot) | amd64 | clang 3.4.1 | ✅ | ✅ | - | - |
 | FreeBSD 9.3 userland, 2014 (chroot) | amd64 | gcc 4.2.1, clang 3.4.1 | ✅ clang | ✅ gcc, clang | - | - |
 | Debian 12 (container) | aarch64 | gcc 12.2, glibc 2.36 | ✅ | ✅ | - | - |
-| Alpine 3.25 (container) | aarch64 | gcc 15.2, **musl** | ✅ | ✅ | - | - |
+| Alpine 3.25 (container) | aarch64 | gcc 15.2, musl | ✅ | ✅ | - | - |
 | Alpine 3.25 (QEMU) | x86_64 | gcc 15.2, musl | ✅ | ✅ | - | - |
-| Alpine 3.25 (QEMU) | **s390x big-endian** | gcc 15.2, musl | ✅ | ✅ | - | - |
+| Alpine 3.25 (QEMU) | s390x big-endian | gcc 15.2, musl | ✅ | ✅ | - | - |
 | Debian 8 jessie, 2015 (container) | aarch64 | gcc 4.9.2, glibc 2.19 | ✅ | ✅ | - | - |
 | Ubuntu 14.04, 2014 (container) | aarch64 | gcc 4.8.4, glibc 2.19 | ✅ | ✅ | - | - |
 | CentOS 7, 2014 (container) | aarch64 | gcc 4.8.5, glibc 2.17 | ✅ | ✅ | - | - |
@@ -95,7 +95,7 @@ make test        # all modules in order, stops at the first failure
 
 Minimum requirements: a C99 or newer compiler and `make` (GNU make or BSD make). The default is `-std=c11`; old compilers use `make STD=-std=c99` (see [Platforms](#supported-platforms)). Optional: `pkg-config` + fuse3 for `semfs_fuse`.
 
-New to the code? [docs/WALKTHROUGH.md](docs/WALKTHROUGH.md) gives a reading order and runs a three-node sync on one machine.
+[docs/WALKTHROUGH.md](docs/WALKTHROUGH.md) gives a reading order and runs a three-node sync on one machine.
 
 ## Build and test
 
@@ -322,7 +322,7 @@ The process's static memory is roughly `SF_INDEX_VALUE_BYTES + SF_INDEX_KEY_BYTE
 - The key file must be a regular file with mode `0600` (like an SSH key). A key readable by other users is rejected and the daemon does not start.
 - Without `--sync-key`, sync runs in plaintext without authentication (compatible with old versions) and the daemon shows a warning. Use it only on a trusted LAN or over a tunnel (WireGuard/Tailscale).
 - **TCP catch-up** (only with `--sync-key`): the daemon listens on TCP at the sync port number. A connection must send an authenticated hello within 2 seconds and is closed at the first frame that fails verification. Its keys come from a separate derivation (channel `b`), so TCP and UDP never share a (key, nonce) pair. One stream is served at a time and extra connections are closed at once, so a connection flood can only push catch-up back to `wirebus`; it cannot stop sync or reach the merge code.
-- The cryptography is implemented in-house without dependencies and tested against official vectors (FIPS 180-4, RFC 4231, RFC 8439), but **has not been audited by a third party**. For sensitive data, still run it over WireGuard. Report vulnerabilities as described in [SECURITY.md](SECURITY.md).
+- The cryptography is in `semfs/auth.c`, tested against the FIPS 180-4, RFC 4231 and RFC 8439 vectors, but **has not been audited by a third party**. For sensitive data, still run it over WireGuard. Report vulnerabilities as described in [SECURITY.md](SECURITY.md).
 - The 9P socket is created with mode `0600`, so only the owning user can connect. The daemon refuses to overwrite a socket path that is not a socket.
 - All network and protocol input is validated for length and range. Unknown or corrupt messages are rejected (*fail-closed*). `semfs/test_fuzz` feeds every such parser mutated and hostile input; run it under ASan/UBSan for a long session with `./test_fuzz 2000000 SEED`.
 - No command in this repo changes system configuration or the firewall, or installs packages.

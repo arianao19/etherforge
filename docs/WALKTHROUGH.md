@@ -71,7 +71,7 @@ Read bottom up. Each step only depends on the ones before it.
 | 9 | `wirebus/transport.h`, `transport.c` | `wb_send`, `wb_receive`, `wb_play` | Real-time delivery with a deadline |
 | 10 | `semfs/semfsd.c` | `main`, `run_daemon`, `sync_service`, `tx_step`, `sync_rx_play` | How everything is wired into one `poll` loop |
 
-The tests are the best examples of each API: `test_wal.c`, `test_index.c`, `test_sync.c` (`make_node`, `offer`), `test_converge.c` (random runs against an oracle).
+The tests show each API in use: `test_wal.c`, `test_index.c`, `test_sync.c` (`make_node`, `offer`), `test_converge.c` (random runs against an oracle).
 
 ## 4. One write, end to end
 

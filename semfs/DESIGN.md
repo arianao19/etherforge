@@ -84,7 +84,7 @@ Rules:
 ## Mapping to `wirebus` v2
 
 - One `wirebus` stream per peer and direction, identified by the sending node's session id.
-- A WAL record is the replication unit. Each link replays the sender's WAL in order; the receiver merges by dot `(origin, oseq)`, so duplicates are free, and asks for a resend from `agreed + 1` when it sees a gap (see N-node replication).
+- A WAL record is the replication unit. Each link replays the sender's WAL in order; the receiver merges by dot `(origin, oseq)`, so duplicates are ignored, and asks for a resend from `agreed + 1` when it sees a gap (see N-node replication).
 - The `wirebus` payload is 1184 bytes (1182 with XOR); records are split into fragments with a 20-byte header (see WAL sync).
 - `wirebus` handles the jitter buffer, SACK, retry deadline, and XOR FEC. `semfs` handles ordering, dedup and resend.
 - The WAL is never compacted: records stay forever, which is what lets a node that was offline catch up from any point.
@@ -118,7 +118,7 @@ Prototype limits: one session per `SfP9Session`, no xattr/lock/symlink yet.
 
 `fallback.h`/`fallback.c` are a neutral adapter holding `SfMount` with `lookup`, `info`, `read`, `list`, and `write` operations on `SfIndex`/`SfWal`. NFS/FUSE adapters call this interface instead of writing the WAL format directly. `test_mount.c` tests info/read/list/write and WAL persistence after reopen and needs no FUSE headers, so it runs on every platform.
 
-`semfs_fuse.c` is a real high-level FUSE3 adapter for the `semfs` virtual directory:
+`semfs_fuse.c` is a high-level FUSE3 adapter for the `semfs` virtual directory:
 
 - `getattr`, `readdir`, `open`, `read`, `write`, `truncate`, `utimens` (no-op) use `SfMount`; `readdir` sends the whole listing with offset 0. The FUSE loop is forced single-threaded (`-s`) because the WAL/index are not thread-safe.
 - `write` follows the same `pwrite` semantics; `truncate` uses `sf_index_truncate` (prefix/zero-fill). `create`, `mkdir`, `unlink`, `rmdir`, `rename` (flags `RENAME_NOREPLACE`/`RENAME_EXCL` supported, other flags `EINVAL`) use the index namespace operations; `chmod`/`chown`/`utimens` are accepted without being stored so that `cp -p` and the copy fallback of `mv` succeed. `xattr` and symlinks are not implemented yet and fail closed through FUSE's default errors.
@@ -128,7 +128,7 @@ Prototype limits: one session per `SfP9Session`, no xattr/lock/symlink yet.
 
 - **9P:** `semfsd` serves `sf_p9_handle` on a local `AF_UNIX` socket. Linux v9fs mounts it (`trans=unix`); `sh test_9p_mount.sh` is the manual mount test and passes on Raspberry Pi OS (kernel 6.12). plan9port `9p` should work but is not tested. Kernel clients that need TCP (for example macOS `mount_9p`) are not supported.
 - **FUSE:** `semfs_fuse` on macOS (macFUSE), FreeBSD (`fusefs.ko`) and Linux (`libfuse3`).
-- **NFS:** not implemented. A read-only loopback server on top of `SfMount` would be the natural next step for clients with neither 9P nor FUSE.
+- **NFS:** not implemented. A read-only loopback server on top of `SfMount` is a possible next step for clients with neither 9P nor FUSE.
 - **Windows/mobile:** no native client. On Windows, `semfsd` and a userspace 9P client can run under WSL2 or Cygwin; mobile is not supported.
 
 ## WAL sync over `wirebus`
@@ -169,7 +169,7 @@ Measured on localhost (macOS arm64): 100,000 records of 316 B, 0.363 MB/s on `wi
 
 ### N-node replication (version vector + LWW)
 
-Free topology: every daemon has 1..`SF_SYNC_PEERS_MAX` (default 8) peers, and records are forwarded, so any connected graph (mesh, chain, star) converges. The design follows established literature:
+Topology: every daemon has 1..`SF_SYNC_PEERS_MAX` (default 8) peers, and records are forwarded, so any connected graph (mesh, chain, star) converges. Mechanisms and their sources:
 
 | Mechanism | Basis |
 |---|---|
@@ -187,7 +187,7 @@ Rules:
 - **Fail-closed:** rejected if there is a gap in one origin's stream, if the origin equals self (the dot came back, for example after restoring a backup), or if an unknown origin carries a timestamp `<= gc_watermark` (it could revive a key whose tombstone has already been GCed, the "death certificate" problem of Demers 1987 / Cassandra *zombies*).
 - **Node identity:** an `IDENT` record with a random 32-bit origin (`/dev/urandom`, fallback clock+pid) is written before the first local write; so `semfsd`, `semfs_fuse`, and `chrono` never share dots. The sync daemon writes it at start so it can be announced from the first heartbeat.
 - **New node:** a sync daemon with an empty WAL rejects local writes (`frozen`) until every peer's log has been caught up once. Its timestamps then sit above the GC horizon its peers use.
-- **Result:** no rebase and no "momentary rollback". Clients only see an old value replaced by the winning value.
+- **Result:** clients see an old value replaced by the winning value; there is no rebase or temporary rollback.
 
 ### Tombstone GC
 
@@ -265,7 +265,7 @@ Suggested implementation order:
 
 1. **Local API** (`index.h`, `fallback.h`): done.
 2. **9P2000 server** (`p9.c` + `semfsd`): done, tested end to end by `test_daemon.c` and `test_p9_server.c` with their own clients. Linux v9fs (`trans=unix`) passes `test_9p_mount.sh`; plan9port is not tested; TCP is not implemented.
-3. **FUSE adapter** (`semfs_fuse`): done; kernel mount test passes on macOS (macFUSE) and FreeBSD 15.1 (fusefs), not yet run on Linux.
+3. **FUSE adapter** (`semfs_fuse`): done; kernel mount test passes on macOS (macFUSE) and FreeBSD 15.1 (fusefs), and Linux (fuse3).
 4. **NFS loopback**: not implemented.
 5. **Windows/mobile**: no native client.
 
@@ -281,7 +281,7 @@ The mount layer only translates filesystem operations into the core API; a mount
 - `fallback.h`, `fallback.c`: neutral `SfMount` adapter (`lookup`, `info`, `read`, `list`, `write`) for NFS/FUSE.
 - `semfs_fuse.c`: high-level FUSE3 adapter on top of `SfMount` (build uses `pkg-config fuse3`).
 - `sync.h`, `sync.c`: WAL record fragmentation/reassembly on top of the `wirebus` v2 payload + duplicate/gap guard.
-- `semfsd.c`: unified daemon/CLI for WAL + index + AF_UNIX 9P + wirebus sync.
+- `semfsd.c`: daemon and CLI for WAL + index + AF_UNIX 9P + wirebus sync.
 - `auth.c` / `auth.h`: SHA-256, HMAC-SHA256, ChaCha20, and sync packet seal/open.
 - `test_auth.c`: official crypto vectors, tamper, wrong key, reflection, epoch replay, in-epoch replay window, per-link and per-channel key isolation, in-place open.
 - `test_wal.c`: tests replay, re-append, torn tail (also a torn record followed by zeros), damaged CRC, locks, v1/v2 records, the read window after truncate and reopen, and a failed append (file size limit) that leaves no bytes behind.
