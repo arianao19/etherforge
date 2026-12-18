@@ -4,6 +4,8 @@ All notable changes are listed here. Dates are UTC. Format: [Keep a Changelog](h
 
 ## Unreleased
 
+## [0.1.0] - 2026-12-18
+
 First public release.
 
 ### Modules
