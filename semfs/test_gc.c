@@ -137,6 +137,58 @@ static void test_remote_delete_full(void)
     assert(sf_wal_close(&wal) && unlink(path) == 0);
 }
 
+// A peer's delete stamped under the logged horizon arrives after it: the
+// live index keeps a tombstone GC may already drop, while replay of the
+// compacted log (the key's PUT now a NOOP) never stores it. Compaction must
+// not count that difference against the copy.
+static void test_compact_droppable(void)
+{
+    char path[32];
+    SfWal wal;
+    open_replicated(&wal, path);
+    char other_path[] = "/tmp/semfs-gc5-XXXXXX";
+    int fd = mkstemp(other_path);
+    assert(fd >= 0 && close(fd) == 0 && unlink(other_path) == 0);
+    SfWal other;
+    assert(sf_wal_open(&other, other_path, true, true));
+    SfStamp put_k = {88, 1, 1}, delete_k = {88, 2, 2};
+    assert(sf_wal_append_stamped(&other, &put_k, SF_WAL_PUT, "p/k", 3, "k", 1,
+                                 NULL));
+    assert(sf_wal_append_stamped(&other, &delete_k, SF_WAL_DELETE, "p/k", 3,
+                                 NULL, 0, NULL));
+    static uint8_t record[SF_WAL_RECORD_MAX];
+    size_t len = 0;
+    assert(sf_wal_read(&other, 1, record, sizeof record, &len));
+    assert(sf_index_commit_remote(&index_state, &wal, record, len) ==
+           SF_INDEX_REMOTE_APPLIED);
+    char name[16];
+    for (unsigned i = 0; i < 6; i++) {
+        snprintf(name, sizeof name, "/t%u", i);
+        assert(put(&wal, name));
+    }
+    for (unsigned i = 0; i < 6; i++) {
+        snprintf(name, sizeof name, "/t%u", i);
+        assert(sf_index_remove(&index_state, &wal, name, NULL));
+    }
+    assert(put(&wal, "/u0")); // 8 slots
+    index_state.gc_candidate = index_state.lamport;
+    assert(put(&wal, "/u1")); // HORIZON, then the six tombstones go
+    uint64_t horizon = index_state.gc_horizon;
+    assert(horizon > delete_k.lamport && index_state.entry_count == 3);
+    assert(sf_wal_read(&other, 2, record, sizeof record, &len));
+    assert(sf_index_commit_remote(&index_state, &wal, record, len) ==
+           SF_INDEX_REMOTE_APPLIED);
+    assert(!present("/k") && index_state.entry_count == 3);
+    assert(sf_index_compact(&index_state, &wal, path));
+    assert(sf_wal_close(&wal) && sf_wal_open(&wal, path, false, true));
+    assert(sf_index_load(&index_state, &wal));
+    assert(!present("/k") && present("/u0") && present("/u1") &&
+           index_state.gc_horizon == horizon &&
+           sf_index_vv(&index_state, 88) == 2);
+    assert(sf_wal_close(&other) && unlink(other_path) == 0);
+    assert(sf_wal_close(&wal) && unlink(path) == 0);
+}
+
 int main(void)
 {
     char path[] = "/tmp/semfs-gc-XXXXXX";
@@ -269,6 +321,7 @@ int main(void)
     assert(sf_wal_close(&wal) && unlink(path) == 0);
     test_rename_full();
     test_remote_delete_full();
+    test_compact_droppable();
     puts("gc tests passed");
     return 0;
 }
