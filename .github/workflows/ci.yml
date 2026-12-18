@@ -37,3 +37,43 @@ jobs:
             make test WERROR=-Werror
             make clean
             make test WERROR=-Werror STD=-std=c99
+
+  # Native Win32 build with mingw-w64 (UCRT). MSYS2 supplies the compiler,
+  # make and sh for the test scripts; the .exe files need none of it.
+  windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [c11, c99]
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: make mingw-w64-ucrt-x86_64-gcc
+      - name: test
+        run: |
+          # The tests use /tmp, which a Windows program reads as \tmp on the
+          # current drive.
+          mkdir -p "$(pwd -W | cut -c1-2)/tmp"
+          case "${{ matrix.mode }}" in
+            c11) make test CC=gcc WERROR=-Werror ;;
+            c99) make test CC=gcc WERROR=-Werror STD=-std=c99 ;;
+          esac
+      - name: system DLLs only
+        run: |
+          objdump -p */*.exe | sed -n 's/^\tDLL Name: //p' | sort -u | tee dlls.txt
+          ! grep -viE '^(kernel32|ws2_32|bcrypt|advapi32|shell32|user32|api-ms-win-[a-z0-9-]+)\.dll$' dlls.txt
+      - name: keep the programs
+        if: matrix.mode == 'c11'
+        uses: actions/upload-artifact@v6
+        with:
+          name: etherforge-windows-x86_64
+          path: |
+            */*.exe
+            chrono/test_cli.sh
