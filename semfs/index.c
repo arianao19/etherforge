@@ -667,7 +667,8 @@ bool sf_index_commit(SfIndex *index, SfWal *wal, unsigned op,
     if (!index || !wal || index->frozen ||
         sf_index_retired(index, index->self, NULL) ||
         !sf_index_can_apply(index, op, key, key_len, value_len) ||
-        (index->self && origin_slot(index, index->self) < 0 &&
+        // A first write logs IDENT for a new origin: it needs a slot too.
+        ((!index->self || origin_slot(index, index->self) < 0) &&
          index->origin_count == SF_INDEX_ORIGINS_MAX))
         return false;
     if (!sf_index_ensure_self(index, wal) || index->lamport == UINT64_MAX || !log_horizon(index, wal, key_len))
@@ -682,10 +683,10 @@ bool sf_index_retire(SfIndex *index, SfWal *wal, uint32_t origin,
                      uint64_t *seq_out)
 {
     if (!index || !wal || !origin || origin_slot(index, origin) < 0 ||
+        ((!index->self || origin_slot(index, index->self) < 0) &&
+         index->origin_count == SF_INDEX_ORIGINS_MAX) ||
         !sf_index_ensure_self(index, wal) || origin == index->self ||
         sf_index_retired(index, index->self, NULL) ||
-        (origin_slot(index, index->self) < 0 &&
-         index->origin_count == SF_INDEX_ORIGINS_MAX) ||
         index->lamport == UINT64_MAX)
         return false;
     uint64_t last = sf_index_vv(index, origin);

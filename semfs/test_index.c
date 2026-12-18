@@ -202,6 +202,145 @@ static void fresh(char *path)
     assert(fd >= 0 && close(fd) == 0 && unlink(path) == 0);
 }
 
+enum { CV_KEYS = 24 };
+static uint32_t cv_len[CV_KEYS], cv_gen[CV_KEYS];
+
+static uint8_t cv_byte(unsigned key, uint32_t gen, size_t at)
+{
+    return (uint8_t)(key * 7 + gen * 31 + at * 13 + (at >> 8));
+}
+
+static void cv_check(void)
+{
+    for (unsigned k = 0; k < CV_KEYS; k++) {
+        char path[16];
+        snprintf(path, sizeof path, "/c%u", k);
+        const uint8_t *value = NULL;
+        size_t len = 0;
+        assert(sf_index_lookup(&index_state, path, &value, &len) &&
+               len == cv_len[k]);
+        for (size_t at = 0; at < len; at++)
+            assert(value[at] == cv_byte(k, cv_gen[k], at));
+    }
+}
+
+// Overwrites of values of many sizes fill the value arena again and again,
+// ~13 MB in all: each compaction slides the live values down in arena order,
+// which after the first round no longer matches slot order. Every value
+// must survive each round and replay.
+static void test_value_compaction(void)
+{
+    char tmp[32];
+    fresh(tmp);
+    SfWal wal;
+    assert(sf_wal_open(&wal, tmp, true, true) &&
+           sf_index_load(&index_state, &wal));
+    static uint8_t value[SF_WAL_VALUE_MAX];
+    uint8_t key[SF_WAL_KEY_MAX];
+    uint32_t seed = 12345, compactions = 0;
+    uint64_t appended = 0;
+    for (unsigned step = 0; appended < 13000000 || compactions < 3; step++) {
+        seed = seed * 1103515245u + 12345u;
+        unsigned k = step < CV_KEYS ? step : (seed >> 8) % CV_KEYS;
+        uint32_t len = 20000 + (seed >> 4) % (SF_WAL_VALUE_MAX - 20000);
+        char path[16];
+        snprintf(path, sizeof path, "/c%u", k);
+        size_t key_len = path_key(key, path);
+        cv_gen[k]++;
+        for (size_t at = 0; at < len; at++)
+            value[at] = cv_byte(k, cv_gen[k], at);
+        uint32_t used = index_state.value_used;
+        assert(sf_index_commit(&index_state, &wal, SF_WAL_PUT, key, key_len,
+                               value, len, NULL));
+        cv_len[k] = len;
+        appended += len;
+        if (index_state.value_used < used + len) { // compacted
+            compactions++;
+            cv_check();
+        }
+    }
+    cv_check();
+    assert(sf_wal_close(&wal) && sf_wal_open(&wal, tmp, false, false) &&
+           sf_index_load(&index_state, &wal));
+    cv_check();
+    assert(sf_wal_close(&wal));
+    assert(unlink(tmp) == 0);
+}
+
+// A legacy (v1) log has no IDENT, yet its deletes set the GC watermark. The
+// node still refuses an unknown writer stamped under it, still takes the
+// next record of its old peer (origin 0, like its own history), and replay
+// and compaction keep all of it.
+static void test_watermark_without_ident(void)
+{
+    char tmp[32], other_path[32];
+    fresh(tmp);
+    fresh(other_path);
+    SfWal wal, other;
+    assert(sf_wal_open(&wal, tmp, true, true));
+    put_path(&wal, "/a", "1", 1);
+    delete_path(&wal, "/a", 2);
+    assert(sf_index_load(&index_state, &wal));
+    assert(!index_state.self && index_state.gc_watermark == 2);
+    index_state.gc_candidate = 0; // as semfsd with peers
+    assert(sf_wal_open(&other, other_path, true, true));
+    put_path(&other, "/x", "x", 1);
+    put_path(&other, "/x", "x", 2);
+    put_path(&other, "/legacy", "L", 3); // the old peer's next record
+    uint8_t key[8];
+    size_t key_len = path_key(key, "/a");
+    SfStamp low = {88, 1, 2}, high = {99, 1, 3};
+    assert(sf_wal_append_stamped(&other, &low, SF_WAL_PUT, key, key_len, "z",
+                                 1, NULL));
+    assert(sf_wal_append_stamped(&other, &high, SF_WAL_PUT, key, key_len, "h",
+                                 1, NULL));
+    static uint8_t record[SF_WAL_RECORD_MAX];
+    size_t len = 0;
+    uint64_t tip = wal.next_seq;
+    assert(sf_wal_read(&other, 4, record, sizeof record, &len));
+    assert(sf_index_commit_remote(&index_state, &wal, record, len) ==
+           SF_INDEX_REMOTE_REJECTED);
+    assert(wal.next_seq == tip);
+    assert(sf_wal_read(&other, 3, record, sizeof record, &len));
+    assert(sf_index_commit_remote(&index_state, &wal, record, len) ==
+           SF_INDEX_REMOTE_APPLIED);
+    assert(sf_wal_read(&other, 5, record, sizeof record, &len));
+    assert(sf_index_commit_remote(&index_state, &wal, record, len) ==
+           SF_INDEX_REMOTE_APPLIED);
+    assert(!index_state.self);
+    expect_value("/legacy", "L");
+    expect_value("/a", "h");
+    assert(sf_wal_close(&other) && unlink(other_path) == 0);
+    assert(sf_index_compact(&index_state, &wal, tmp));
+    assert(sf_wal_close(&wal) && sf_wal_open(&wal, tmp, false, false));
+    assert(sf_index_load(&index_state, &wal));
+    assert(!index_state.self && index_state.gc_watermark == 2 &&
+           sf_index_vv(&index_state, 0) == 3 && sf_index_vv(&index_state, 99) == 1);
+    expect_value("/legacy", "L");
+    expect_value("/a", "h");
+    // Origin table full: a first local write or retirement would need a slot
+    // for its new origin, so it is refused before even IDENT is logged.
+    assert(sf_wal_open(&other, other_path, true, true));
+    for (uint32_t o = 1000; index_state.origin_count < SF_INDEX_ORIGINS_MAX;
+         o++) {
+        SfStamp writer = {o, 1, index_state.lamport + 1};
+        uint64_t seq = 0;
+        assert(sf_wal_append_stamped(&other, &writer, SF_WAL_NOOP, NULL, 0,
+                                     NULL, 0, &seq));
+        assert(sf_wal_read(&other, seq, record, sizeof record, &len));
+        assert(sf_index_commit_remote(&index_state, &wal, record, len) ==
+               SF_INDEX_REMOTE_APPLIED);
+    }
+    tip = wal.next_seq;
+    key_len = path_key(key, "/n");
+    assert(!sf_index_commit(&index_state, &wal, SF_WAL_PUT, key, key_len,
+                            (const uint8_t *)"n", 1, NULL));
+    assert(!sf_index_retire(&index_state, &wal, 1000, NULL));
+    assert(wal.next_seq == tip && !index_state.self);
+    assert(sf_wal_close(&other) && unlink(other_path) == 0);
+    assert(sf_wal_close(&wal) && unlink(tmp) == 0);
+}
+
 // Malformed paths and arguments are refused by every query, never matched.
 static void test_bad_paths(void)
 {
@@ -742,18 +881,42 @@ static void test_compact(void)
     assert(sf_wal_close(&wal) && unlink(tmp) == 0);
 }
 
-int main(int argc, char **argv)
+// Lowest free fd on POSIX, the handle count on Windows.
+static unsigned long open_handles(void)
 {
 #ifdef _WIN32
-    // The child below: no fork, so this program runs again for it.
-    if (argc == 3 && !strcmp(argv[1], "--try-open")) {
-        SfWal other;
-        return sf_wal_open(&other, argv[2], false, false) ? 1 : 0;
-    }
+    DWORD count = 0;
+    assert(GetProcessHandleCount(GetCurrentProcess(), &count));
+    return count;
 #else
-    (void)argc, (void)argv;
+    int fd = dup(1);
+    assert(fd >= 0 && close(fd) == 0);
+    return (unsigned long)fd;
 #endif
+}
+
+// In a second process: the WAL is locked, so open fails and keeps no fd.
+// 0: refused cleanly, 1: opened, 2: refused but an fd leaked.
+static int try_open(const char *path)
+{
+    SfWal other;
+    if (sf_wal_open(&other, path, false, false))
+        return 1;
+    unsigned long before = open_handles(); // after any first-call setup
+    if (sf_wal_open(&other, path, false, false))
+        return 1;
+    return open_handles() == before ? 0 : 2;
+}
+
+int main(int argc, char **argv)
+{
+    // The child below runs this program again: a forked one would inherit
+    // the open-WAL registry and never reach the lock.
+    if (argc == 3 && !strcmp(argv[1], "--try-open"))
+        return try_open(argv[2]);
     test_compact();
+    test_value_compaction();
+    test_watermark_without_ident();
     test_bad_paths();
     test_edges_of_limits();
     test_hash_wrap();
@@ -898,17 +1061,19 @@ int main(int argc, char **argv)
     assert(!sf_index_write(&index_state, &wal, "/grow", SF_WAL_VALUE_MAX, "z",
                            1, NULL));
 
-    // A second process cannot open a WAL that is already held.
+    // A second process cannot open a WAL that is already held, and its
+    // refused open closes the fd it opened.
 #ifdef _WIN32
     char *again[] = {"test_index", "--try-open", tmp, NULL};
     pid_t child = os_spawn(os_self(), again, -1, -1, -1);
     assert(child >= 0);
 #else
+    fflush(NULL);
     pid_t child = fork();
     assert(child >= 0);
     if (!child) {
-        SfWal other;
-        _exit(sf_wal_open(&other, tmp, false, false) ? 1 : 0);
+        execl(argv[0], argv[0], "--try-open", tmp, (char *)NULL);
+        _exit(127);
     }
 #endif
     int status = 0;
