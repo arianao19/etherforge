@@ -1784,7 +1784,8 @@ static unsigned count_lines(const char *path, const char *needle)
 // WALs still replay.
 static void test_capacity(const char *key_path)
 {
-    char wal[2][48], sock[2][56], log[2][56];
+    // gcc sizes wal[i] as the whole array in -Wformat-truncation.
+    char wal[2][48], sock[2][sizeof wal + 5], log[2][sizeof wal + 4];
     uint32_t origin[2];
     unsigned files[2] = {2500, 2000};
     uint16_t port[2] = {free_port(), 0};
@@ -1863,7 +1864,7 @@ static void test_capacity(const char *key_path)
         assert(sf_wal_close(&w));
         // The stalled link retries every 20 ms; it is logged once.
         assert(count_lines(log[i], "rejected record") == 1);
-        char epoch[64];
+        char epoch[sizeof wal + 6];
         snprintf(epoch, sizeof epoch, "%s.epoch", wal[i]);
         assert(unlink(epoch) == 0 && unlink(log[i]) == 0 &&
                unlink(wal[i]) == 0);
