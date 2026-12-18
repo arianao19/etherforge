@@ -40,4 +40,4 @@ Formats and protocols are specified in the module docs (`semfs/DESIGN.md`, `wire
 
 ## License
 
-By contributing you agree that your contribution is released under the [0BSD license](LICENSE).
+By contributing you agree that your contribution is released under the [ISC license](LICENSE).

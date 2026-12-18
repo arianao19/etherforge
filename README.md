@@ -334,7 +334,7 @@ Static memory per process is roughly `SF_INDEX_VALUE_BYTES + SF_INDEX_KEY_BYTES 
 ```
 etherforge/
 ├── README.md            this document
-├── LICENSE              0BSD
+├── LICENSE              ISC
 ├── CONTRIBUTING.md      how to report bugs and send patches
 ├── SECURITY.md          what is protected, how to report a vulnerability
 ├── CODE_OF_CONDUCT.md
@@ -379,4 +379,4 @@ etherforge/
 
 ## License
 
-[0BSD](LICENSE): free to use, modify, and distribute for any purpose, with no attribution requirement.
+[ISC](LICENSE): free to use, modify, and distribute for any purpose, as long as the copyright notice and the license text stay with the copies.
