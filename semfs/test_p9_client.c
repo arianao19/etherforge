@@ -15,6 +15,7 @@
 #include "os.h"
 #else
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
@@ -47,7 +48,8 @@ enum {
     M_ZERO_WRITE, // Rwrite count 0
     M_FLIP, // flip one bit of the reply
     M_STAT_TRAILING, // Rstat entry one byte longer, every size agrees
-    M_QID_TYPE // Rattach root qid of type 0x01, not a directory
+    M_QID_TYPE, // Rattach root qid of type 0x01, not a directory
+    M_TRICKLE // the reply one byte per 100 ms
 };
 
 typedef struct {
@@ -252,6 +254,15 @@ static void serve(int fd, const Script *s)
         if (!sf_p9_handle(&child_session, request, size, response,
                           sizeof response, &len))
             _exit(1);
+        if (hit && s->mode == M_TRICKLE) {
+            for (size_t i = 0; i < len; i++) {
+                struct timespec pause = {0, 100000000L};
+                nanosleep(&pause, NULL);
+                if (!io_all(fd, response + i, 1, true))
+                    _exit(0);
+            }
+            continue;
+        }
         if (hit && s->mode == M_HALF) {
             (void)io_all(fd, response, len / 2, true);
             _exit(0);
@@ -682,6 +693,26 @@ static void test_malformed(void)
     assert(waited >= 0.25 && waited < 5);
     assert(client.fd < 0);
     stop(pid);
+
+    // Nor does one that answers a byte at a time: the timeout covers the
+    // whole call. The call starts in the first 100 ms of a second of the
+    // monotonic clock, so a deadline kept in whole seconds would run ~1 s.
+    pid = start(at(SF_P9_TWRITE, 0, M_TRICKLE), 300, NULL);
+    assert(sf_p9c_create(&client, "/f", false) == 0);
+    for (;;) {
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        if (t0.tv_nsec < 100000000L)
+            break;
+        struct timespec pause = {0, 1000000000L - t0.tv_nsec};
+        nanosleep(&pause, NULL);
+    }
+    assert(sf_p9c_write(&client, "/f", 0, "x", 1) == -EIO);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    waited = (double)(t1.tv_sec - t0.tv_sec) +
+             (double)(t1.tv_nsec - t0.tv_nsec) / 1e9;
+    assert(waited >= 0.25 && waited < 0.85);
+    assert(client.fd < 0);
+    stop(pid);
 }
 
 // A server that closes mid-call fails it at once, not after the timeout;
@@ -792,6 +823,48 @@ static pid_t spawn_semfsd(const char *wal, const char *sock)
     return -1;
 }
 
+// A listener whose backlog is full: Linux makes a blocking connect wait for
+// room (BSD and macOS refuse it), so the client connects nonblocking.
+static void test_full_backlog(void)
+{
+#ifndef _WIN32
+    char path[] = "/tmp/semfs-backlog-XXXXXX";
+    int fd = mkstemp(path);
+    assert(fd >= 0 && close(fd) == 0 && unlink(path) == 0);
+    struct sockaddr_un a;
+    memset(&a, 0, sizeof a);
+    a.sun_family = AF_UNIX;
+    strcpy(a.sun_path, path);
+    int listener = socket(AF_UNIX, SOCK_STREAM, 0);
+    assert(listener >= 0 && bind(listener, (struct sockaddr *)&a, sizeof a) == 0 &&
+           listen(listener, 0) == 0);
+    int queued[64];
+    unsigned count = 0;
+    bool full = false;
+    while (!full && count < 64) {
+        fd = socket(AF_UNIX, SOCK_STREAM, 0);
+        assert(fd >= 0 && fcntl(fd, F_SETFL, O_NONBLOCK) == 0);
+        if (connect(fd, (struct sockaddr *)&a, sizeof a) == 0 ||
+            errno == EINPROGRESS) {
+            queued[count++] = fd;
+        } else {
+            full = true;
+            close(fd);
+        }
+    }
+    if (full) {
+        SfP9Client c;
+        sf_p9c_init(&c, path, 300);
+        alarm(10); // a blocking connect ends the test here
+        assert(sf_p9c_connect(&c) < 0 && c.fd < 0);
+        alarm(0);
+    }
+    while (count)
+        close(queued[--count]);
+    assert(close(listener) == 0 && unlink(path) == 0);
+#endif
+}
+
 // The real daemon: one writer, survives client loss, client reconnects.
 static void test_semfsd(void)
 {
@@ -853,6 +926,7 @@ int main(int argc, char **argv)
     test_malformed();
     test_short_write();
     test_peer_close();
+    test_full_backlog();
     test_fuzz(132); // every type, at several positions and both msizes
     test_semfsd();
     puts("p9 client tests passed");
