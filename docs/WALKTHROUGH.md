@@ -14,7 +14,7 @@ Plan on reading about 6,000 lines of C. Every function named here exists; `grep 
 - [4. One write, end to end](#4-one-write-end-to-end)
 - [5. Replication, step by step](#5-replication-step-by-step)
 - [6. wirebus internals](#6-wirebus-internals)
-- [7. chrono and fmdsp](#7-chrono-and-fmdsp)
+- [7. chrono](#7-chrono)
 - [8. Invariants and the tests that hold them](#8-invariants-and-the-tests-that-hold-them)
 - [9. More labs](#9-more-labs)
 - [10. Where to make a change](#10-where-to-make-a-change)
@@ -22,7 +22,6 @@ Plan on reading about 6,000 lines of C. Every function named here exists; `grep 
 ## 1. Map
 
 ```
-fmdsp    standalone: fixed-point FM synth, no dependency
 wirebus  UDP transport: framing, jitter buffer, SACK, deadline retry, XOR FEC
 semfs    WAL + index + 9P + N-node sync (uses wirebus)
 chrono   process tracer that can log a run into a semfs WAL (uses semfs)
@@ -131,11 +130,10 @@ Every node runs the same loop for each peer (a *link*).
 
 `probe.c` is a measuring tool on top of the same API; `mesh.sh` runs it across three machines.
 
-## 7. chrono and fmdsp
+## 7. chrono
 
 **chrono** (`chrono_main.c`): `fork` + `execvp`, ignore `SIGINT`/`SIGQUIT` while waiting (like `time(1)`), record START, EXIT and RESOURCE (`getrusage`) events in a fixed ring (`chrono.c`). With `--wal`, `chrono_wal_write` stores the whole run as one record `p/chrono/<start_seconds>-<pid>` through `sf_index_commit`, so a run is never half-stored.
 
-**fmdsp** (`fmdsp.c`): six operators in three modulator to carrier pairs, phase accumulators in 32-bit integers, a 65-entry quarter-wave sine table with integer interpolation, linear attack/release envelope. No floating point, so the output is bit-identical everywhere (`test_fmdsp.c` checks golden checksums). `FmdspLive` hands parameters to the audio thread through relaxed atomic loads and stores.
 
 ## 8. Invariants and the tests that hold them
 

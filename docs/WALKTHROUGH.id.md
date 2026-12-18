@@ -14,7 +14,7 @@ Siapkan waktu untuk membaca sekitar 6.000 baris C. Setiap fungsi yang disebut di
 - [4. Satu tulisan, dari awal sampai akhir](#4-satu-tulisan-dari-awal-sampai-akhir)
 - [5. Replikasi, langkah demi langkah](#5-replikasi-langkah-demi-langkah)
 - [6. Bagian dalam wirebus](#6-bagian-dalam-wirebus)
-- [7. chrono dan fmdsp](#7-chrono-dan-fmdsp)
+- [7. chrono](#7-chrono)
 - [8. Invarian dan tes yang menjaganya](#8-invarian-dan-tes-yang-menjaganya)
 - [9. Lab lainnya](#9-lab-lainnya)
 - [10. Tempat membuat perubahan](#10-tempat-membuat-perubahan)
@@ -22,7 +22,6 @@ Siapkan waktu untuk membaca sekitar 6.000 baris C. Setiap fungsi yang disebut di
 ## 1. Peta
 
 ```
-fmdsp    standalone: fixed-point FM synth, no dependency
 wirebus  UDP transport: framing, jitter buffer, SACK, deadline retry, XOR FEC
 semfs    WAL + index + 9P + N-node sync (uses wirebus)
 chrono   process tracer that can log a run into a semfs WAL (uses semfs)
@@ -131,11 +130,10 @@ Setiap node menjalankan loop yang sama untuk setiap peer (sebuah *link*).
 
 `probe.c` adalah alat ukur di atas API yang sama; `mesh.sh` menjalankannya di tiga mesin.
 
-## 7. chrono dan fmdsp
+## 7. chrono
 
 **chrono** (`chrono_main.c`): `fork` + `execvp`, abaikan `SIGINT`/`SIGQUIT` selama menunggu (seperti `time(1)`), catat event START, EXIT, dan RESOURCE (`getrusage`) di ring tetap (`chrono.c`). Dengan `--wal`, `chrono_wal_write` menyimpan seluruh run sebagai satu record `p/chrono/<start_seconds>-<pid>` lewat `sf_index_commit`, jadi satu run tidak pernah tersimpan setengah.
 
-**fmdsp** (`fmdsp.c`): enam operator dalam tiga pasangan modulator ke carrier, akumulator fase dalam integer 32-bit, tabel sinus seperempat gelombang 65 entri dengan interpolasi integer, envelope attack/release linear. Tanpa floating point, jadi output identik bit demi bit di mana pun (`test_fmdsp.c` memeriksa checksum golden). `FmdspLive` menyerahkan parameter ke thread audio lewat load dan store atomik relaxed.
 
 ## 8. Invarian dan tes yang menjaganya
 

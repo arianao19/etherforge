@@ -11,7 +11,6 @@ First public release.
 - `wirebus`: UDP transport v2 with adaptive jitter buffer, selective ACK, deadline-aware retry and XOR parity; `probe` for measurements.
 - `semfs`: WAL `SFW1` (v1 and v2 records), fixed-arena index with tags and edges, 9P2000 over `AF_UNIX`, FUSE3 adapter, `semfsd` with N-node sync (version vectors, last-writer-wins on `(lamport, origin)`, relay, tombstone GC by gossiped horizon, `--retire` for dead nodes), optional ChaCha20 + HMAC-SHA256 sync encryption.
 - `chrono`: process tracer (`chrono run`), each run stored as one WAL record.
-- `fmdsp`: integer-only 6-operator FM core with attack/release envelope and a PCM CLI.
 
 ### Wire and file formats
 

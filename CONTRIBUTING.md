@@ -8,7 +8,7 @@ Patches, bug reports and questions are welcome. Start with [docs/WALKTHROUGH.md]
 
 Include the platform (`uname -a`), compiler (`cc --version`), the exact command, and its full output. For a WAL that will not open, say whether the machine lost power or the process was killed, and keep a copy of the file.
 
-Security problems (for example in `semfs/auth.c` or the sync path): please report privately to the maintainers first instead of opening a public issue.
+Security problems (for example in `semfs/auth.c` or the sync path): report them privately through "Report a vulnerability" under the Security tab, not in a public issue. See [SECURITY.md](SECURITY.md).
 
 ## Rules for code
 
@@ -17,7 +17,7 @@ Security problems (for example in `semfs/auth.c` or the sync path): please repor
 - Fail closed: return `bool` or an enum, reject bad input before changing any state, and never write a WAL record that replay would reject.
 - Integers on the wire and on disk are big-endian (9P is little-endian, as its spec requires), written byte by byte. Never `memcpy` a struct to the wire.
 - Zero a struct with `memset`, not `= {0}`: gcc before 4.7 warns about it under `-Wextra`, and old compilers are supported.
-- Match the surrounding style: 4-space indent, `snake_case`, module prefix (`sf_`, `wb_`, `chrono_`, `fmdsp_`), lines up to about 80 columns.
+- Match the surrounding style: 4-space indent, `snake_case`, module prefix (`sf_`, `wb_`, `chrono_`), lines up to about 80 columns.
 - Comments say why, not what. A known limit is written as `shortcut: <limit>, <when to replace>`.
 - Keep a change small and about one thing.
 

@@ -8,7 +8,7 @@ Patch, laporan bug, dan pertanyaan dipersilakan. Mulailah dari [docs/WALKTHROUGH
 
 Sertakan platform (`uname -a`), kompiler (`cc --version`), perintah persisnya, dan output lengkapnya. Untuk WAL yang tidak mau terbuka, sebutkan apakah mesin kehilangan daya atau prosesnya di-kill, dan simpan salinan file itu.
 
-Masalah keamanan (misalnya di `semfs/auth.c` atau jalur sync): laporkan secara privat ke maintainer lebih dulu, jangan membuka issue publik.
+Masalah keamanan (misalnya di `semfs/auth.c` atau jalur sync): laporkan secara privat lewat "Report a vulnerability" di tab Security, jangan di issue publik. Lihat [SECURITY.md](SECURITY.md).
 
 ## Aturan untuk kode
 
@@ -17,7 +17,7 @@ Masalah keamanan (misalnya di `semfs/auth.c` atau jalur sync): laporkan secara p
 - Fail closed: kembalikan `bool` atau enum, tolak input buruk sebelum mengubah state apa pun, dan jangan pernah menulis record WAL yang akan ditolak replay.
 - Integer di wire dan di disk memakai big-endian (9P memakai little-endian, sesuai spesifikasinya), ditulis byte demi byte. Jangan pernah `memcpy` sebuah struct ke wire.
 - Nolkan struct dengan `memset`, bukan `= {0}`: gcc sebelum 4.7 memberi peringatan untuk itu di bawah `-Wextra`, dan compiler lama didukung.
-- Ikuti gaya kode di sekitarnya: indentasi 4 spasi, `snake_case`, prefix modul (`sf_`, `wb_`, `chrono_`, `fmdsp_`), baris sampai sekitar 80 kolom.
+- Ikuti gaya kode di sekitarnya: indentasi 4 spasi, `snake_case`, prefix modul (`sf_`, `wb_`, `chrono_`), baris sampai sekitar 80 kolom.
 - Komentar menjelaskan mengapa, bukan apa. Batas yang diketahui ditulis sebagai `shortcut: <limit>, <when to replace>`.
 - Buat perubahan tetap kecil dan hanya tentang satu hal.
 

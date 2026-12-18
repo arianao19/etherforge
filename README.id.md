@@ -2,7 +2,7 @@
 
 [English](README.md) | Bahasa Indonesia
 
-Kumpulan komponen sistem kecil dalam C11 murni untuk jaringan rumah/lab: transport UDP real-time, filesystem virtual berbasis WAL yang tersinkron antar-node, tracer proses, dan inti synth FM. Semua modul tanpa dependensi eksternal (kecuali FUSE yang opsional), tanpa heap di jalur panas, dan dirancang *fail-closed*.
+Kumpulan komponen sistem kecil dalam C11 murni untuk jaringan rumah/lab: transport UDP real-time, filesystem virtual berbasis WAL yang tersinkron antar-node, dan tracer proses. Semua modul tanpa dependensi eksternal (kecuali FUSE yang opsional), tanpa heap di jalur panas, dan dirancang *fail-closed*.
 
 > **Status:** prototipe yang sudah diuji lintas platform. Sync antar-node bisa dienkripsi dan diautentikasi dengan `--sync-key`. Lihat [Keamanan](#keamanan).
 
@@ -18,7 +18,6 @@ Kumpulan komponen sistem kecil dalam C11 murni untuk jaringan rumah/lab: transpo
   - [Akses lewat FUSE](#akses-lewat-fuse)
   - [Akses lewat 9P](#akses-lewat-9p)
   - [chrono: tracer proses](#chrono-tracer-proses)
-  - [fmdsp: synth FM offline](#fmdsp-synth-fm-offline)
   - [wirebus probe: uji jaringan](#wirebus-probe-uji-jaringan)
 - [Jaminan data](#jaminan-data)
 - [Batas yang diketahui](#batas-yang-diketahui)
@@ -61,9 +60,8 @@ Kumpulan komponen sistem kecil dalam C11 murni untuk jaringan rumah/lab: transpo
 | [`wirebus`](wirebus/) | Transport UDP v2: jitter buffer adaptif, SACK, retry berbasis deadline, paritas XOR, `probe` untuk benchmark | [DESIGN](wirebus/DESIGN.id.md) |
 | [`semfs`](semfs/) | WAL `SFW1`, graph/directory index, server 9P2000, daemon `semfsd` dengan sync N node (version vector + LWW + GC tombstone), adapter FUSE | [DESIGN](semfs/DESIGN.id.md) |
 | [`chrono`](chrono/) | Tracer `chrono run -- CMD`: event START/EXIT/RESOURCE (48 byte per event) di ring buffer, bisa ditulis ke WAL semfs | [DESIGN](chrono/DESIGN.id.md) |
-| [`fmdsp`](fmdsp/) | Inti synth FM 6 operator fixed-point (deterministik lintas arsitektur), envelope, CLI render PCM | [DESIGN](fmdsp/DESIGN.id.md) |
 
-Dependensi antarmodul: `semfs` memakai `wirebus` (transport dan `monotime.h`), `chrono` memakai `semfs` (WAL + index) dan `wirebus/monotime.h`. `fmdsp` berdiri sendiri.
+Dependensi antarmodul: `semfs` memakai `wirebus` (transport dan `monotime.h`), `chrono` memakai `semfs` (WAL + index) dan `wirebus/monotime.h`.
 
 ## Platform yang didukung
 
@@ -74,7 +72,7 @@ Matriks yang **sudah diverifikasi** (18 Desember 2026; semua baris dijalankan pa
 | OS | Arsitektur | Kompiler / libc | `make test` C11 | C99 (`STD=-std=c99`) | ASan + UBSan | FUSE nyata |
 |---|---|---|---|---|---|---|
 | macOS 27 | arm64 | Apple clang | ✅ | ✅ | ✅ | ✅ macFUSE |
-| Debian 12 (Raspberry Pi OS) | aarch64 | gcc 12.2, glibc 2.36 | ✅ | ✅ | ✅ | ✅ fuse3, v9fs (9P) |
+| Debian 12 (Raspberry Pi OS) | aarch64 | gcc 12.2, glibc 2.36 | ✅ | ✅ | ✅ | ✅ v9fs (9P); fuse3 di revisi sebelumnya |
 | FreeBSD 15.1 | amd64 | clang 19.1 | ✅ | ✅ | ✅ | ✅ fusefs |
 | FreeBSD 15.1 (lib32) | i386 | clang 19.1 `-m32` | ✅ | - | - | - |
 | FreeBSD 13.0 (VM UTM) | arm64 | clang 11.0.1 | ✅ | ✅ | - | - |
@@ -93,7 +91,7 @@ Matriks yang **sudah diverifikasi** (18 Desember 2026; semua baris dijalankan pa
 | Debian 7 wheezy, 2013 (QEMU, `LDLIBS=-lrt`) | i386 | gcc 4.7.2, glibc 2.13 | ✅ | ✅ | - | - |
 | Debian 6 squeeze, 2011 (QEMU, `LDLIBS=-lrt`) | i386 | gcc 4.4.5, glibc 2.11 | - (tanpa C11) | ✅ | - | - |
 
-Dengan `-Werror` di semua baris. gcc 4.8 tidak punya `<stdatomic.h>`: fmdsp otomatis memakai fallback `volatile` (aman karena hanya load/store relaxed int32 selaras). Jalur jam Darwin lama (`mach_absolute_time`) dijalankan di `test_frame` dengan `CLOCK_MONOTONIC` disembunyikan. Binary Snow Leopard di-cross-build di macOS 27 (target deployment 10.6, jadi memakai jalur jam `mach_absolute_time`) lalu dijalankan di instalasi 10.6.8 asli. XP butuh paket Cygwin `gcc-core`, `make`, dan `diffutils`. Tes properti dan stress: lihat [Build dan tes](#build-dan-tes).
+Dengan `-Werror` di semua baris. Jalur jam Darwin lama (`mach_absolute_time`) dijalankan di `test_frame` dengan `CLOCK_MONOTONIC` disembunyikan. Binary Snow Leopard di-cross-build di macOS 27 (target deployment 10.6, jadi memakai jalur jam `mach_absolute_time`) lalu dijalankan di instalasi 10.6.8 asli. XP butuh paket Cygwin `gcc-core`, `make`, dan `diffutils`. Tes properti dan stress: lihat [Build dan tes](#build-dan-tes).
 
 **Sistem lama dan khusus** (belum ada mesinnya untuk diuji, jadi statusnya *belum diverifikasi*; jalur kodenya sudah ada):
 
@@ -119,7 +117,7 @@ Baru mengenal kodenya? [docs/WALKTHROUGH.id.md](docs/WALKTHROUGH.id.md) memberi 
 
 ## Build dan tes
 
-`make test` dan `make clean` di root menjalankan target yang sama di keempat modul. Setiap modul juga punya `Makefile` sendiri yang bisa dijalankan dari foldernya; variabel di bawah berlaku di keduanya.
+`make test` dan `make clean` di root menjalankan target yang sama di ketiga modul. Setiap modul juga punya `Makefile` sendiri yang bisa dijalankan dari foldernya; variabel di bawah berlaku di keduanya.
 
 | Perintah | Fungsi |
 |---|---|
@@ -128,7 +126,7 @@ Baru mengenal kodenya? [docs/WALKTHROUGH.id.md](docs/WALKTHROUGH.id.md) memberi 
 | `make test CC=gcc` / `CC=clang` / `CC="cc -m32"` | Pilih kompiler/target. `CC` juga bisa dari environment |
 | `make CFLAGS="..."` | Ganti seluruh flag, misalnya untuk sanitizer (lihat di bawah) |
 | `make test CPPFLAGS="-DSF_WAL_VALUE_MAX=1048576"` | Ubah kapasitas saat compile (lihat [Kapasitas](#kapasitas)) |
-| `make test STD=-std=c99` | Mode C99 untuk kompiler lama (gcc < 4.7, Xcode 3). Shim `_Static_assert` dan atomics aktif otomatis |
+| `make test STD=-std=c99` | Mode C99 untuk kompiler lama (gcc < 4.7, Xcode 3). Shim `_Static_assert` aktif otomatis |
 | `make test LDLIBS=-lrt` | glibc < 2.17 (mis. CentOS 6): `clock_gettime` ada di `librt` |
 | `make -C semfs stress` | Uji properti acak panjang: 2000 seed × 1000 langkah merge 4 node (±2 menit) |
 | `make -C semfs benchmark` | Benchmark index + WAL (`./bench [entri] [byte]`) |
@@ -144,7 +142,7 @@ Baru mengenal kodenya? [docs/WALKTHROUGH.id.md](docs/WALKTHROUGH.id.md) memberi 
 
 ```sh
 SAN='-O1 -g -std=c11 -Wall -Wextra -Werror -pedantic -D_FILE_OFFSET_BITS=64 -I../wirebus -I../semfs -fsanitize=address,undefined -fno-omit-frame-pointer'
-for m in wirebus semfs chrono fmdsp; do (cd "$m" && make clean && make test CFLAGS="$SAN") || break; done
+for m in wirebus semfs chrono; do (cd "$m" && make clean && make test CFLAGS="$SAN") || break; done
 ```
 
 **Cakupan tes:**
@@ -265,23 +263,12 @@ plan9port seharusnya juga bisa (`9p -a unix!/tmp/semfs.sock ls /`); belum diuji.
 ```sh
 cd chrono && make chrono
 ./chrono run -- /bin/sleep 1                      # event START/EXIT/RESOURCE
-./chrono run --summary -- make -C ../fmdsp test   # ringkasan durasi, CPU, maxrss
+./chrono run --summary -- make -C ../wirebus test # ringkasan durasi, CPU, maxrss
 ./chrono run --filter EXIT -- ls                  # hanya jenis tertentu
 ./chrono run --wal ~/brain.wal -- ./build.sh      # simpan ke semfs: /chrono/<detik_mulai>-<pid>
 ```
 
 Satu run disimpan sebagai satu file (satu baris per event) dalam satu record WAL, jadi tidak pernah tersimpan setengah. Exit code `chrono` mengikuti perintah yang dijalankan: 127 bila perintah tidak ditemukan, 126 bila tidak bisa dieksekusi, 128+n bila mati oleh sinyal n, dan 1 bila `chrono` sendiri gagal (misalnya WAL sedang dipegang `semfsd`). Selama menunggu, `chrono` mengabaikan SIGINT/SIGQUIT seperti `time(1)`, sehingga Ctrl-C menghentikan perintah tetapi hasilnya tetap dilaporkan. Untuk merekam ke node yang sedang berjalan, tulis ke WAL yang tidak dipakai daemon, atau hentikan daemon dulu.
-
-### fmdsp: synth FM offline
-
-```sh
-cd fmdsp && make fmdsp_cli
-./fmdsp_cli --frames 48000 --rate 48000 --freq 440 --attack 480 --release 4800 \
-  --release-at 24000 --op 0:131072:12000 --out tone.pcm
-# Putar (PCM s16le mono):  ffplay -f s16le -ar 48000 -ac 1 tone.pcm
-```
-
-`--freq` 1 sampai 65535 Hz (batas Q16.16), `--rate` 8000 sampai 192000 Hz. Output deterministik: input yang sama menghasilkan byte yang sama di semua arsitektur.
 
 ### wirebus probe: uji jaringan
 
@@ -327,7 +314,6 @@ Cara membaca hasil dan baseline pengukuran ada di [wirebus/DESIGN.id.md](wirebus
 | Konkurensi | Satu thread per proses (FUSE dipaksa `-s`) | Sengaja: jalur tulis dibatasi flush ke media (lihat Benchmark), lookup di bawah 1 µs; lock hanya menambah biaya tanpa throughput |
 | Upgrade dari WAL v1 | Node yang sinkron dengan versi lama harus sudah saling sinkron sebelum upgrade | Record v1 tidak punya stempel, jadi dianggap satu riwayat bersama |
 | chrono | Hanya proses anak sendiri, tanpa syscall tracing/PMU | Lihat [chrono/DESIGN.id.md](chrono/DESIGN.id.md) |
-| fmdsp | Belum ada SysEx DX7/FM-1, MIDI/BLE, atau backend audio | Lihat [fmdsp/DESIGN.id.md](fmdsp/DESIGN.id.md) |
 
 ### Kapasitas
 
@@ -354,7 +340,7 @@ Memori statis proses kira-kira `SF_INDEX_VALUE_BYTES + SF_INDEX_KEY_BYTES + 48 �
 - File kunci harus berupa file biasa dengan mode `0600` (seperti kunci SSH). Kunci yang bisa dibaca user lain ditolak dan daemon tidak start.
 - Tanpa `--sync-key`, sync berjalan plaintext tanpa autentikasi (kompatibel dengan versi lama) dan daemon menampilkan peringatan. Gunakan hanya di LAN tepercaya atau di atas tunnel (WireGuard/Tailscale).
 - **Catch-up TCP** (hanya dengan `--sync-key`): daemon mendengarkan TCP di nomor port sync. Koneksi wajib mengirim hello terautentikasi dalam 2 detik dan ditutup pada frame pertama yang gagal verifikasi. Kuncinya berasal dari derivasi terpisah (channel `b`), jadi TCP dan UDP tidak pernah berbagi pasangan (kunci, nonce). Hanya satu stream dilayani pada satu waktu dan koneksi tambahan langsung ditutup, jadi banjir koneksi hanya bisa mengembalikan catch-up ke `wirebus`; banjir itu tidak bisa menghentikan sync atau mencapai kode merge.
-- Kriptografi diimplementasikan sendiri tanpa dependensi dan diuji terhadap vektor resmi (FIPS 180-4, RFC 4231, RFC 8439), tetapi **belum diaudit pihak ketiga**. Untuk data sensitif, tetap jalankan di atas WireGuard.
+- Kriptografi diimplementasikan sendiri tanpa dependensi dan diuji terhadap vektor resmi (FIPS 180-4, RFC 4231, RFC 8439), tetapi **belum diaudit pihak ketiga**. Untuk data sensitif, tetap jalankan di atas WireGuard. Laporkan kerentanan seperti dijelaskan di [SECURITY.md](SECURITY.md).
 - Socket 9P dibuat dengan mode `0600`, hanya user pemilik yang bisa terhubung. Daemon menolak menimpa path socket yang bukan socket.
 - Semua input jaringan dan protokol divalidasi panjang dan rentangnya. Message yang tidak dikenal atau rusak ditolak (*fail-closed*). `semfs/test_fuzz` memberi setiap parser tersebut input termutasi dan bermusuhan; jalankan di bawah ASan/UBSan untuk sesi panjang dengan `./test_fuzz 2000000 SEED`.
 - Tidak ada perintah di repo ini yang mengubah konfigurasi sistem, firewall, atau memasang paket.
@@ -366,9 +352,11 @@ etherforge/
 ├── README.md            dokumen ini (README.id.md: bahasa Indonesia)
 ├── LICENSE              0BSD
 ├── CONTRIBUTING.md      cara melaporkan bug dan mengirim patch
+├── SECURITY.md          apa yang dilindungi, cara melaporkan kerentanan
+├── CODE_OF_CONDUCT.md
 ├── CHANGELOG.md
 ├── Makefile             make test / make clean untuk semua modul
-├── .github/workflows/   CI: Linux, macOS, FreeBSD
+├── .github/             CI, template issue dan PR (CI: Linux, macOS, FreeBSD)
 ├── docs/WALKTHROUGH.md  tur terpandu kode
 ├── wirebus/             transport UDP v2 + probe + mesh.sh
 ├── semfs/               WAL, index, 9P, sync, semfsd, semfs_fuse
@@ -385,8 +373,7 @@ etherforge/
 │   ├── semfsd.c         daemon
 │   ├── semfs_fuse.c     adapter FUSE3
 │   └── test_*.c, test_fuse_mount.sh, test_9p_mount.sh
-├── chrono/              tracer + bridge WAL
-└── fmdsp/               synth FM + CLI
+└── chrono/              tracer + bridge WAL
 ```
 
 ## Konvensi pengembangan
@@ -404,7 +391,6 @@ etherforge/
 - [wirebus/DESIGN.id.md](wirebus/DESIGN.id.md): format datagram, transport v2, profil, hasil pengukuran
 - [semfs/DESIGN.id.md](semfs/DESIGN.id.md): format WAL, index, 9P, sync, resolusi konflik, daemon, FUSE
 - [chrono/DESIGN.id.md](chrono/DESIGN.id.md): struktur event, format output, integrasi WAL
-- [fmdsp/DESIGN.id.md](fmdsp/DESIGN.id.md): model FM fixed-point, envelope, API
 
 ## Lisensi
 

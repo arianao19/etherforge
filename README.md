@@ -2,7 +2,7 @@
 
 English | [Bahasa Indonesia](README.id.md)
 
-A set of small system components in plain C11 for home/lab networks: real-time UDP transport, a WAL-based virtual filesystem synced between nodes, a process tracer, and an FM synth core. No module has external dependencies (except the optional FUSE), none uses the heap on the hot path, and all are designed to *fail closed*.
+A set of small system components in plain C11 for home/lab networks: real-time UDP transport, a WAL-based virtual filesystem synced between nodes, and a process tracer. No module has external dependencies (except the optional FUSE), none uses the heap on the hot path, and all are designed to *fail closed*.
 
 > **Status:** a prototype tested across platforms. Sync between nodes can be encrypted and authenticated with `--sync-key`. See [Security](#security).
 
@@ -18,7 +18,6 @@ A set of small system components in plain C11 for home/lab networks: real-time U
   - [Access via FUSE](#access-via-fuse)
   - [Access via 9P](#access-via-9p)
   - [chrono: process tracer](#chrono-process-tracer)
-  - [fmdsp: offline FM synth](#fmdsp-offline-fm-synth)
   - [wirebus probe: network test](#wirebus-probe-network-test)
 - [Data guarantees](#data-guarantees)
 - [Known limits](#known-limits)
@@ -61,9 +60,8 @@ A set of small system components in plain C11 for home/lab networks: real-time U
 | [`wirebus`](wirebus/) | UDP transport v2: adaptive jitter buffer, SACK, deadline-based retry, XOR parity, `probe` for benchmarks | [DESIGN](wirebus/DESIGN.md) |
 | [`semfs`](semfs/) | `SFW1` WAL, graph/directory index, 9P2000 server, `semfsd` daemon with N-node sync (version vector + LWW + tombstone GC), FUSE adapter | [DESIGN](semfs/DESIGN.md) |
 | [`chrono`](chrono/) | `chrono run -- CMD` tracer: START/EXIT/RESOURCE events (48 bytes per event) in a ring buffer, can be written to the semfs WAL | [DESIGN](chrono/DESIGN.md) |
-| [`fmdsp`](fmdsp/) | 6-operator fixed-point FM synth core (deterministic across architectures), envelope, PCM render CLI | [DESIGN](fmdsp/DESIGN.md) |
 
-Module dependencies: `semfs` uses `wirebus` (transport and `monotime.h`), `chrono` uses `semfs` (WAL + index) and `wirebus/monotime.h`. `fmdsp` stands alone.
+Module dependencies: `semfs` uses `wirebus` (transport and `monotime.h`), `chrono` uses `semfs` (WAL + index) and `wirebus/monotime.h`.
 
 ## Supported platforms
 
@@ -74,7 +72,7 @@ The code uses C11 + POSIX.1-2008, with a C99 + POSIX.1-2001 fallback for old sys
 | OS | Architecture | Compiler / libc | `make test` C11 | C99 (`STD=-std=c99`) | ASan + UBSan | Real FUSE |
 |---|---|---|---|---|---|---|
 | macOS 27 | arm64 | Apple clang | ✅ | ✅ | ✅ | ✅ macFUSE |
-| Debian 12 (Raspberry Pi OS) | aarch64 | gcc 12.2, glibc 2.36 | ✅ | ✅ | ✅ | ✅ fuse3, v9fs (9P) |
+| Debian 12 (Raspberry Pi OS) | aarch64 | gcc 12.2, glibc 2.36 | ✅ | ✅ | ✅ | ✅ v9fs (9P); fuse3 on the previous revision |
 | FreeBSD 15.1 | amd64 | clang 19.1 | ✅ | ✅ | ✅ | ✅ fusefs |
 | FreeBSD 15.1 (lib32) | i386 | clang 19.1 `-m32` | ✅ | - | - | - |
 | FreeBSD 13.0 (UTM VM) | arm64 | clang 11.0.1 | ✅ | ✅ | - | - |
@@ -93,7 +91,7 @@ The code uses C11 + POSIX.1-2008, with a C99 + POSIX.1-2001 fallback for old sys
 | Debian 7 wheezy, 2013 (QEMU, `LDLIBS=-lrt`) | i386 | gcc 4.7.2, glibc 2.13 | ✅ | ✅ | - | - |
 | Debian 6 squeeze, 2011 (QEMU, `LDLIBS=-lrt`) | i386 | gcc 4.4.5, glibc 2.11 | - (no C11) | ✅ | - | - |
 
-All rows use `-Werror`. gcc 4.8 has no `<stdatomic.h>`: fmdsp automatically uses a `volatile` fallback (safe because it only does relaxed loads/stores of aligned int32). The old Darwin clock path (`mach_absolute_time`) is exercised in `test_frame` with `CLOCK_MONOTONIC` hidden. The Snow Leopard binaries were cross-built on macOS 27 (deployment target 10.6, so the `mach_absolute_time` clock path) and run on a real 10.6.8 install. XP needs Cygwin packages `gcc-core`, `make` and `diffutils`. Property and stress tests: see [Build and test](#build-and-test).
+All rows use `-Werror`. The old Darwin clock path (`mach_absolute_time`) is exercised in `test_frame` with `CLOCK_MONOTONIC` hidden. The Snow Leopard binaries were cross-built on macOS 27 (deployment target 10.6, so the `mach_absolute_time` clock path) and run on a real 10.6.8 install. XP needs Cygwin packages `gcc-core`, `make` and `diffutils`. Property and stress tests: see [Build and test](#build-and-test).
 
 **Old and special systems** (no machine available to test yet, so the status is *not verified*; the code paths exist):
 
@@ -119,7 +117,7 @@ New to the code? [docs/WALKTHROUGH.md](docs/WALKTHROUGH.md) gives a reading orde
 
 ## Build and test
 
-`make test` and `make clean` at the root run the same target in all four modules. Each module also has its own `Makefile` that can be run from its folder; the variables below apply to both.
+`make test` and `make clean` at the root run the same target in all three modules. Each module also has its own `Makefile` that can be run from its folder; the variables below apply to both.
 
 | Command | Purpose |
 |---|---|
@@ -128,7 +126,7 @@ New to the code? [docs/WALKTHROUGH.md](docs/WALKTHROUGH.md) gives a reading orde
 | `make test CC=gcc` / `CC=clang` / `CC="cc -m32"` | Choose compiler/target. `CC` can also come from the environment |
 | `make CFLAGS="..."` | Replace all flags, for example for sanitizers (see below) |
 | `make test CPPFLAGS="-DSF_WAL_VALUE_MAX=1048576"` | Change capacity at compile time (see [Capacity](#capacity)) |
-| `make test STD=-std=c99` | C99 mode for old compilers (gcc < 4.7, Xcode 3). The `_Static_assert` and atomics shims turn on automatically |
+| `make test STD=-std=c99` | C99 mode for old compilers (gcc < 4.7, Xcode 3). The `_Static_assert` shim turns on automatically |
 | `make test LDLIBS=-lrt` | glibc < 2.17 (e.g. CentOS 6): `clock_gettime` is in `librt` |
 | `make -C semfs stress` | Long random property test: 2000 seeds × 1000 steps of 4-node merge (±2 minutes) |
 | `make -C semfs benchmark` | Index + WAL benchmark (`./bench [entries] [bytes]`) |
@@ -144,7 +142,7 @@ New to the code? [docs/WALKTHROUGH.md](docs/WALKTHROUGH.md) gives a reading orde
 
 ```sh
 SAN='-O1 -g -std=c11 -Wall -Wextra -Werror -pedantic -D_FILE_OFFSET_BITS=64 -I../wirebus -I../semfs -fsanitize=address,undefined -fno-omit-frame-pointer'
-for m in wirebus semfs chrono fmdsp; do (cd "$m" && make clean && make test CFLAGS="$SAN") || break; done
+for m in wirebus semfs chrono; do (cd "$m" && make clean && make test CFLAGS="$SAN") || break; done
 ```
 
 **Test coverage:**
@@ -265,23 +263,12 @@ plan9port should also work (`9p -a unix!/tmp/semfs.sock ls /`); it is not tested
 ```sh
 cd chrono && make chrono
 ./chrono run -- /bin/sleep 1                      # START/EXIT/RESOURCE events
-./chrono run --summary -- make -C ../fmdsp test   # summary of duration, CPU, maxrss
+./chrono run --summary -- make -C ../wirebus test # summary of duration, CPU, maxrss
 ./chrono run --filter EXIT -- ls                  # only specific types
 ./chrono run --wal ~/brain.wal -- ./build.sh      # store in semfs: /chrono/<start_seconds>-<pid>
 ```
 
 One run is stored as one file (one line per event) in one WAL record, so it is never stored half-way. The `chrono` exit code follows the command it ran: 127 if the command is not found, 126 if it cannot be executed, 128+n if it was killed by signal n, and 1 if `chrono` itself fails (for example, the WAL is held by `semfsd`). While waiting, `chrono` ignores SIGINT/SIGQUIT like `time(1)`, so Ctrl-C stops the command but the result is still reported. To record into a running node, write to a WAL the daemon is not using, or stop the daemon first.
-
-### fmdsp: offline FM synth
-
-```sh
-cd fmdsp && make fmdsp_cli
-./fmdsp_cli --frames 48000 --rate 48000 --freq 440 --attack 480 --release 4800 \
-  --release-at 24000 --op 0:131072:12000 --out tone.pcm
-# Play (PCM s16le mono):  ffplay -f s16le -ar 48000 -ac 1 tone.pcm
-```
-
-`--freq` 1 to 65535 Hz (Q16.16 limit), `--rate` 8000 to 192000 Hz. The output is deterministic: the same input produces the same bytes on every architecture.
 
 ### wirebus probe: network test
 
@@ -327,7 +314,6 @@ How to read the results, and measurement baselines, are in [wirebus/DESIGN.md](w
 | Concurrency | One thread per process (FUSE is forced to `-s`) | Deliberate: the write path is bound by flushing to media (see Benchmark), lookup is under 1 µs; locks would only add cost without throughput |
 | Upgrade from WAL v1 | Nodes syncing with the old version must be in sync with each other before upgrading | v1 records have no stamp, so they are treated as one shared history |
 | chrono | Only its own child processes, no syscall tracing/PMU | See [chrono/DESIGN.md](chrono/DESIGN.md) |
-| fmdsp | No DX7/FM-1 SysEx, MIDI/BLE, or audio backend yet | See [fmdsp/DESIGN.md](fmdsp/DESIGN.md) |
 
 ### Capacity
 
@@ -354,7 +340,7 @@ The process's static memory is roughly `SF_INDEX_VALUE_BYTES + SF_INDEX_KEY_BYTE
 - The key file must be a regular file with mode `0600` (like an SSH key). A key readable by other users is rejected and the daemon does not start.
 - Without `--sync-key`, sync runs in plaintext without authentication (compatible with old versions) and the daemon shows a warning. Use it only on a trusted LAN or over a tunnel (WireGuard/Tailscale).
 - **TCP catch-up** (only with `--sync-key`): the daemon listens on TCP at the sync port number. A connection must send an authenticated hello within 2 seconds and is closed at the first frame that fails verification. Its keys come from a separate derivation (channel `b`), so TCP and UDP never share a (key, nonce) pair. One stream is served at a time and extra connections are closed at once, so a connection flood can only push catch-up back to `wirebus`; it cannot stop sync or reach the merge code.
-- The cryptography is implemented in-house without dependencies and tested against official vectors (FIPS 180-4, RFC 4231, RFC 8439), but **has not been audited by a third party**. For sensitive data, still run it over WireGuard.
+- The cryptography is implemented in-house without dependencies and tested against official vectors (FIPS 180-4, RFC 4231, RFC 8439), but **has not been audited by a third party**. For sensitive data, still run it over WireGuard. Report vulnerabilities as described in [SECURITY.md](SECURITY.md).
 - The 9P socket is created with mode `0600`, so only the owning user can connect. The daemon refuses to overwrite a socket path that is not a socket.
 - All network and protocol input is validated for length and range. Unknown or corrupt messages are rejected (*fail-closed*). `semfs/test_fuzz` feeds every such parser mutated and hostile input; run it under ASan/UBSan for a long session with `./test_fuzz 2000000 SEED`.
 - No command in this repo changes system configuration or the firewall, or installs packages.
@@ -366,9 +352,11 @@ etherforge/
 ├── README.md            this document (README.id.md: Indonesian)
 ├── LICENSE              0BSD
 ├── CONTRIBUTING.md      how to report bugs and send patches
+├── SECURITY.md          what is protected, how to report a vulnerability
+├── CODE_OF_CONDUCT.md
 ├── CHANGELOG.md
 ├── Makefile             make test / make clean for all modules
-├── .github/workflows/   CI: Linux, macOS, FreeBSD
+├── .github/             CI, issue and PR templates (CI: Linux, macOS, FreeBSD)
 ├── docs/WALKTHROUGH.md  guided tour of the code
 ├── wirebus/             UDP transport v2 + probe + mesh.sh
 ├── semfs/               WAL, index, 9P, sync, semfsd, semfs_fuse
@@ -385,8 +373,7 @@ etherforge/
 │   ├── semfsd.c         daemon
 │   ├── semfs_fuse.c     FUSE3 adapter
 │   └── test_*.c, test_fuse_mount.sh, test_9p_mount.sh
-├── chrono/              tracer + WAL bridge
-└── fmdsp/               FM synth + CLI
+└── chrono/              tracer + WAL bridge
 ```
 
 ## Development conventions
@@ -404,7 +391,6 @@ etherforge/
 - [wirebus/DESIGN.md](wirebus/DESIGN.md): datagram format, transport v2, profiles, measurement results
 - [semfs/DESIGN.md](semfs/DESIGN.md): WAL format, index, 9P, sync, conflict resolution, daemon, FUSE
 - [chrono/DESIGN.md](chrono/DESIGN.md): event structure, output format, WAL integration
-- [fmdsp/DESIGN.md](fmdsp/DESIGN.md): fixed-point FM model, envelope, API
 
 ## License
 
