@@ -16,7 +16,7 @@ jobs:
         mode: [c11, c99, sanitize]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: test
         run: |
           case "${{ matrix.mode }}" in
@@ -28,7 +28,7 @@ jobs:
   freebsd:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: test
         uses: vmactions/freebsd-vm@v1
         with:
