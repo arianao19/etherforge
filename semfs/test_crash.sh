@@ -1,24 +1,36 @@
 #!/bin/sh
-# Crash test on a real mount. A writer works through a Linux v9fs mount while
-# semfsd is SIGKILLed at random moments. After each restart the tree must
-# match a reference built on a local disk from the operations that returned
-# success. Only the operation in flight at the kill may be missing, done, or
-# cut short (a prefix of its new content; for a rename, both names).
-# Needs sudo for mount(8). Not part of `make test`.
-# Usage: sh test_crash.sh [CYCLES] [SEED]
+# Crash test on a real mount. A writer works through a Linux v9fs mount or a
+# semfs_fuse mount of semfsd's socket while semfsd is SIGKILLed at random
+# moments. After each restart the tree must match a reference built on a
+# local disk from the operations that returned success. Only the operation in
+# flight at the kill may be missing, done, or cut short (a prefix of its new
+# content; for a rename, both names).
+# v9fs needs sudo for mount(8); the FUSE mount stays up across restarts and
+# reconnects. Not part of `make test`.
+# Usage: [MOUNT=v9fs|fuse] sh test_crash.sh [CYCLES] [SEED]
+# MOUNT defaults to v9fs on Linux, fuse elsewhere.
 set -eu
 cd "$(dirname "$0")"
 cycles=${1:-30}
 seed=${2:-1}
-make semfsd >/dev/null
+if test "$(uname -s)" = Linux; then method=${MOUNT:-v9fs}; else method=${MOUNT:-fuse}; fi
+case $method in
+v9fs) make semfsd >/dev/null ;;
+fuse) make semfsd semfs_fuse >/dev/null ;;
+*) echo "MOUNT must be v9fs or fuse" >&2; exit 2 ;;
+esac
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/semfs-crash.XXXXXX")
 mnt=$tmp/mnt ref=$tmp/ref
 mkdir "$mnt" "$ref"
-pid= writer= keep=
+pid= writer= keep= fuse=
 cleanup() {
     set +e
     test -n "$writer" && kill "$writer" 2>/dev/null
-    sudo umount -l "$mnt" 2>/dev/null
+    if test -n "$fuse"; then
+        fusermount3 -u "$mnt" 2>/dev/null || umount "$mnt" 2>/dev/null
+        wait "$fuse"
+    fi
+    test "$method" = v9fs && sudo umount -l "$mnt" 2>/dev/null
     test -n "$pid" && kill "$pid" 2>/dev/null && wait "$pid"
     if test -n "$keep"; then echo "kept $tmp" >&2; else rm -rf "$tmp"; fi
 }
@@ -34,8 +46,19 @@ start() {
         test "$n" -lt 200 || { cat "$tmp/semfsd.log" >&2; exit 1; }
         sleep 0.05
     done
-    sudo mount -t 9p -o "trans=unix,version=9p2000,dfltuid=$(id -u),dfltgid=$(id -g)" \
-        "$tmp/sock" "$mnt"
+    if test "$method" = v9fs; then
+        sudo mount -t 9p -o "trans=unix,version=9p2000,dfltuid=$(id -u),dfltgid=$(id -g)" \
+            "$tmp/sock" "$mnt"
+    elif test -z "$fuse"; then
+        ./semfs_fuse --socket "$tmp/sock" "$mnt" -f 2>>"$tmp/fuse.log" &
+        fuse=$!
+        n=0
+        until mount | grep -F "${tmp##*/}/mnt" | grep -q fuse; do
+            n=$((n + 1))
+            test "$n" -lt 200 || { cat "$tmp/fuse.log" >&2; exit 1; }
+            sleep 0.05
+        done
+    fi
 }
 
 # Deterministic file content of 0 to 12 KB for operation $1.
@@ -116,7 +139,7 @@ for delay in $(awk -v s="$seed" -v n="$cycles" \
     done
     wait "$writer" || true
     writer=
-    sudo umount -l "$mnt"
+    test "$method" = v9fs && sudo umount -l "$mnt"
     cp "$tmp/wal" "$tmp/wal.killed" # as the kill left it, before repair
     # Every third restart compacts the log first; every sixth kills the
     # compaction part way. Either way the checks below must hold.
@@ -170,6 +193,6 @@ for delay in $(awk -v s="$seed" -v n="$cycles" \
     cp -R "$mnt" "$ref"
     next=$((last + 1))
 done
-echo "crash test passed: $cycles kills (seed $seed), $acked acknowledged operations;" \
+echo "crash test passed ($method): $cycles kills (seed $seed), $acked acknowledged operations;" \
     "in flight at the kill: $pre not done, $post done, $partial cut short, $both renames with both names;" \
     "compactions: $compacted done, $cut killed or refused"

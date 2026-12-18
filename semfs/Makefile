@@ -18,8 +18,8 @@ test_wal: test_wal.c wal.c wal.h
 test_index: test_index.c index.c wal.c index.h wal.h
 	$(CC) $(CFLAGS) -o $@ test_index.c index.c wal.c $(LDLIBS)
 
-test_p9: test_p9.c p9.c fallback.c index.c wal.c p9.h fallback.h index.h wal.h
-	$(CC) $(CFLAGS) -o $@ test_p9.c p9.c fallback.c index.c wal.c $(LDLIBS)
+test_p9: test_p9.c p9.c index.c wal.c p9.h index.h wal.h
+	$(CC) $(CFLAGS) -o $@ test_p9.c p9.c index.c wal.c $(LDLIBS)
 
 test_p9_server: test_p9_server.c p9_server.c p9.c index.c wal.c p9_server.h p9.h index.h wal.h semfsd
 	$(CC) $(CFLAGS) -o $@ test_p9_server.c p9_server.c p9.c index.c wal.c $(LDLIBS)
@@ -60,18 +60,18 @@ bench: bench.c index.c wal.c index.h wal.h $(WB_DIR)/monotime.h
 test_powerloss: test_powerloss.c index.c wal.c index.h wal.h
 	$(CC) $(CFLAGS) -o $@ test_powerloss.c index.c wal.c $(LDLIBS)
 
-test_mount: test_mount.c fallback.c index.c wal.c fallback.h index.h wal.h
-	$(CC) $(CFLAGS) -o $@ test_mount.c fallback.c index.c wal.c $(LDLIBS)
+test_p9_client: test_p9_client.c p9_client.c p9.c index.c wal.c p9_client.h p9.h index.h wal.h semfsd
+	$(CC) $(CFLAGS) -o $@ test_p9_client.c p9_client.c p9.c index.c wal.c $(LDLIBS)
 
-semfs_fuse: semfs_fuse.c fallback.c index.c wal.c fallback.h index.h wal.h
+semfs_fuse: semfs_fuse.c p9_client.c p9_client.h p9.h
 	@if pkg-config --exists fuse3 >/dev/null 2>&1; then \
-		$(CC) $(CFLAGS) $$(pkg-config --cflags fuse3) -o $@ semfs_fuse.c fallback.c index.c wal.c $$(pkg-config --libs fuse3); \
+		$(CC) $(CFLAGS) $$(pkg-config --cflags fuse3) -o $@ semfs_fuse.c p9_client.c $$(pkg-config --libs fuse3); \
 	else \
 		echo "fuse3 development files not found (skip semfs_fuse)"; exit 1; \
 	fi
 
 .PHONY: test stress benchmark
-test: test_auth test_wal test_index test_gc test_converge test_p9 test_p9_server test_sync test_daemon test_nfs test_nfs_daemon test_mount test_fuzz chrono
+test: test_auth test_wal test_index test_gc test_converge test_p9 test_p9_server test_sync test_daemon test_nfs test_nfs_daemon test_p9_client test_fuzz chrono
 	./test_auth
 	./test_wal
 	./test_index
@@ -83,7 +83,7 @@ test: test_auth test_wal test_index test_gc test_converge test_p9 test_p9_server
 	./test_daemon $(CHRONO_DIR)/chrono
 	./test_nfs
 	./test_nfs_daemon
-	./test_mount
+	./test_p9_client
 	./test_fuzz
 
 # Long randomized runs: 2000 seeds x 1000 steps of N-node merge (~2 min).
@@ -96,5 +96,5 @@ benchmark: bench
 
 .PHONY: clean
 clean:
-	rm -f test_auth test_wal test_index test_p9 test_p9_server test_sync test_daemon test_mount test_gc test_converge test_nfs test_nfs_daemon test_fuzz test_powerloss bench semfsd semfs_fuse
+	rm -f test_auth test_wal test_index test_p9 test_p9_server test_sync test_daemon test_p9_client test_gc test_converge test_nfs test_nfs_daemon test_fuzz test_powerloss bench semfsd semfs_fuse
 	rm -rf *.dSYM

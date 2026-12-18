@@ -19,7 +19,7 @@
 | Local WAL | Append-only operation log, CRC, monotonic order, replay and tail repair | Done: `wal.c` |
 | Graph/index | Mapping of nodes, virtual paths, edges, and versions from WAL replay | Done: `index.c` |
 | Sync engine | WAL records to N peers over `wirebus`, version vectors, offline resume | Done: `sync.c`, `semfsd.c` |
-| Mount/local API | 9P, FUSE, NFS loopback | 9P over `AF_UNIX` (`semfsd`), FUSE3 (`semfs_fuse`) and NFSv3 over loopback TCP (`semfsd --nfs-port`) done |
+| Mount/local API | 9P, FUSE, NFS loopback | 9P over `AF_UNIX` (`semfsd`), FUSE3 (`semfs_fuse`, a 9P client of it) and NFSv3 over loopback TCP (`semfsd --nfs-port`) done |
 | Blob store | Large file contents outside the WAL, referenced by nodes | Not implemented: values live in the WAL, up to `SF_WAL_VALUE_MAX` |
 
 ## Prototype WAL format
@@ -144,22 +144,37 @@ Differences from 9P that clients see:
 - Owner, group and modes are fixed (`0644`/`0755`, the daemon's uid/gid); `chmod`, `chown`, `touch -t` succeed and change nothing.
 - No hard links, symlinks, device nodes or locks (mount with local locking).
 
-## NFS / FUSE fallback
+## FUSE client
 
-`fallback.h`/`fallback.c` are a neutral adapter holding `SfMount`, with `lookup`, `info`, `read`, `list`, and `write` on `SfIndex`/`SfWal`. NFS/FUSE adapters call this interface instead of writing the WAL format. `test_mount.c` tests info/read/list/write and WAL persistence after reopen; it needs no FUSE headers, so it runs on every platform.
+`semfsd` is the only writer of its WAL. `semfs_fuse` is a 9P2000 client of its socket, like the Linux v9fs mount, so a mounted tree syncs on every platform and behaves the same everywhere. It never opens the WAL.
 
-`semfs_fuse.c` is a high-level FUSE3 adapter for the `semfs` virtual directory:
+`p9_client.h`/`p9_client.c` are the client: blocking, one connection, one request in flight, fixed `SF_P9_MAX_MSG` buffers, no heap. Calls take absolute paths. Each call walks a work fid from the root fid (in steps of at most 16 names), does its work and clunks the fid before returning, so no fid outlives a call. Replies are checked strictly: size within `msize`, the request's tag, the expected type or `Rerror`, every length field, no trailing bytes, `Rread`/`Rwrite` counts no larger than requested. Anything else drops the connection and fails the call with `EIO`. Each request and its reply must complete within a timeout (30 s in `semfs_fuse`, below macFUSE's 60 s daemon timeout). After a drop, the next call reconnects once (version, attach); since no fid survives a call there is nothing to re-walk. A failed call is never retried, because it may have been applied. `Rerror` strings map to `ENOENT` (`file does not exist`, `not found`), `EEXIST` (`file exists`), otherwise `EIO`.
 
-- `getattr`, `readdir`, `open`, `read`, `write`, `truncate`, `utimens` (no-op) use `SfMount`; `readdir` sends the whole listing with offset 0. The FUSE loop is forced single-threaded (`-s`) because the WAL and index are not thread-safe.
-- `write` has the same `pwrite` semantics; `truncate` uses `sf_index_truncate` (prefix/zero-fill). `create`, `mkdir`, `unlink`, `rmdir`, `rename` (flags `RENAME_NOREPLACE`/`RENAME_EXCL` supported, others `EINVAL`) use the index namespace operations. `chmod`/`chown`/`utimens` are accepted but not stored, so `cp -p` and the copy fallback of `mv` succeed. `xattr` and symlinks are not implemented yet and fail closed through FUSE's default errors.
-- Modes: files `0644`, directories `0755`; uid/gid of the calling process; no heap in hot-path callbacks.
-- Build: `make semfs_fuse` uses `pkg-config fuse3` (macOS: macFUSE; FreeBSD: `pkg install fusefs-libs3`; Debian/Ubuntu: `apt install libfuse3-dev`). Without it the target prints a skip message; `make test` does not need it.
-- Usage: `./semfs_fuse --wal PATH MOUNTPOINT [FUSE options]`. `sh test_fuse_mount.sh` is a manual kernel mount test (not in `make test`) covering read, `>`, `>>` and truncate; it passes on macOS (macFUSE), FreeBSD 15.1 (fusefs) and Linux (fuse3, Raspberry Pi OS). On Linux, libfuse3 passes `O_TRUNC` to `open` instead of sending a separate truncate, so `semfs_fuse` truncates there.
+| FUSE operation | 9P messages | Notes |
+|---|---|---|
+| `getattr` | walk, stat, clunk | `0644` files, `0755` directories, caller's uid/gid |
+| `readdir` | walk, open, read until a 0-byte reply, clunk | whole stat entries; `ENOTDIR` on a file |
+| `open` | walk, clunk; with `O_TRUNC` and write access: walk, open `OTRUNC`, clunk | `EISDIR` for a directory opened for writing |
+| `read` | walk, open, read in `msize - 11` steps until full or 0 bytes, clunk | |
+| `write` | walk, open, write in `msize - 23` steps, clunk | `pwrite` semantics; a short `Rwrite` sends the rest; 0 bytes written is `EIO`. Success only after every `Rwrite` and the `Rclunk`; `semfsd` flushes to media before each `Rwrite` |
+| `truncate` | walk, wstat (length), clunk | |
+| `create`, `mkdir` | walk to the parent, create, clunk | `EEXIST`, `ENOTDIR` for a file parent |
+| `unlink`, `rmdir` | walk, remove; `rmdir` first reads the directory | `EISDIR`/`ENOTDIR` by qid type, `ENOTEMPTY` if the read returns an entry |
+| `rename` | walk source, walk target, walk, wstat (name), clunk | see below |
+| `chmod`, `chown`, `utimens`, `chflags` (macOS, flags 0) | walk, stat, clunk | accepted, not stored |
+
+9P2000 renames through `wstat`, which changes only the last name and refuses an existing one; `semfsd` also moves only empty directories. `semfs_fuse` returns `EEXIST` for `RENAME_NOREPLACE`/`RENAME_EXCL` onto an existing name, `EISDIR`/`ENOTDIR` for a type mismatch, and `EXDEV` across directories, onto an existing name, and for a non-empty directory; `mv` then copies and deletes, which is not atomic. Linux v9fs returns `EXDEV` across directories and passes the other `Rerror`s through as error 526. No protocol extension is used.
+
+The kernel caches nothing: entry, negative and attribute timeouts are 0 and files use `direct_io`, as with v9fs `cache=none`. A change from another node shows on the next call, and every `write(2)` reaches `semfsd` before it returns. The FUSE loop is forced single-threaded (`-s`) because there is one connection and one request in flight. `xattr` and symlinks are not implemented and fail closed through FUSE's default errors.
+
+Build: `make semfs_fuse` uses `pkg-config fuse3` (macOS: macFUSE; FreeBSD: `pkg install fusefs-libs3`; Debian/Ubuntu: `apt install libfuse3-dev`). Without it the target prints a skip message; `make test` does not need it, and `test_p9_client` tests the client without FUSE. The fuse3 headers need C11.
+
+Usage: `./semfs_fuse --socket PATH MOUNTPOINT [FUSE options]`; `semfsd` must be running, or `semfs_fuse` exits with an error. `sh test_fuse_mount.sh` is a manual kernel mount test (not in `make test`): read, `>`, `>>`, truncate, rename, a second `semfsd` synced over localhost that must see a file written through the first mount. `test_crash.sh` with `MOUNT=fuse` kills `semfsd` under a writer on the mount; the mount stays up and reconnects.
 
 Clients by platform:
 
 - 9P: `semfsd` serves `sf_p9_handle` on a local `AF_UNIX` socket. Linux v9fs mounts it (`trans=unix`); `sh test_9p_mount.sh` is the manual mount test and passes on Raspberry Pi OS (kernel 6.12). plan9port `9p` should work but is not tested. Kernel clients that need TCP (for example macOS `mount_9p`) are not supported.
-- FUSE: `semfs_fuse` on macOS (macFUSE), FreeBSD (`fusefs.ko`) and Linux (`libfuse3`).
+- FUSE: `semfs_fuse` on macOS (macFUSE), FreeBSD (`fusefs.ko`) and Linux (`libfuse3`), through `semfsd`'s socket. Tested on the current code on macOS only; FreeBSD and Linux FUSE passed on 0.1.0, when the adapter still opened the WAL.
 - NFS: `semfsd --nfs-port` serves NFSv3 on `127.0.0.1` for the NFS clients built into macOS, Linux, the BSDs and Windows Pro/Enterprise (see [NFSv3 loopback server](#nfsv3-loopback-server)). `sh test_nfs_mount.sh` mounts two synced nodes with the OS client and passes on macOS 27; the other clients are not tested.
 - Windows/mobile: no native client. On Windows, `semfsd` and a userspace 9P client can run under WSL2 or Cygwin; mobile is not supported.
 
@@ -296,13 +311,13 @@ Example arguments:
 
 Implementation order:
 
-1. Local API (`index.h`, `fallback.h`): done.
+1. Local API (`index.h`): done.
 2. 9P2000 server (`p9.c` + `semfsd`): done, tested end to end by `test_daemon.c` and `test_p9_server.c` with their own clients. Linux v9fs (`trans=unix`) passes `test_9p_mount.sh`; plan9port is not tested; TCP is not implemented.
-3. FUSE adapter (`semfs_fuse`): done; the kernel mount test passes on macOS (macFUSE), FreeBSD 15.1 (fusefs) and Linux (fuse3).
-4. NFS loopback (`nfs.c` + `semfsd --nfs-port`): done, tested end to end by `test_nfs_daemon.c`; the macOS kernel client passes `test_nfs_mount.sh`.
+3. FUSE client (`semfs_fuse`, a 9P client of `semfsd`): done; the kernel mount test and the crash test pass on macOS (macFUSE). FreeBSD 15.1 (fusefs) and Linux (fuse3) passed with the earlier adapter that opened the WAL itself.
+4. NFS loopback (`nfs.c` + `semfsd --nfs-port`): done, tested end to end by `test_nfs_daemon.c`; the kernel clients of macOS, Linux and FreeBSD 15.1 pass `test_nfs_mount.sh`.
 5. Windows/mobile: no native client.
 
-The mount layer only translates filesystem operations into the core API and never writes the WAL format directly. A write from a mount goes to the WAL first, then the index is updated, then the sync engine sends the delta.
+Mounts are 9P clients of `semfsd` and never touch the WAL. A write from a mount goes to the WAL first, then the index is updated, then the sync engine sends the delta.
 
 ## Prototype file layout
 
@@ -312,20 +327,20 @@ The mount layer only translates filesystem operations into the core API and neve
 - `p9.h`, `p9.c`: 9P2000 message handler on top of WAL + index.
 - `p9_server.h`, `p9_server.c`: `sf_p9_listen`, the owner-only `AF_UNIX` listening socket.
 - `nfs.h`, `nfs.c`: NFSv3, MOUNT v3 and portmap v2 call handler (ONC RPC, XDR) on top of WAL + index.
-- `fallback.h`, `fallback.c`: neutral `SfMount` adapter (`lookup`, `info`, `read`, `list`, `write`) for NFS/FUSE.
-- `semfs_fuse.c`: high-level FUSE3 adapter on top of `SfMount` (build uses `pkg-config fuse3`).
+- `p9_client.h`, `p9_client.c`: blocking 9P2000 client of a `semfsd` socket.
+- `semfs_fuse.c`: high-level FUSE3 mount on top of `p9_client` (build uses `pkg-config fuse3`).
 - `sync.h`, `sync.c`: WAL record fragmentation and reassembly in the `wirebus` v2 payload, plus the duplicate/gap guard.
 - `semfsd.c`: daemon and CLI for WAL + index + AF_UNIX 9P + loopback NFS + wirebus sync.
 - `auth.c` / `auth.h`: SHA-256, HMAC-SHA256, ChaCha20, and sync packet seal/open.
 - `test_auth.c`: official crypto vectors, tamper, wrong key, reflection, epoch replay, in-epoch replay window, per-link and per-channel key isolation, in-place open.
 - `test_wal.c`: replay, re-append, torn tail (including a torn record followed by zeros), damaged CRC, locks, v1/v2 records, the read window after truncate and reopen, and a failed append (file size limit) that leaves no bytes behind.
 - `test_index.c`: index reconstruction, tombstones, directory listing, tags, edges/backlinks, duplicate seq, create/remove/rename, and churn past the slot limit.
-- `test_p9.c`: the 9P protocol (version, attach, walk, open, create, read, write, stat, wstat, remove, clunk, error) and the fallback adapter.
+- `test_p9.c`: the 9P protocol (version, attach, walk, open, create, read, write, stat, wstat, remove, clunk, error).
 - `test_p9_server.c`: runs the real `semfsd` and tests its socket: `0600` mode, refusal to replace a non-socket, split frames, disconnect, short/oversized frames, create/remove, and WAL persistence after shutdown.
 - `test_nfs.c`: every NFSv3, MOUNT and portmap procedure through `sf_nfs_handle` with hand-encoded calls, error and limit cases, write durability with a failing `fsync`, `READDIR` paging while entries change, then a deterministic fuzz loop over truncated and changed calls.
 - `test_nfs_daemon.c`: a real `semfsd --nfs-port` over TCP and UDP: NFS write read over 9P and back, fragmented and pipelined records, handles and a new write verifier after restart, hostile records, bad ports.
 - `test_nfs_mount.sh`: manual; two synced nodes, each mounted with the OS's NFS client.
-- `test_mount.c`: `SfMount` info/read/list/write and WAL persistence after reopen.
+- `test_p9_client.c`: the 9P client against `sf_p9_handle` in a forked child (every operation and its errno, `msize` 65536 and 256, deep walks, short `Rwrite`, broken, missing and late replies, bit flips) and against a real `semfsd` (death, reconnect, WAL contents after stop).
 - `test_sync.c`: large-record fragmentation, idempotent replay, gap/resend, out-of-order fragments, invalid magic, and cross-node transfer over the `wirebus` transport.
 - `test_daemon.c`: end-to-end test of two `semfsd` instances: several concurrent 9P sessions on node A; 9P write on A → `wirebus` sync → 9P read on B; write back on B → sync back → 9P read on A; graceful shutdown; WAL persistence after restart. It also runs `chrono run --wal` on node A, syncs the `p/chrono/<start_seconds>-<pid>` record to node B, reads the event over 9P on B, then checks the WAL/index after stop. This pair uses `--sync-key` (encrypted) and checks the contents of `WAL.epoch`; a key with mode `0644` is rejected. With and without a key, a peer restarts with another, shorter WAL (over TCP with a key) and then with the same WAL; the other node must hold all of its log and later writes, each dot once. A node restored from an older copy of its WAL must refuse local writes.
 - `test_fuzz.c`: fuzzes every parser that takes bytes from a peer or a 9P client (`wirebus` frames, SACK, parity, sealed packets, WAL records and files, sync fragments, 9P requests) with mutated valid input and well-formed input with hostile fields. Checks output bounds, forgery and replay, no trailing bytes in a record, and that the merged WAL replays the same. Deterministic per seed (`./test_fuzz ITERATIONS SEED`).
@@ -333,6 +348,6 @@ The mount layer only translates filesystem operations into the core API and neve
 
 ## Criteria for moving to the next stage
 
-- All WAL, index, 9P, socket listener, `wirebus` sync, end-to-end daemon, and `SfMount`/mount view tests pass on Mac, Pi, and FreeBSD with sanitizers.
-- `semfs_fuse` passes the manual kernel mount test on macOS, FreeBSD and Linux; `semfsd` passes the Linux v9fs mount test.
-- Next stage: optional `.graph/` projection, mount tests in CI, a TCP transport for other 9P clients, NFS client tests on Linux, the BSDs and Windows.
+- All WAL, index, 9P, socket listener, `wirebus` sync, end-to-end daemon, and 9P client tests pass on Mac, Pi, and FreeBSD with sanitizers.
+- `semfs_fuse` passes the manual kernel mount and crash tests on macOS, FreeBSD and Linux; `semfsd` passes the Linux v9fs mount test.
+- Next stage: optional `.graph/` projection, mount tests in CI, a TCP transport for other 9P clients, NFS client tests on OpenBSD, NetBSD and Windows.

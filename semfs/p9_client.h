@@ -1,0 +1,56 @@
+#ifndef SEMFS_P9_CLIENT_H
+#define SEMFS_P9_CLIENT_H
+
+#include "p9.h"
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+// Blocking 9P2000 client for one semfsd socket, one request in flight.
+// Calls take absolute paths, walk from the root fid and clunk their fid
+// before returning, so no fid outlives a call and a reconnect re-walks
+// nothing. Calls return 0 or a negative errno. A broken or malformed
+// exchange drops the connection and fails the call with -EIO; the next call
+// reconnects once (when a socket path is set) or fails with -ENOTCONN. A
+// failed call is never retried: it may have been applied.
+typedef struct {
+    int fd; // -1 when not connected
+    const char *path; // socket to reconnect to; NULL: no reconnect
+    int timeout_ms; // bound on one request and its reply
+    uint32_t msize;
+    uint16_t tag; // next request tag
+    uint8_t tx[SF_P9_MAX_MSG];
+    uint8_t rx[SF_P9_MAX_MSG];
+} SfP9Client;
+
+// Called per directory entry; nonzero stops the listing.
+typedef int (*SfP9Fill)(void *arg, const char *name, bool is_dir,
+                        uint64_t size);
+
+void sf_p9c_init(SfP9Client *c, const char *socket_path, int timeout_ms);
+int sf_p9c_connect(SfP9Client *c); // connect, Tversion, Tattach
+int sf_p9c_adopt(SfP9Client *c, int fd); // same on a connected socket
+void sf_p9c_close(SfP9Client *c);
+
+int sf_p9c_getattr(SfP9Client *c, const char *path, bool *is_dir,
+                   uint64_t *size);
+int sf_p9c_readdir(SfP9Client *c, const char *path, SfP9Fill fill,
+                   void *arg);
+// open(2) checks; O_TRUNC with write access empties the file (Topen OTRUNC).
+int sf_p9c_open(SfP9Client *c, const char *path, int flags);
+int sf_p9c_read(SfP9Client *c, const char *path, uint64_t offset, void *buf,
+                size_t len, size_t *got);
+// pwrite semantics; 0 only after every Rwrite and the Rclunk arrived.
+int sf_p9c_write(SfP9Client *c, const char *path, uint64_t offset,
+                 const void *buf, size_t len);
+int sf_p9c_truncate(SfP9Client *c, const char *path, uint64_t size);
+int sf_p9c_create(SfP9Client *c, const char *path, bool dir);
+int sf_p9c_unlink(SfP9Client *c, const char *path);
+int sf_p9c_rmdir(SfP9Client *c, const char *path);
+// 9P2000 renames only within a directory and never over an existing name:
+// those cases return -EXDEV, so mv falls back to copy and delete.
+int sf_p9c_rename(SfP9Client *c, const char *from, const char *to,
+                  bool noreplace);
+
+#endif

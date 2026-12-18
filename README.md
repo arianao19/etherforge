@@ -49,7 +49,7 @@ Dependencies: `semfs` uses `wirebus` (transport and `monotime.h`); `chrono` uses
 
 The code uses C11 + POSIX.1-2008, with a C99 + POSIX.1-2001 fallback for old systems. Byte order is serialized explicitly, so nothing depends on endianness, and `-D_FILE_OFFSET_BITS=64` forces 64-bit `off_t`. Only the optional FUSE adapter is outside POSIX.
 
-Tested platforms. The `make test` columns of the first four rows ran on the current code on 18 December 2026. The other rows, and the Real FUSE column, ran on version 0.1.0 and have not been repeated since:
+Tested platforms. The `make test` columns of the first four rows ran on the current code on 18 December 2026. So did the macOS Real FUSE cell (`semfs_fuse` through `semfsd`'s socket: `test_fuse_mount.sh` and 30 cycles of `test_crash.sh`). The other rows, and the other Real FUSE cells, ran on version 0.1.0 (when `semfs_fuse` still opened the WAL itself) and have not been repeated since:
 
 | OS | Architecture | Compiler / libc | `make test` C11 | C99 (`STD=-std=c99`) | ASan + UBSan | Real FUSE |
 |---|---|---|---|---|---|---|
@@ -114,10 +114,10 @@ You need a C99 or newer compiler and `make` (GNU or BSD). The default is `-std=c
 | `make -C semfs benchmark` | Index + WAL benchmark (`./bench [entries] [bytes]`) |
 | `make clean` | Remove build output |
 | `make -C semfs semfs_fuse` | Build the FUSE adapter (needs fuse3) |
-| `sh semfs/test_fuse_mount.sh` | Real kernel FUSE mount test (manual, does not change system configuration) |
+| `sh semfs/test_fuse_mount.sh` | Real kernel FUSE mount of `semfsd`'s socket; a second `semfsd` synced over localhost must see a file written through the first mount (manual, does not change system configuration; `PORT_A`/`PORT_B` pick the sync ports) |
 | `sh semfs/test_nfs_mount.sh` | Two synced `semfsd` nodes, each mounted with the OS's own NFSv3 client (macOS, Linux, FreeBSD); the FUSE checks on one mount, then a write on each mount read through the other (manual; Linux and FreeBSD need root for `mount`) |
 | `sh semfs/test_9p_mount.sh` | Linux v9fs mount of `semfsd` (manual, needs `sudo` for `mount`) |
-| `sh semfs/test_crash.sh [CYCLES] [SEED]` | Linux v9fs: a writer creates, rewrites, appends, renames and deletes files while `semfsd` is SIGKILLed at random, and every third restart runs `--compact` first (killed part way every sixth); after each restart the tree must match a reference built from the operations that returned success (manual, needs `sudo`) |
+| `[MOUNT=v9fs\|fuse] sh semfs/test_crash.sh [CYCLES] [SEED]` | v9fs (default on Linux, needs `sudo`) or `semfs_fuse` (default elsewhere; the mount stays up and reconnects): a writer creates, rewrites, appends, renames and deletes files while `semfsd` is SIGKILLed at random, and every third restart runs `--compact` first (killed part way every sixth); after each restart the tree must match a reference built from the operations that returned success (manual) |
 | `make -C semfs test_powerloss` | Power-cut check: `write` reports each flushed write, `check` verifies them after the machine's power was cut and it rebooted (manual; see the comment in `test_powerloss.c`) |
 | `make -C wirebus test-probe` | Test `probe` v2 on loopback |
 
@@ -144,7 +144,8 @@ Test coverage:
 | `test_daemon` | End to end over encrypted UDP: 2 nodes, IPv6 when available, convergence of concurrent writes, peer paused for 1.5 seconds, 3-node chain A-B-C (two-way relay), `--retire` via CLI then synced to other nodes, loose key rejected, `chrono` rejected while the WAL is held, catch-up of 3000 records over TCP and again with TCP blocked (`wirebus` only, same final state) |
 | `test_nfs` | Every NFSv3, MOUNT and portmap procedure driven with hand-encoded RPC calls: RPC and credential errors, forged, stale and long-path handles, names of every XDR pad length, create modes, write durability (a failing fsync fails `WRITE` and `COMMIT`), read and write limits, guarded `SETATTR`, rename and remove errors, `READDIR` paging at every reply size with entries added and removed between pages; then 500,000 truncated, extended and byte-changed calls (deterministic seed) that must never crash |
 | `test_nfs_daemon` | A real `semfsd --nfs-port`: RPC over TCP, a write over NFS read back over 9P and the reverse, a call split into two fragments sent together with a second call, handles valid and a new write verifier after restart, hostile records close only their connection, bad or busy ports refused |
-| `test_mount`, `test_fuse_mount.sh`, `test_9p_mount.sh` | Mount adapter, real FUSE mount, real Linux 9P mount |
+| `test_p9_client` | 9P client used by `semfs_fuse`, against `sf_p9_handle` in a forked child and against a real `semfsd`: every operation and its errors (`ENOENT`, `EEXIST`, `ENOTEMPTY`, `EISDIR`, `ENOTDIR`, `EXDEV`), reads and writes across `msize` (65536 and 256), walks deeper than 16 names, short `Rwrite`, truncated, oversized, mis-tagged, mistyped and trailing replies, a server that dies or stops answering (bounded by the timeout), bit flips in replies, reconnect after `semfsd` restarts |
+| `test_fuse_mount.sh`, `test_9p_mount.sh` | Real FUSE mount of `semfsd` with sync to a second node, real Linux 9P mount |
 | `test_fuzz` | Every parser that reads peer or client bytes (`wirebus` frames, SACK and parity, sealed packets, WAL records and whole WAL files, sync fragments and packed payloads, 9P requests), fed mutated valid input and well-formed input with hostile fields. Checks: outputs in bounds, no forged or replayed packet opens, a parsed record has no trailing bytes, the merged WAL replays to the same version vector. Standard library only; deterministic per seed: `./test_fuzz ITERATIONS SEED`, best run under the sanitizers above |
 | `test_frame`, `test_transport` | Datagram format, jitter buffer, SACK, parity; fallback clock (Snow Leopard/`gettimeofday` path), sequence exhaustion and stream restart |
 
@@ -235,17 +236,18 @@ Run it on a node that has caught up (that origin's `writes` count matches on all
 ```sh
 make -C semfs semfs_fuse
 mkdir -p ~/brain
-./semfs/semfs_fuse --wal ~/brain.wal ~/brain        # add -f for foreground
-umount ~/brain                                      # Linux: fusermount3 -u ~/brain
+./semfs/semfsd --wal ~/brain.wal --socket /tmp/brain.sock &
+./semfs/semfs_fuse --socket /tmp/brain.sock ~/brain  # add -f for foreground
+umount ~/brain                                       # Linux: fusermount3 -u ~/brain
 ```
 
-Supported: `getattr`, `readdir`, `open`, `read`, `write` (`pwrite` semantics), `truncate`, `create`, `mkdir`, `unlink`, `rmdir`, `rename`, and `utimens`/`chmod`/`chown` (accepted, not stored). Tested on a real mount: shell `>`, `>>`, `dd conv=notrunc`, `mkdir`, `mv` (files and non-empty folders), `rm`, `rmdir`. Renaming a non-empty folder returns `EXDEV`, so `mv` copies and then deletes. The adapter holds the WAL exclusively; do not run it alongside `semfsd` on the same WAL.
+`semfs_fuse` is a 9P2000 client of a running `semfsd`; it never opens the WAL, so the mounted tree syncs like any other client of that node. Supported: `getattr`, `readdir`, `open` (including `O_TRUNC`), `read`, `write` (`pwrite` semantics), `truncate`, `create`, `mkdir`, `unlink`, `rmdir`, `rename` (including `RENAME_NOREPLACE`/`RENAME_EXCL`), and `utimens`/`chmod`/`chown` (accepted, not stored). A write returns success only after `semfsd` has answered every `Twrite` (it flushes to media first) and the closing `Tclunk`. Tested on a real mount: shell `>`, `>>`, `dd conv=notrunc`, `mkdir`, `mv` (files, onto an existing file, and non-empty folders), `rm`, `rmdir`. Renames that 9P2000 cannot express return `EXDEV`, so `mv` copies and then deletes: across directories, onto an existing name, and non-empty folders. The kernel caches nothing (attribute and entry timeouts 0, `direct_io`), so changes from other nodes show on the next call. If `semfsd` goes away, the call in flight fails with `EIO` and later calls with `ENOTCONN`; each call tries to reconnect once, so the mount works again after `semfsd` restarts. No call waits longer than 30 seconds for a reply.
 
 ### Access via 9P
 
 `semfsd` serves 9P2000 on an `AF_UNIX` socket, with at most 4 clients at once and 32 fids per session. Supported messages: `version`, `attach`, `walk`, `open` (including `OTRUNC`), `create` (files and directories), `read`, `write`, `stat`, `wstat` (rename within the same directory and length change; mode/time are accepted but not stored), `remove` (directories must be empty), `clunk`, `flush`. `auth` is rejected; socket permissions control access. `msize` is negotiated (256 to 65536) and honored in every reply.
 
-Linux can mount it with the kernel 9P client. `sh semfs/test_9p_mount.sh` runs the FUSE test's file operations against that mount:
+Linux can mount it with the kernel 9P client; macOS and FreeBSD, which have no kernel 9P client for `AF_UNIX`, mount it with `semfs_fuse`. Both go through `semfsd`, so a mounted tree behaves the same on every platform. `sh semfs/test_9p_mount.sh` runs the FUSE test's file operations against the v9fs mount:
 
 ```sh
 sudo mount -t 9p -o trans=unix,version=9p2000,dfltuid=$(id -u),dfltgid=$(id -g) /tmp/semfs.sock /mnt
@@ -318,9 +320,9 @@ sh mesh.sh 30 42                                           # 3-node test (needs 
 | Nodes gone for good | Hold back tombstone GC until the operator runs `semfsd --retire` (see [semfsd](#semfsd-filesystem--sync)). Retire is safe only if the node is really dead and all its writes have spread | Same as Cassandra's `removenode`. A node that turns out to be alive becomes read-only; it rejoins with a new WAL |
 | Conflicts | Last-writer-wins per key: losing concurrent writes are not visible (they stay in the WAL as NOOP) | Deliberate; file contents are not merged at the byte level |
 | Concurrent rename | Rename is write new name + delete old name. Two nodes renaming the same file at once can produce two copies | No data is lost (Kleppmann et al. 2022 discuss an atomic move operation) |
-| Rename | 9P: same directory only (9P2000 protocol limit). FUSE: non-empty folders move by copy+delete (`EXDEV`) | Each entry is its own record, so moving a tree cannot be atomic |
+| Rename | Same directory only, never onto an existing name, only empty folders (9P2000 `wstat`). `semfs_fuse` returns `EXDEV` for the rest, so `mv` copies and deletes; Linux v9fs returns `EXDEV` across directories and an unknown error (526) for the other two | Each entry is its own record, so moving a tree cannot be atomic |
 | Metadata | Mode, owner, and timestamps are not stored | The semantic graph is deliberately separate from file contents. Tags and edges move or are deleted with their path |
-| Concurrency | One thread per process (FUSE is forced to `-s`) | Deliberate: the write path is bound by flushing to media (see Benchmark) and lookup takes under 1 µs, so locks would add cost without adding throughput |
+| Concurrency | One thread per process; `semfs_fuse` is forced to `-s` and has one request in flight | Deliberate: the write path is bound by flushing to media (see Benchmark) and lookup takes under 1 µs, so locks would add cost without adding throughput |
 | Upgrade from WAL v1 | Nodes syncing on the old version must be in sync with each other before upgrading | v1 records have no stamp, so they are treated as one shared history |
 | chrono | Own child processes only; no syscall tracing or PMU | See [chrono/DESIGN.md](chrono/DESIGN.md) |
 
@@ -381,9 +383,9 @@ etherforge/
 │   ├── p9_server.[ch]   owner-only AF_UNIX listening socket
 │   ├── nfs.[ch]         NFSv3, MOUNT and portmap handler (ONC RPC)
 │   ├── sync.[ch]        fragments, resend, peer record merge
-│   ├── fallback.[ch]    mount API (SfMount) for FUSE
+│   ├── p9_client.[ch]   blocking 9P2000 client (used by semfs_fuse)
 │   ├── semfsd.c         daemon
-│   ├── semfs_fuse.c     FUSE3 adapter
+│   ├── semfs_fuse.c     FUSE3 mount of a semfsd socket
 │   └── test_*.c, test_fuse_mount.sh, test_9p_mount.sh, test_nfs_mount.sh
 └── chrono/              tracer + WAL bridge
 ```

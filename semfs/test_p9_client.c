@@ -1,0 +1,700 @@
+#define _POSIX_C_SOURCE 200809L
+#define _XOPEN_SOURCE 700 // mkstemp
+#include "p9_client.h"
+
+#undef NDEBUG // checks have side effects: never compile them out
+#include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+// A forked child serves sf_p9_handle over a socketpair and can break one
+// reply (or request) on purpose; semfsd itself is spawned for the real socket.
+enum {
+    M_NONE,
+    M_DIE, // close without a reply
+    M_HANG, // never reply
+    M_HALF, // half a reply, then close
+    M_SIZE_SMALL, // size field below the header
+    M_SIZE_BIG, // size field above msize
+    M_TRAILING, // one extra byte inside the frame
+    M_SHORT, // frame one byte shorter than its body
+    M_TAG,
+    M_TYPE,
+    M_ERROR_LEN, // Rerror whose string runs past the frame
+    M_COUNT, // Rread/Rwrite count one above the request
+    M_HALF_WRITE, // server stores only half of a Twrite, says so in Rwrite
+    M_NAME_SLASH, // directory entry name with '/'
+    M_STAT_SIZE, // stat entry size off by one
+    M_VERSION, // Rversion names another protocol
+    M_MSIZE, // Rversion msize below the minimum
+    M_CLUNK_ERROR, // Rerror for a Tclunk
+    M_OVERSIZE, // well-formed Rstat larger than msize
+    M_VERSION_LONG, // Rversion "9P2000.u": same prefix, other protocol
+    M_ZERO_WRITE, // Rwrite count 0
+    M_FLIP // flip one bit of the reply
+};
+
+typedef struct {
+    uint8_t type; // request type to act on
+    int nth; // which one of that type (0 = first)
+    int mode;
+    uint32_t msize; // cap on the negotiated msize; 0: none
+    unsigned seed; // M_FLIP
+} Script;
+
+static SfP9Client client;
+static SfWal child_wal;
+static SfIndex child_index;
+static SfP9Session child_session;
+static uint8_t request[SF_P9_MAX_MSG], response[SF_P9_MAX_MSG];
+
+static uint32_t rd32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 |
+           (uint32_t)p[3] << 24;
+}
+
+static void wr32(uint8_t *p, uint32_t v)
+{
+    for (int i = 0; i < 4; i++)
+        p[i] = (uint8_t)(v >> (8 * i));
+}
+
+static bool io_all(int fd, uint8_t *p, size_t len, bool out)
+{
+    while (len) {
+        ssize_t n = out ? write(fd, p, len) : read(fd, p, len);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0)
+            return false;
+        p += n;
+        len -= (size_t)n;
+    }
+    return true;
+}
+
+static void corrupt(const Script *s, size_t *len)
+{
+    uint32_t size = (uint32_t)*len;
+    switch (s->mode) {
+    case M_SIZE_SMALL:
+        wr32(response, 6);
+        break;
+    case M_SIZE_BIG:
+        wr32(response, SF_P9_MAX_MSG + 1);
+        break;
+    case M_TRAILING:
+        response[size] = 0;
+        wr32(response, size + 1);
+        *len = size + 1;
+        break;
+    case M_SHORT:
+        wr32(response, size - 1);
+        *len = size - 1;
+        break;
+    case M_TAG:
+        response[5] ^= 1;
+        break;
+    case M_TYPE:
+        response[4] = response[4] == SF_P9_RREAD ? SF_P9_RSTAT : SF_P9_RREAD;
+        break;
+    case M_ERROR_LEN:
+        response[4] = SF_P9_RERROR;
+        response[7] = 0xff;
+        response[8] = 0x00;
+        wr32(response, 9);
+        *len = 9;
+        break;
+    case M_COUNT: // Tread and Twrite both carry count at offset 19
+        wr32(response + 7, rd32(request + 19) + 1);
+        if (response[4] == SF_P9_RREAD) { // a whole frame, one byte too many
+            response[size] = 'x';
+            wr32(response, size + 1);
+            *len = size + 1;
+        }
+        break;
+    case M_NAME_SLASH:
+        response[54] = '/'; // first entry: 11 header + 2 size + 39 + 2 len
+        break;
+    case M_STAT_SIZE: // Rstat: after nstat; Rread: after count
+        response[response[4] == SF_P9_RSTAT ? 9 : 11]++;
+        break;
+    case M_VERSION:
+        response[response[4] == SF_P9_RVERSION ? 18 : 4] = 'X';
+        break;
+    case M_MSIZE:
+        wr32(response + 7, 100);
+        break;
+    case M_CLUNK_ERROR:
+        response[4] = SF_P9_RERROR;
+        response[7] = 3;
+        response[8] = 0;
+        memcpy(response + 9, "bad", 3);
+        wr32(response, 12);
+        *len = 12;
+        break;
+    case M_OVERSIZE: { // name "f" becomes 300 bytes; every size agrees
+        size_t grow = 299;
+        memmove(response + 53 + grow, response + 53, size - 53);
+        memset(response + 52, 'a', grow + 1);
+        response[50] = (uint8_t)(300 & 0xff);
+        response[51] = (uint8_t)(300 >> 8);
+        uint16_t stat = (uint16_t)(response[9] | response[10] << 8);
+        stat = (uint16_t)(stat + grow);
+        response[7] = (uint8_t)(stat + 2);
+        response[8] = (uint8_t)((stat + 2) >> 8);
+        response[9] = (uint8_t)stat;
+        response[10] = (uint8_t)(stat >> 8);
+        wr32(response, (uint32_t)(size + grow));
+        *len = size + grow;
+        break;
+    }
+    case M_VERSION_LONG:
+        memcpy(response + 13, "9P2000.u", 8);
+        response[11] = 8;
+        wr32(response, 21);
+        *len = 21;
+        break;
+    case M_ZERO_WRITE:
+        wr32(response + 7, 0);
+        break;
+    case M_FLIP: {
+        unsigned r = s->seed * 2654435761u;
+        response[(r >> 3) % size] ^= (uint8_t)(1u << (r & 7));
+        break;
+    }
+    }
+}
+
+static void serve(int fd, const Script *s)
+{
+    signal(SIGPIPE, SIG_IGN);
+    alarm(30); // an aborted test leaves no orphan
+    char path[] = "/tmp/semfs-client-XXXXXX";
+    int tmp = mkstemp(path);
+    assert(tmp >= 0 && close(tmp) == 0 && unlink(path) == 0);
+    assert(sf_wal_open(&child_wal, path, true, true));
+    assert(unlink(path) == 0); // the open fd is all the WAL needs
+    assert(sf_index_load(&child_index, &child_wal));
+    assert(sf_p9_init(&child_session, &child_wal, &child_index));
+    int seen = 0;
+    for (;;) {
+        if (!io_all(fd, request, 4, false))
+            _exit(0);
+        uint32_t size = rd32(request);
+        if (size < 7 || size > sizeof request ||
+            !io_all(fd, request + 4, size - 4, false))
+            _exit(1);
+        if (request[4] == SF_P9_TVERSION && s->msize &&
+            rd32(request + 7) > s->msize)
+            wr32(request + 7, s->msize);
+        bool hit = s->mode != M_NONE && request[4] == s->type &&
+                   seen++ == s->nth;
+        if (hit && s->mode == M_DIE)
+            _exit(0);
+        if (hit && s->mode == M_HANG)
+            for (;;)
+                pause();
+        if (hit && s->mode == M_HALF_WRITE) {
+            uint32_t count = rd32(request + 19), half = count / 2;
+            wr32(request + 19, half);
+            wr32(request, size - (count - half));
+        }
+        size_t len = 0;
+        if (!sf_p9_handle(&child_session, request, size, response,
+                          sizeof response, &len))
+            _exit(1);
+        if (hit && s->mode == M_HALF) {
+            (void)io_all(fd, response, len / 2, true);
+            _exit(0);
+        }
+        if (hit)
+            corrupt(s, &len);
+        if (!io_all(fd, response, len, true))
+            _exit(0);
+    }
+}
+
+static pid_t start(Script s, int timeout_ms, int *adopt_rc)
+{
+    int sv[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    fflush(NULL);
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (!pid) {
+        close(sv[0]);
+        serve(sv[1], &s);
+    }
+    close(sv[1]);
+    sf_p9c_init(&client, NULL, timeout_ms);
+    int rc = sf_p9c_adopt(&client, sv[0]);
+    if (adopt_rc)
+        *adopt_rc = rc;
+    else
+        assert(rc == 0);
+    return pid;
+}
+
+static void stop(pid_t pid)
+{
+    sf_p9c_close(&client);
+    kill(pid, SIGKILL); // a hung child would never see EOF
+    assert(waitpid(pid, NULL, 0) == pid);
+}
+
+static Script plain(void)
+{
+    Script s = {0, 0, M_NONE, 0, 0};
+    return s;
+}
+
+static void put_file(const char *path, const char *text)
+{
+    int rc = sf_p9c_create(&client, path, false);
+    assert(rc == 0 || rc == -EEXIST);
+    assert(sf_p9c_open(&client, path, O_WRONLY | O_TRUNC) == 0);
+    assert(sf_p9c_write(&client, path, 0, text, strlen(text)) == 0);
+}
+
+static bool file_is(const char *path, const void *want, size_t len)
+{
+    static uint8_t buf[SF_WAL_VALUE_MAX + 16];
+    size_t got = 0;
+    bool is_dir = true;
+    uint64_t size = 0;
+    return sf_p9c_read(&client, path, 0, buf, sizeof buf, &got) == 0 &&
+           got == len && !memcmp(buf, want, len) &&
+           sf_p9c_getattr(&client, path, &is_dir, &size) == 0 && !is_dir &&
+           size == len;
+}
+
+typedef struct {
+    char names[64][32];
+    bool dirs[64];
+    int count, stop_after;
+} Listing;
+
+static int collect(void *arg, const char *name, bool is_dir, uint64_t size)
+{
+    (void)size;
+    Listing *l = arg;
+    assert(l->count < 64 && strlen(name) < 32);
+    strcpy(l->names[l->count], name);
+    l->dirs[l->count++] = is_dir;
+    return l->stop_after && l->count == l->stop_after;
+}
+
+static void test_operations(uint32_t msize)
+{
+    Script s = plain();
+    s.msize = msize;
+    pid_t pid = start(s, 5000, NULL);
+    assert(client.msize == (msize ? msize : SF_P9_MAX_MSG));
+    bool is_dir = false;
+    uint64_t size = 1;
+    assert(sf_p9c_getattr(&client, "/", &is_dir, &size) == 0 && is_dir &&
+           size == 0);
+    assert(sf_p9c_getattr(&client, "/none", &is_dir, &size) == -ENOENT);
+
+    // create, mkdir and their errors
+    assert(sf_p9c_create(&client, "/d", true) == 0);
+    assert(sf_p9c_create(&client, "/d/f", false) == 0);
+    assert(sf_p9c_create(&client, "/d/f", false) == -EEXIST);
+    assert(sf_p9c_create(&client, "/d", true) == -EEXIST);
+    assert(sf_p9c_create(&client, "/", true) == -EEXIST);
+    assert(sf_p9c_create(&client, "/none/f", false) == -ENOENT);
+    assert(sf_p9c_create(&client, "/d/f/g", false) == -ENOTDIR);
+    assert(sf_p9c_getattr(&client, "/d/f", &is_dir, &size) == 0 &&
+           !is_dir && size == 0);
+
+    // write is pwrite: overwrite in place, extend, zero-fill a hole
+    assert(sf_p9c_write(&client, "/d/f", 0, "hello", 5) == 0);
+    assert(sf_p9c_write(&client, "/d/f", 1, "X", 1) == 0);
+    assert(file_is("/d/f", "hXllo", 5));
+    assert(sf_p9c_write(&client, "/d/f", 7, "Z", 1) == 0);
+    assert(file_is("/d/f", "hXllo\0\0Z", 8));
+    assert(sf_p9c_write(&client, "/d", 0, "x", 1) == -EISDIR);
+    assert(sf_p9c_write(&client, "/none", 0, "x", 1) == -ENOENT);
+    size_t got = 9;
+    char small[4];
+    assert(sf_p9c_read(&client, "/d/f", 6, small, sizeof small, &got) == 0 &&
+           got == 2 && !memcmp(small, "\0Z", 2));
+    assert(sf_p9c_read(&client, "/d/f", 100, small, sizeof small, &got) ==
+               0 &&
+           got == 0);
+    assert(sf_p9c_read(&client, "/d", 0, small, sizeof small, &got) ==
+           -EISDIR);
+    assert(sf_p9c_read(&client, "/none", 0, small, 1, &got) == -ENOENT);
+
+    // truncate and O_TRUNC
+    assert(sf_p9c_truncate(&client, "/d/f", 3) == 0);
+    assert(file_is("/d/f", "hXl", 3));
+    assert(sf_p9c_truncate(&client, "/d/f", 5) == 0);
+    assert(file_is("/d/f", "hXl\0\0", 5));
+    assert(sf_p9c_truncate(&client, "/d", 0) == -EISDIR);
+    assert(sf_p9c_truncate(&client, "/none", 0) == -ENOENT);
+    assert(sf_p9c_open(&client, "/d/f", O_RDONLY | O_TRUNC) == 0);
+    assert(file_is("/d/f", "hXl\0\0", 5));
+    assert(sf_p9c_open(&client, "/d/f", O_RDWR) == 0);
+    assert(file_is("/d/f", "hXl\0\0", 5));
+    assert(sf_p9c_open(&client, "/d/f", O_WRONLY | O_TRUNC) == 0);
+    assert(file_is("/d/f", "", 0));
+    put_file("/d/f", "abc");
+    assert(sf_p9c_open(&client, "/d/f", O_RDWR | O_TRUNC) == 0);
+    assert(file_is("/d/f", "", 0));
+    assert(sf_p9c_open(&client, "/d", O_RDONLY) == 0);
+    assert(sf_p9c_open(&client, "/d", O_WRONLY) == -EISDIR);
+    assert(sf_p9c_open(&client, "/none", O_RDONLY) == -ENOENT);
+
+    // The largest file crosses msize on both write and read.
+    static uint8_t big[SF_WAL_VALUE_MAX];
+    for (size_t i = 0; i < sizeof big; i++)
+        big[i] = (uint8_t)(i * 31 + i / 251);
+    assert(sf_p9c_write(&client, "/d/f", 0, big, sizeof big) == 0);
+    assert(file_is("/d/f", big, sizeof big));
+    static uint8_t back[SF_WAL_VALUE_MAX];
+    assert(sf_p9c_read(&client, "/d/f", 1000, back, sizeof back, &got) == 0 &&
+           got == sizeof big - 1000 && !memcmp(back, big + 1000, got));
+
+    // readdir: sorted, types, spans several Rreads at a small msize
+    Listing l;
+    memset(&l, 0, sizeof l);
+    char name[32];
+    for (int i = 0; i < 20; i++) {
+        snprintf(name, sizeof name, "/d/n%02d", i);
+        assert(sf_p9c_create(&client, name, i % 3 == 0) == 0);
+    }
+    assert(sf_p9c_readdir(&client, "/d", collect, &l) == 0);
+    assert(l.count == 21 && !strcmp(l.names[20], "n19") &&
+           !strcmp(l.names[0], "f") && !l.dirs[0]);
+    for (int i = 0; i < 20; i++) {
+        snprintf(name, sizeof name, "n%02d", i);
+        assert(!strcmp(l.names[i + 1], name) && l.dirs[i + 1] == (i % 3 == 0));
+    }
+    memset(&l, 0, sizeof l);
+    l.stop_after = 2;
+    assert(sf_p9c_readdir(&client, "/d", collect, &l) == 0 && l.count == 2);
+    memset(&l, 0, sizeof l);
+    assert(sf_p9c_readdir(&client, "/", collect, &l) == 0 && l.count == 1 &&
+           !strcmp(l.names[0], "d") && l.dirs[0]);
+    assert(sf_p9c_readdir(&client, "/d/f", collect, &l) == -ENOTDIR);
+    assert(sf_p9c_readdir(&client, "/none", collect, &l) == -ENOENT);
+
+    // unlink and rmdir
+    assert(sf_p9c_unlink(&client, "/d/n01") == 0);
+    assert(sf_p9c_getattr(&client, "/d/n01", &is_dir, &size) == -ENOENT);
+    assert(sf_p9c_unlink(&client, "/d/n01") == -ENOENT);
+    assert(sf_p9c_unlink(&client, "/d/n00") == -EISDIR);
+    assert(sf_p9c_rmdir(&client, "/d/n02") == -ENOTDIR);
+    assert(sf_p9c_rmdir(&client, "/d") == -ENOTEMPTY);
+    assert(sf_p9c_rmdir(&client, "/d/n00") == 0);
+    assert(sf_p9c_rmdir(&client, "/d/n00") == -ENOENT);
+
+    // rename within a directory; everything else is refused
+    put_file("/d/a", "A");
+    put_file("/d/b", "B");
+    assert(sf_p9c_create(&client, "/e", true) == 0);
+    assert(sf_p9c_rename(&client, "/d/a", "/d/c", false) == 0);
+    assert(sf_p9c_getattr(&client, "/d/a", &is_dir, &size) == -ENOENT);
+    assert(file_is("/d/c", "A", 1));
+    assert(sf_p9c_rename(&client, "/d/c", "/d/c", false) == 0);
+    assert(sf_p9c_rename(&client, "/d/c", "/d/b", true) == -EEXIST);
+    assert(sf_p9c_rename(&client, "/d/c", "/d/b", false) == -EXDEV);
+    assert(sf_p9c_rename(&client, "/d/c", "/e/c", false) == -EXDEV);
+    assert(sf_p9c_rename(&client, "/d/none", "/d/x", false) == -ENOENT);
+    assert(sf_p9c_rename(&client, "/d/c", "/d/n03", false) == -EISDIR);
+    assert(sf_p9c_rename(&client, "/d/n03", "/d/c", false) == -ENOTDIR);
+    assert(sf_p9c_rename(&client, "/d/n03", "/d/m03", false) == 0); // empty
+    assert(sf_p9c_rename(&client, "/d", "/moved", false) == -EXDEV);
+    assert(sf_p9c_rename(&client, "/", "/x", false) == -EBUSY);
+    assert(file_is("/d/c", "A", 1) && file_is("/d/b", "B", 1));
+    assert(sf_p9c_getattr(&client, "/d/m03", &is_dir, &size) == 0 && is_dir);
+
+    // Deeper than one Twalk (16 names) and malformed paths.
+    char deep[SF_P9_PATH_MAX] = "";
+    for (int i = 0; i < 20; i++) {
+        strcat(deep, "/x");
+        assert(sf_p9c_create(&client, deep, true) == 0);
+    }
+    strcat(deep, "/leaf");
+    put_file(deep, "deep");
+    assert(file_is(deep, "deep", 4));
+    strcpy(deep + strlen(deep) - 4, "none");
+    assert(sf_p9c_getattr(&client, deep, &is_dir, &size) == -ENOENT);
+    assert(sf_p9c_getattr(&client, "d", &is_dir, &size) == -EINVAL);
+    assert(sf_p9c_getattr(&client, "/d//f", &is_dir, &size) == -EINVAL);
+    assert(sf_p9c_getattr(&client, "/d/../d", &is_dir, &size) == -EINVAL);
+    assert(sf_p9c_getattr(&client, "/d/", &is_dir, &size) == -EINVAL);
+    memset(deep, 'a', 300);
+    deep[0] = '/';
+    deep[300] = 0;
+    assert(sf_p9c_getattr(&client, deep, &is_dir, &size) == -ENAMETOOLONG);
+    assert(client.fd >= 0); // errors so far were answers, not breakage
+    stop(pid);
+}
+
+// Each malformed or missing reply fails the call with EIO and drops the
+// connection; with no socket path the next call is ENOTCONN.
+static void expect_broken(Script s, int (*op)(void))
+{
+    pid_t pid = start(s, 2000, NULL);
+    assert(sf_p9c_create(&client, "/f", false) == 0);
+    assert(sf_p9c_write(&client, "/f", 0, "data", 4) == 0);
+    assert(sf_p9c_create(&client, "/dir", true) == 0);
+    assert(sf_p9c_create(&client, "/dir/x", false) == 0);
+    int rc = op();
+    assert(rc == -EIO);
+    assert(client.fd < 0);
+    bool is_dir = false;
+    uint64_t size = 0;
+    assert(sf_p9c_getattr(&client, "/f", &is_dir, &size) == -ENOTCONN);
+    stop(pid);
+}
+
+static int op_read(void)
+{
+    char buf[8];
+    size_t got = 0;
+    return sf_p9c_read(&client, "/f", 0, buf, sizeof buf, &got);
+}
+
+static int op_read_two(void)
+{
+    char buf[2];
+    size_t got = 0;
+    return sf_p9c_read(&client, "/f", 0, buf, sizeof buf, &got);
+}
+
+static int op_write(void)
+{
+    return sf_p9c_write(&client, "/f", 0, "new", 3);
+}
+
+static int op_stat(void)
+{
+    bool is_dir = false;
+    uint64_t size = 0;
+    return sf_p9c_getattr(&client, "/f", &is_dir, &size);
+}
+
+static int op_list(void)
+{
+    Listing l;
+    memset(&l, 0, sizeof l);
+    return sf_p9c_readdir(&client, "/dir", collect, &l);
+}
+
+static int op_missing(void) // Rerror path
+{
+    bool is_dir = false;
+    uint64_t size = 0;
+    return sf_p9c_getattr(&client, "/none", &is_dir, &size);
+}
+
+static int op_rename(void)
+{
+    return sf_p9c_rename(&client, "/f", "/g", false);
+}
+
+static int op_trunc(void)
+{
+    return sf_p9c_open(&client, "/f", O_WRONLY | O_TRUNC);
+}
+
+static Script at(uint8_t type, int nth, int mode)
+{
+    Script s = {type, nth, mode, 0, 0};
+    return s;
+}
+
+static void test_malformed(void)
+{
+    // Twalk 0-3 and Tclunk 0-3 are used by the setup in expect_broken.
+    const int modes[] = {M_DIE, M_HALF, M_SIZE_SMALL, M_SIZE_BIG,
+                         M_TRAILING, M_SHORT, M_TAG, M_TYPE};
+    for (size_t i = 0; i < sizeof modes / sizeof modes[0]; i++) {
+        expect_broken(at(SF_P9_TREAD, 0, modes[i]), op_read);
+        expect_broken(at(SF_P9_TWRITE, 1, modes[i]), op_write);
+        expect_broken(at(SF_P9_TSTAT, 0, modes[i]), op_stat);
+        expect_broken(at(SF_P9_TWALK, 4, modes[i]), op_stat);
+        expect_broken(at(SF_P9_TCLUNK, 4, modes[i]), op_stat);
+        expect_broken(at(SF_P9_TWSTAT, 0, modes[i]), op_rename);
+        expect_broken(at(SF_P9_TOPEN, 1, modes[i]), op_trunc);
+    }
+    expect_broken(at(SF_P9_TWALK, 4, M_ERROR_LEN), op_missing);
+    expect_broken(at(SF_P9_TREAD, 0, M_COUNT), op_read_two);
+    expect_broken(at(SF_P9_TWRITE, 1, M_COUNT), op_write);
+    expect_broken(at(SF_P9_TREAD, 0, M_NAME_SLASH), op_list);
+    expect_broken(at(SF_P9_TREAD, 0, M_STAT_SIZE), op_list);
+    expect_broken(at(SF_P9_TSTAT, 0, M_STAT_SIZE), op_stat);
+    // The write is on disk, but without its Rclunk it is not reported done.
+    expect_broken(at(SF_P9_TCLUNK, 4, M_CLUNK_ERROR), op_write);
+
+    // A refused handshake leaves the client unconnected.
+    Script oversize = at(SF_P9_TSTAT, 0, M_OVERSIZE);
+    oversize.msize = 256;
+    expect_broken(oversize, op_stat);
+
+    const int handshake[] = {M_VERSION, M_VERSION_LONG, M_MSIZE, M_DIE,
+                             M_TAG, M_SIZE_BIG};
+    for (size_t i = 0; i < sizeof handshake / sizeof handshake[0]; i++) {
+        int rc = 0;
+        pid_t pid = start(at(SF_P9_TVERSION, 0, handshake[i]), 2000, &rc);
+        assert(rc == -EIO && client.fd < 0);
+        stop(pid);
+        pid = start(at(SF_P9_TATTACH, 0, handshake[i]), 2000, &rc);
+        assert(rc == -EIO && client.fd < 0);
+        stop(pid);
+    }
+
+    // A server that stops answering costs one timeout, not a hang.
+    pid_t pid = start(at(SF_P9_TWRITE, 0, M_HANG), 300, NULL);
+    assert(sf_p9c_create(&client, "/f", false) == 0);
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    assert(sf_p9c_write(&client, "/f", 0, "x", 1) == -EIO);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    double waited = (double)(t1.tv_sec - t0.tv_sec) +
+                    (double)(t1.tv_nsec - t0.tv_nsec) / 1e9;
+    assert(waited >= 0.25 && waited < 5);
+    assert(client.fd < 0);
+    stop(pid);
+}
+
+// A short Rwrite is legal 9P: the client must send the rest.
+static void test_short_write(void)
+{
+    // No progress is an error, not a loop; the reply itself was well-formed.
+    pid_t zero = start(at(SF_P9_TWRITE, 0, M_ZERO_WRITE), 2000, NULL);
+    assert(sf_p9c_create(&client, "/f", false) == 0);
+    assert(sf_p9c_write(&client, "/f", 0, "abc", 3) == -EIO);
+    assert(client.fd >= 0);
+    stop(zero);
+
+    pid_t pid = start(at(SF_P9_TWRITE, 0, M_HALF_WRITE), 2000, NULL);
+    assert(sf_p9c_create(&client, "/f", false) == 0);
+    assert(sf_p9c_write(&client, "/f", 0, "abcdefgh", 8) == 0);
+    assert(file_is("/f", "abcdefgh", 8));
+    stop(pid);
+}
+
+// Random bit flips in one reply: the client answers with 0 or an errno,
+// never crashes, and either keeps a usable connection or drops it.
+static void test_fuzz(unsigned rounds)
+{
+    const uint8_t types[] = {SF_P9_TWALK, SF_P9_TSTAT, SF_P9_TREAD,
+                             SF_P9_TWRITE, SF_P9_TCLUNK, SF_P9_TCREATE,
+                             SF_P9_TWSTAT, SF_P9_TREMOVE, SF_P9_TOPEN,
+                             SF_P9_TVERSION, SF_P9_TATTACH};
+    for (unsigned seed = 1; seed <= rounds; seed++) {
+        Script s = {types[seed % sizeof types], (int)(seed / 11 % 3), M_FLIP,
+                    seed % 2 ? 256 : 0, seed};
+        int rc = 0;
+        pid_t pid = start(s, 50, &rc); // a flipped size only costs a timeout
+        if (!rc) {
+            Listing l;
+            char buf[64];
+            size_t got = 0;
+            bool is_dir = false;
+            uint64_t size = 0;
+            (void)sf_p9c_create(&client, "/d", true);
+            (void)sf_p9c_create(&client, "/d/f", false);
+            (void)sf_p9c_write(&client, "/d/f", 0, "content", 7);
+            (void)sf_p9c_read(&client, "/d/f", 0, buf, sizeof buf, &got);
+            assert(got <= sizeof buf);
+            memset(&l, 0, sizeof l);
+            (void)sf_p9c_readdir(&client, "/d", collect, &l);
+            (void)sf_p9c_getattr(&client, "/d/f", &is_dir, &size);
+            (void)sf_p9c_open(&client, "/d/f", O_WRONLY | O_TRUNC);
+            (void)sf_p9c_rename(&client, "/d/f", "/d/g", false);
+            rc = sf_p9c_unlink(&client, "/d/g");
+            assert(rc <= 0);
+            rc = sf_p9c_rmdir(&client, "/d");
+            assert(rc <= 0);
+        }
+        stop(pid);
+    }
+}
+
+static pid_t spawn_semfsd(const char *wal, const char *sock)
+{
+    fflush(NULL);
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (!pid) {
+        char *args[] = {"semfsd", "--wal", (char *)wal, "--socket",
+                        (char *)sock, NULL};
+        alarm(300); // survives execv: an aborted test leaves no orphan daemon
+        execv("./semfsd", args);
+        _exit(127);
+    }
+    for (int i = 0; i < 500; i++) {
+        if (sf_p9c_connect(&client) == 0)
+            return pid;
+        struct timespec ts = {0, 10 * 1000000L};
+        nanosleep(&ts, NULL);
+    }
+    assert(!"semfsd did not come up");
+    return -1;
+}
+
+// The real daemon: one writer, survives client loss, client reconnects.
+static void test_semfsd(void)
+{
+    char wal[] = "/tmp/semfsd-client-XXXXXX";
+    int fd = mkstemp(wal);
+    assert(fd >= 0 && close(fd) == 0 && unlink(wal) == 0);
+    char sock[sizeof wal + 5];
+    snprintf(sock, sizeof sock, "%s.sock", wal);
+    sf_p9c_init(&client, sock, 5000);
+    pid_t pid = spawn_semfsd(wal, sock);
+    assert(sf_p9c_create(&client, "/notes", true) == 0);
+    put_file("/notes/a", "kept");
+    // The daemon dies: the call in flight fails, the next finds no server.
+    assert(kill(pid, SIGKILL) == 0 && waitpid(pid, NULL, 0) == pid);
+    assert(sf_p9c_write(&client, "/notes/a", 0, "lost", 4) == -EIO);
+    bool is_dir = false;
+    uint64_t size = 0;
+    assert(sf_p9c_getattr(&client, "/notes/a", &is_dir, &size) == -ENOTCONN);
+    pid = spawn_semfsd(wal, sock);
+    sf_p9c_close(&client); // reconnect from a call, not from spawn_semfsd
+    assert(file_is("/notes/a", "kept", 4));
+    put_file("/notes/b", "second");
+    assert(kill(pid, SIGTERM) == 0 && waitpid(pid, NULL, 0) == pid);
+    sf_p9c_close(&client);
+
+    // Every acknowledged change is in the WAL semfsd wrote.
+    static SfWal wal_check;
+    static SfIndex index_check;
+    const uint8_t *value = NULL;
+    size_t value_len = 0;
+    assert(sf_wal_open(&wal_check, wal, false, true) &&
+           sf_index_load(&index_check, &wal_check));
+    assert(sf_index_lookup(&index_check, "/notes/b", &value, &value_len) &&
+           value_len == 6 && !memcmp(value, "second", 6));
+    assert(sf_wal_close(&wal_check));
+    assert(unlink(wal) == 0);
+    (void)unlink(sock);
+}
+
+int main(void)
+{
+    test_operations(0);
+    test_operations(256);
+    test_malformed();
+    test_short_write();
+    test_fuzz(132); // every type, at several positions and both msizes
+    test_semfsd();
+    puts("p9 client tests passed");
+    return 0;
+}

@@ -22,7 +22,8 @@
   <g fill="none" stroke="#111" stroke-width="1.2" marker-end="url(#a)">
     <path d="M445,82 V128"/>
     <path d="M275,82 V128"/>
-    <path d="M275,170 V228"/>
+    <path d="M350,150 H368"/>
+    <path d="M275,205 V228"/>
     <path d="M445,170 V228"/>
     <path d="M250,258 H182"/>
     <path d="M522,140 H638" marker-start="url(#a)"/>
@@ -30,7 +31,6 @@
     <path d="M715,202 V238" marker-start="url(#a)"/>
   </g>
   <path d="M105,82 V205 H275" fill="none" stroke="#111" stroke-width="1.2"/>
-  <circle cx="275" cy="205" r="2.6" fill="#111"/>
 
   <text x="22" y="30" font-style="italic" font-size="12">node A</text>
 

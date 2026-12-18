@@ -1,7 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #define _XOPEN_SOURCE 700 // glibc < 2.12 shows pread/mkstemp only with XSI
 #include "p9.h"
-#include "fallback.h"
 
 #undef NDEBUG // checks have side effects: never compile them out
 #include <assert.h>
@@ -455,12 +454,11 @@ int main(void)
     read_fid(10, 0, 60000, &data, &len, 43);
     assert(len == 256 - 11 && le32_test(response) == 256);
 
-    SfMount mount;
-    sf_mount_init(&mount, &wal, &index);
-    assert(sf_mount_lookup(&mount, "/projects/a", &value, &value_len));
+    assert(sf_index_lookup(&index, "/projects/a", &value, &value_len));
     assert(value_len == 1 && value[0] == 'A');
-    assert(sf_mount_write(&mount, "/projects/a", 0, "B", 1, &seq) && seq == 10);
-    assert(sf_mount_lookup(&mount, "/projects/a", &value, &value_len));
+    assert(sf_index_write(&index, &wal, "/projects/a", 0, "B", 1, &seq) &&
+           seq == 10);
+    assert(sf_index_lookup(&index, "/projects/a", &value, &value_len));
     assert(value_len == 1 && value[0] == 'B');
 
     assert(sf_wal_close(&wal));
