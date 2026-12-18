@@ -49,7 +49,7 @@ Dependencies: `semfs` uses `wirebus` (transport and `monotime.h`); `chrono` uses
 
 The code uses C11 + POSIX.1-2008, with a C99 + POSIX.1-2001 fallback for old systems. Byte order is serialized explicitly, so nothing depends on endianness, and `-D_FILE_OFFSET_BITS=64` forces 64-bit `off_t`. Only the optional FUSE adapter is outside POSIX.
 
-Tested platforms (18 December 2026; every row ran on the final code):
+Tested platforms. The `make test` columns of the first four rows ran on the current code on 18 December 2026. The other rows, and the Real FUSE column, ran on version 0.1.0 and have not been repeated since:
 
 | OS | Architecture | Compiler / libc | `make test` C11 | C99 (`STD=-std=c99`) | ASan + UBSan | Real FUSE |
 |---|---|---|---|---|---|---|
