@@ -36,7 +36,7 @@ static uint64_t cursor[NODES][NODES]; // next seq of j's WAL to deliver to i
 static Truth truth[KEYS];
 static uint64_t rng;
 static unsigned stats_writes, stats_deletes, stats_merged, stats_noops,
-    stats_restarts, stats_gc;
+    stats_restarts, stats_gc, stats_compactions;
 
 static uint64_t next_random(void)
 {
@@ -211,6 +211,14 @@ static void restart(unsigned i)
     snapshot(n, before, had);
     uint64_t lamport = n->index.lamport, candidate = n->index.gc_candidate;
     uint32_t self = n->index.self;
+    // Half the restarts compact first: peers then read NOOPs for dropped data.
+    if (next_random() % 2) {
+        off_t size = lseek(n->wal.fd, 0, SEEK_END);
+        uint64_t next = n->wal.next_seq;
+        assert(sf_index_compact(&n->index, &n->wal, n->path));
+        assert(n->wal.next_seq == next && lseek(n->wal.fd, 0, SEEK_END) <= size);
+        stats_compactions++;
+    }
     assert(sf_wal_close(&n->wal));
     open_node(i);
     n->index.gc_candidate = candidate;
@@ -288,8 +296,10 @@ int main(int argc, char **argv)
     for (unsigned seed = 1; seed <= seeds; seed++)
         run_seed(seed, steps);
     printf("converge tests passed: %u seeds x %u steps, %u nodes, entries %u; "
-           "writes %u deletes %u merged %u (noop %u) restarts %u gc %u\n",
+           "writes %u deletes %u merged %u (noop %u) restarts %u gc %u "
+           "compactions %u\n",
            seeds, steps, NODES, (unsigned)SF_INDEX_MAX_ENTRIES, stats_writes,
-           stats_deletes, stats_merged, stats_noops, stats_restarts, stats_gc);
+           stats_deletes, stats_merged, stats_noops, stats_restarts, stats_gc,
+           stats_compactions);
     return 0;
 }

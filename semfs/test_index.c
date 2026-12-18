@@ -559,8 +559,106 @@ static void test_rename_args(void)
     assert(sf_wal_close(&wal) && unlink(tmp) == 0);
 }
 
+static bool keep_all(void *ctx, unsigned op, const SfStamp *stamp,
+                     const uint8_t *key, size_t key_len)
+{
+    (void)ctx, (void)op, (void)stamp, (void)key, (void)key_len;
+    return true;
+}
+
+// Compaction keeps every seq and dot, drops overwritten data, refuses a
+// copy that would load to another index, and replaces a stale temp file.
+static void test_compact(void)
+{
+    char tmp[32], side[48];
+    fresh(tmp);
+    snprintf(side, sizeof side, "%s.compact", tmp);
+    SfWal wal;
+    assert(sf_wal_open(&wal, tmp, true, true));
+    assert(sf_index_load(&index_state, &wal));
+    static char big[4096];
+    memset(big, 'x', sizeof big);
+    for (int i = 0; i < 50; i++)
+        assert(sf_index_write(&index_state, &wal, "/k", 0, big, sizeof big,
+                              NULL));
+    assert(sf_index_write(&index_state, &wal, "/gone", 0, big, sizeof big,
+                          NULL));
+    assert(sf_index_remove(&index_state, &wal, "/gone", NULL));
+    assert(sf_index_write(&index_state, &wal, "/re", 0, "1", 1, NULL));
+    assert(sf_index_remove(&index_state, &wal, "/re", NULL));
+    assert(sf_index_write(&index_state, &wal, "/re", 0, "2", 1, NULL));
+    for (int i = 0; i < 80; i++) { // kept data larger than the copy buffer
+        char path[16];
+        snprintf(path, sizeof path, "/many/%d", i);
+        assert(sf_index_write(&index_state, &wal, path, 0, big, sizeof big,
+                              NULL));
+    }
+    assert(sf_index_truncate(&index_state, &wal, "/k", 0, NULL));
+    assert(sf_index_write(&index_state, &wal, "/k", 0, "end", 3, NULL));
+    uint64_t next = wal.next_seq, lamport = index_state.lamport;
+    off_t size = lseek(wal.fd, 0, SEEK_END);
+    int fd = open(side, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    assert(fd >= 0 && write(fd, "junk", 4) == 4 && close(fd) == 0);
+    // An index that disagrees with the log must not be written back.
+    index_state.lamport++;
+    assert(!sf_index_compact(&index_state, &wal, tmp));
+    assert(lseek(wal.fd, 0, SEEK_END) == size && access(side, F_OK) < 0);
+    index_state.lamport = lamport;
+    assert(sf_index_compact(&index_state, &wal, tmp));
+    off_t small = lseek(wal.fd, 0, SEEK_END);
+    assert(wal.next_seq == next && small < size * 2 / 3 &&
+           access(side, F_OK) < 0);
+    // The tombstone stays (not yet collected), so "/gone" stays gone.
+    expect_value("/k", "end");
+    assert(!sf_index_exists(&index_state, "/gone", NULL));
+    // One data record per key (its winner) is left; the rest are NOOPs.
+    uint32_t data = 0;
+    for (uint64_t seq = 1; seq < next; seq++) {
+        static uint8_t record[SF_WAL_RECORD_MAX];
+        size_t len, key_len, value_len;
+        unsigned op;
+        uint64_t got;
+        const uint8_t *key, *value;
+        assert(sf_wal_read(&wal, seq, record, sizeof record, &len) &&
+               sf_wal_parse_record(record, len, &op, &got, &key, &key_len,
+                                   &value, &value_len) && got == seq);
+        data += op == SF_WAL_PUT || op == SF_WAL_DELETE;
+    }
+    assert(data == index_state.entry_count);
+    // A file already at the temp path is someone else's, even an empty one
+    // that would open as a WAL: refuse, keep it.
+    fd = open(side, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    assert(fd >= 0 && close(fd) == 0);
+    SfWal other;
+    assert(!sf_wal_compact_to(&wal, side, keep_all, NULL, &other));
+    struct stat st;
+    assert(stat(side, &st) == 0 && st.st_size == 0 && unlink(side) == 0);
+    // Appends continue on the new file; compacting twice changes nothing.
+    assert(sf_index_write(&index_state, &wal, "/k", 0, "more", 4, NULL));
+    assert(sf_wal_close(&wal) && sf_wal_open(&wal, tmp, false, false) &&
+           sf_index_load(&index_state, &wal));
+    expect_value("/k", "more");
+    assert(sf_index_compact(&index_state, &wal, tmp));
+    small = lseek(wal.fd, 0, SEEK_END);
+    assert(sf_index_compact(&index_state, &wal, tmp));
+    assert(lseek(wal.fd, 0, SEEK_END) == small);
+    assert(sf_wal_close(&wal) && unlink(tmp) == 0);
+    // v1 records carry no stamp to keep in a NOOP: they are copied as is.
+    fresh(tmp);
+    assert(sf_wal_open(&wal, tmp, true, true));
+    put_path(&wal, "/v1", "a", 1);
+    put_path(&wal, "/v1", "b", 2);
+    assert(sf_index_load(&index_state, &wal));
+    size = lseek(wal.fd, 0, SEEK_END);
+    assert(sf_index_compact(&index_state, &wal, tmp));
+    assert(lseek(wal.fd, 0, SEEK_END) == size);
+    expect_value("/v1", "b");
+    assert(sf_wal_close(&wal) && unlink(tmp) == 0);
+}
+
 int main(void)
 {
+    test_compact();
     test_bad_paths();
     test_edges_of_limits();
     test_hash_wrap();

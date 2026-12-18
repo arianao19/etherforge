@@ -7,6 +7,7 @@ All notable changes are listed here. Dates are UTC. Format: [Keep a Changelog](h
 ### Added
 
 - `semfs/test_crash.sh`: SIGKILL test on a real v9fs mount. `test_powerloss`: power-cut check.
+- `semfsd --compact`: rewrites overwritten writes as 48-byte `NOOP` headers with the same seq and stamp, checks the copy replays to the same index, then renames it into place.
 
 ### Changed
 

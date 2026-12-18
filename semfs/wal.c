@@ -7,6 +7,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
@@ -670,6 +671,91 @@ bool sf_wal_durable(int fd)
         return true;
 #endif
     return fsync(fd) == 0;
+}
+
+// Records go out through one buffer: a write per record made compaction of
+// a log of small records syscall-bound.
+static uint8_t compact_buf[256 * 1024];
+
+static bool compact_put(int fd, size_t *used, const uint8_t *bytes, size_t len)
+{
+    struct iovec iov = {compact_buf, *used};
+    if (*used + len > sizeof compact_buf) {
+        if (*used && !write_iov(fd, &iov, 1))
+            return false;
+        *used = 0;
+    }
+    memcpy(compact_buf + *used, bytes, len);
+    *used += len;
+    return true;
+}
+
+bool sf_wal_compact_to(SfWal *wal, const char *path, SfWalKeep keep,
+                       void *ctx, SfWal *out)
+{
+    struct stat st;
+    // Never adopt (and on failure unlink) a file that was already there.
+    if (!wal || wal->fd < 0 || !path || !keep || !out ||
+        lstat(path, &st) == 0 || errno != ENOENT ||
+        !sf_wal_open(out, path, true, false))
+        return false;
+    static uint8_t record[SF_WAL_RECORD_MAX];
+    uint8_t noop[SF_WAL_HEADER_V2];
+    size_t used = 0;
+    bool ok = true;
+    for (uint64_t seq = 1; ok && seq < wal->next_seq; seq++) {
+        size_t len = 0, key_len, value_len;
+        unsigned op;
+        uint64_t got;
+        const uint8_t *key, *value;
+        ok = sf_wal_read(wal, seq, record, sizeof record, &len) &&
+             sf_wal_parse_record(record, len, &op, &got, &key, &key_len,
+                                 &value, &value_len) &&
+             got == seq;
+        if (!ok)
+            break;
+        SfStamp stamp;
+        sf_wal_record_stamp(record, &stamp);
+        if (record[4] == 2 && (op == SF_WAL_PUT || op == SF_WAL_DELETE) &&
+            !keep(ctx, op, &stamp, key, key_len)) {
+            memcpy(noop, record, SF_WAL_HEADER_V2);
+            noop[5] = SF_WAL_NOOP;
+            put32(noop + 16, 0);
+            put32(noop + 20, 0);
+            put32(noop + 24, crc_record(noop, SF_WAL_HEADER_V2, NULL, 0,
+                                        NULL, 0));
+            ok = compact_put(out->fd, &used, noop, sizeof noop);
+            len = sizeof noop;
+        } else {
+            ok = compact_put(out->fd, &used, record, len);
+        }
+        out->valid_end += len;
+    }
+    struct iovec iov = {compact_buf, used};
+    if (ok && used)
+        ok = write_iov(out->fd, &iov, 1);
+    out->next_seq = wal->next_seq;
+    if (ok && sf_wal_sync(out))
+        return true;
+    sf_wal_close(out);
+    unlink(path);
+    return false;
+}
+
+bool sf_wal_replace(SfWal *wal, SfWal *out, const char *tmp, const char *path)
+{
+    if (!wal || !out || wal->fd < 0 || out->fd < 0 || !tmp || !path ||
+        rename(tmp, path) < 0)
+        return false;
+    // path now names the copy: appends must go there from here on.
+    sf_wal_close(wal);
+    read_drop(out);
+    *wal = *out;
+    out->fd = -1;
+    if (sf_wal_sync_dir(path))
+        return true;
+    wal->next_seq = UINT64_MAX; // the rename may not survive power loss
+    return false;
 }
 
 bool sf_wal_sync(SfWal *wal)

@@ -51,6 +51,7 @@ typedef struct {
     bool wifi;
     const char *key_path;
     bool members;      // admin: list writers and exit
+    bool compact;      // admin: drop data of overwritten writes
     uint32_t retire;   // admin: retire this writer and exit
 } Options;
 
@@ -266,7 +267,8 @@ static bool parse_options(int argc, char **argv, Options *options)
                  "(--sync-peer HOST:PORT|[IPV6]:PORT --sync-peer-session ID)... "
                  "[--sync-key FILE]]\n"
                  "       semfsd --wal PATH --members\n"
-                 "       semfsd --wal PATH --retire ORIGIN   (daemon stopped)");
+                 "       semfsd --wal PATH --retire ORIGIN   (daemon stopped)\n"
+                 "       semfsd --wal PATH --compact         (daemon stopped)");
             exit(0);
         } else if (!strcmp(argv[i], "--wal")) {
             if (!option_value(argc, argv, &i, &options->wal_path))
@@ -276,6 +278,8 @@ static bool parse_options(int argc, char **argv, Options *options)
                 return false;
         } else if (!strcmp(argv[i], "--members")) {
             options->members = true;
+        } else if (!strcmp(argv[i], "--compact")) {
+            options->compact = true;
         } else if (!strcmp(argv[i], "--retire")) {
             if (!option_value(argc, argv, &i, &value) ||
                 !parse_u32(value, &options->retire) || !options->retire)
@@ -312,10 +316,10 @@ static bool parse_options(int argc, char **argv, Options *options)
             return false;
         }
     }
-    if (options->members || options->retire)
+    if (options->members || options->retire || options->compact)
         return options->wal_path && !options->socket_path &&
                !options->sync_port && !options->peer_count &&
-               !(options->members && options->retire);
+               options->members + !!options->retire + options->compact == 1;
     if (!options->wal_path || !options->socket_path)
         return false;
     if (!options->sync_port)
@@ -1541,7 +1545,18 @@ static int admin(const Options *options)
         return 1;
     }
     int status = 0;
-    if (options->retire) {
+    if (options->compact) {
+        struct stat st;
+        off_t before = fstat(wal->fd, &st) == 0 ? st.st_size : -1;
+        if (sf_index_compact(index, wal, options->wal_path) &&
+            fstat(wal->fd, &st) == 0) {
+            printf("compacted %s: %lld -> %lld bytes\n", options->wal_path,
+                   (long long)before, (long long)st.st_size);
+        } else {
+            fprintf(stderr, "semfsd: cannot compact %s\n", options->wal_path);
+            status = 1;
+        }
+    } else if (options->retire) {
         uint64_t last = 0;
         if (sf_index_retire(index, wal, options->retire, NULL) &&
             sf_index_retired(index, options->retire, &last)) {
@@ -1577,7 +1592,7 @@ int main(int argc, char **argv)
         fprintf(stderr, "invalid arguments; use --help\n");
         return 2;
     }
-    if (options.members || options.retire)
+    if (options.members || options.retire || options.compact)
         return admin(&options);
     // Before the socket exists: a SIGTERM right after a client could connect
     // killed the process outright (no fsync, socket left behind).

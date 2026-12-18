@@ -82,6 +82,11 @@ bool sf_index_apply(void *ctx, unsigned op, uint64_t seq,
                     const SfStamp *stamp, const uint8_t *key, size_t key_len,
                     const uint8_t *value, size_t value_len);
 bool sf_index_load(SfIndex *index, SfWal *wal);
+// Rewrites the log at path without the data of writes that no longer show
+// (see sf_wal_compact_to), checks that the copy loads to this same index,
+// then puts it in place. False with the old log untouched, except when the
+// rename could not be made durable: then wal refuses further appends.
+bool sf_index_compact(SfIndex *index, SfWal *wal, const char *path);
 bool sf_index_can_apply(const SfIndex *index, unsigned op, const uint8_t *key,
                         size_t key_len, size_t value_len);
 bool sf_index_commit(SfIndex *index, SfWal *wal, unsigned op,

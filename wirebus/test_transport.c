@@ -493,9 +493,11 @@ static void test_reorder(void)
     // Two copies are still queued at the end.
     assert(!stream(1000, 4, true) && rx.target_us == 4500 && rx.duplicates == 998);
     assert(!stream(1000, 0, true) && rx.target_us == 2000);
-    // A late DATA sampled once: its copy is late too but measures nothing new.
-    WbPacket a, b;
+    // A late DATA sampled once, at any distance behind the newest: its copy
+    // is late too but measures nothing new.
+    WbPacket a, m, b;
     assert(wb_send(&tx, clock_us += 2500, "a", 1, &a, NULL));
+    assert(wb_send(&tx, clock_us += 2500, "m", 1, &m, NULL));
     assert(wb_send(&tx, clock_us += 2500, "b", 1, &b, NULL));
     assert(wb_receive(&rx, clock_us, b.bytes, b.len));
     clock_us += 5000;
@@ -506,6 +508,8 @@ static void test_reorder(void)
     assert(rx.variation.head == (head + 1) % WB_HISTORY);
     assert(!wb_receive(&rx, clock_us + 2500, a.bytes, a.len));
     assert(rx.variation.head == (head + 1) % WB_HISTORY);
+    assert(!wb_receive(&rx, clock_us + 2500, m.bytes, m.len));
+    assert(rx.variation.head == (head + 2) % WB_HISTORY);
 }
 
 static void test_config(void)

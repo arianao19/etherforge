@@ -116,7 +116,7 @@ You need a C99 or newer compiler and `make` (GNU or BSD). The default is `-std=c
 | `make -C semfs semfs_fuse` | Build the FUSE adapter (needs fuse3) |
 | `sh semfs/test_fuse_mount.sh` | Real kernel FUSE mount test (manual, does not change system configuration) |
 | `sh semfs/test_9p_mount.sh` | Linux v9fs mount of `semfsd` (manual, needs `sudo` for `mount`) |
-| `sh semfs/test_crash.sh [CYCLES] [SEED]` | Linux v9fs: a writer creates, rewrites, appends, renames and deletes files while `semfsd` is SIGKILLed at random; after each restart the tree must match a reference built from the operations that returned success (manual, needs `sudo`) |
+| `sh semfs/test_crash.sh [CYCLES] [SEED]` | Linux v9fs: a writer creates, rewrites, appends, renames and deletes files while `semfsd` is SIGKILLed at random, and every third restart runs `--compact` first (killed part way every sixth); after each restart the tree must match a reference built from the operations that returned success (manual, needs `sudo`) |
 | `make -C semfs test_powerloss` | Power-cut check: `write` reports each flushed write, `check` verifies them after the machine's power was cut and it rebooted (manual; see the comment in `test_powerloss.c`) |
 | `make -C wirebus test-probe` | Test `probe` v2 on loopback |
 
@@ -134,9 +134,9 @@ Test coverage:
 | Test | Contents |
 |---|---|
 | `test_wal` | Replay, torn tail (including a torn record followed by zeros), corrupt CRC, inter-process and in-process locks, mixed v1/v2 records, meta records (NOOP/IDENT/HORIZON), CRC-protected stamps, read window after truncate and reopen, a failed append (file size limit) leaves no bytes |
-| `test_index` | Arena and slot compaction, capacity preflight, `pwrite`/truncate semantics, create/remove/rename, tags/edges move on rename and are deleted on unlink |
+| `test_index` | Arena and slot compaction, capacity preflight, `pwrite`/truncate semantics, create/remove/rename, tags/edges move on rename and are deleted on unlink, WAL compaction (seqs kept, copy must replay to the same index, stale temp file, v1 logs) |
 | `test_gc` | 8-slot index: tombstones hold back new keys, the horizon drops exactly the stable tombstones, `HORIZON` records make replay identical, unknown origins below the watermark are rejected, a horizon without peers does not pass Lamport, a full origin table is rejected before reaching the WAL |
-| `test_converge` | Random property test against an oracle: 4 nodes, random writes/deletes/sends (including duplicates), restarts (replay), GC. After each round every node must match the oracle `max(lamport, origin)` per key. Deterministic per seed: `./test_converge SEED_COUNT STEPS` |
+| `test_converge` | Random property test against an oracle: 4 nodes, random writes/deletes/sends (including duplicates), restarts (replay, half of them after a WAL compaction), GC. After each round every node must match the oracle `max(lamport, origin)` per key. Deterministic per seed: `./test_converge SEED_COUNT STEPS` |
 | `test_sync` | Fragments, gap/resend, duplicates, LWW with origin tie-break, relay through a third node, zombie loses to tombstone, rejections (origin gap, own origin, unknown origin below the watermark), retire (maximum cut under concurrency, writes before the cut still arrive, a retired node becomes read-only, replay) |
 | `test_p9`, `test_p9_server` | `msize` limits, directory listing in whole entries, `OTRUNC`, `create`/`remove`/`wstat`; `test_p9_server` drives the socket of a real `semfsd` (split and oversized frames, disconnects, `0600` mode) |
 | `test_auth` | SHA-256 vectors, HMAC RFC 4231, ChaCha20 RFC 8439, tampering, wrong key, reflection, epoch replay, replay within an epoch (window of 64), key isolation between links, TCP and UDP channel keys kept apart |
@@ -204,6 +204,12 @@ A node that is gone for good (broken disk, device sold) holds back tombstone GC 
 # stop semfsd on this node first (the WAL is locked), then:
 ./semfsd --wal b.wal --retire 3323322723  # origin from --members
 # start semfsd again: the RETIRE record syncs to all nodes
+```
+
+The WAL keeps a record for every write. To drop the data of overwritten writes (each leaves a 48-byte header), stop semfsd and run:
+
+```sh
+./semfsd --wal b.wal --compact            # prints the size before and after
 ```
 
 Run it on a node that has caught up (that origin's `writes` count matches on all nodes). Also drop the old node's `--sync-peer` from nodes that linked to it directly; a silent link also holds back GC.

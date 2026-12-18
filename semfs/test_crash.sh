@@ -97,7 +97,7 @@ fail() {
 
 start
 for k in 0 1 2 3 4 5 6; do mkdir "$mnt/d$k" "$ref/d$k"; done
-next=1 cycle=0 acked=0 pre=0 post=0 partial=0 both=0
+next=1 cycle=0 acked=0 pre=0 post=0 partial=0 both=0 compacted=0 cut=0
 for delay in $(awk -v s="$seed" -v n="$cycles" \
         'BEGIN { srand(s); for (c = 0; c < n; c++) printf "%.2f\n", 0.2 + rand() * 2.8 }'); do
     cycle=$((cycle + 1))
@@ -118,6 +118,17 @@ for delay in $(awk -v s="$seed" -v n="$cycles" \
     writer=
     sudo umount -l "$mnt"
     cp "$tmp/wal" "$tmp/wal.killed" # as the kill left it, before repair
+    # Every third restart compacts the log first; every sixth kills the
+    # compaction part way. Either way the checks below must hold.
+    if test $((cycle % 3)) -eq 0; then
+        ./semfsd --wal "$tmp/wal" --compact >/dev/null 2>>"$tmp/semfsd.log" &
+        c=$!
+        if test $((cycle % 6)) -eq 0; then
+            sleep "0.0$((cycle % 7))"
+            kill -KILL "$c" 2>/dev/null || true
+        fi
+        if wait "$c"; then compacted=$((compacted + 1)); else cut=$((cut + 1)); fi
+    fi
     start
 
     last=$(awk '$1 == "B" { b = $2 } END { print b }' "$tmp/ops")
@@ -160,4 +171,5 @@ for delay in $(awk -v s="$seed" -v n="$cycles" \
     next=$((last + 1))
 done
 echo "crash test passed: $cycles kills (seed $seed), $acked acknowledged operations;" \
-    "in flight at the kill: $pre not done, $post done, $partial cut short, $both renames with both names"
+    "in flight at the kill: $pre not done, $post done, $partial cut short, $both renames with both names;" \
+    "compactions: $compacted done, $cut killed or refused"

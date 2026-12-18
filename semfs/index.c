@@ -1,10 +1,12 @@
 #define _POSIX_C_SOURCE 200809L
 #include "index.h"
 
+#include <errno.h>
 #include <fcntl.h>
 #include <time.h>
 #include <unistd.h>
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -446,6 +448,64 @@ bool sf_index_apply(void *ctx, unsigned op, uint64_t seq,
     if (stamp->lamport > index->lamport)
         index->lamport = stamp->lamport;
     index->last_seq = seq;
+    return true;
+}
+
+// A write still shows if its key's slot (tombstones included) holds its
+// stamp. Deletes at the GC watermark stay: replay must drop them again to
+// rebuild the watermark that stops older writes from coming back.
+static bool still_shows(void *ctx, unsigned op, const SfStamp *stamp,
+                        const uint8_t *key, size_t key_len)
+{
+    SfIndex *index = ctx;
+    const SfIndexSlot *slot = find_slot(index, key, key_len);
+    if (op == SF_WAL_DELETE && stamp->lamport == index->gc_watermark)
+        return true;
+    return slot && slot->origin == stamp->origin &&
+           slot->lamport == stamp->lamport;
+}
+
+static bool same_index(const SfIndex *a, const SfIndex *b)
+{
+    if (a->entry_count != b->entry_count || a->value_bytes != b->value_bytes ||
+        a->last_seq != b->last_seq || a->self != b->self ||
+        a->lamport != b->lamport || a->origin_count != b->origin_count ||
+        a->gc_horizon != b->gc_horizon || a->gc_watermark != b->gc_watermark)
+        return false;
+    for (uint32_t i = 0; i < a->origin_count; i++)
+        if (a->origins[i] != b->origins[i] || a->vv[i] != b->vv[i] ||
+            a->retired[i] != b->retired[i])
+            return false;
+    for (uint32_t i = 0; i < a->entry_count; i++) {
+        const SfIndexSlot *x = &a->slots[i];
+        const SfIndexSlot *y =
+            find_slot((SfIndex *)b, slot_key(a, x), x->key_len);
+        if (!y || y->live != x->live || y->origin != x->origin ||
+            y->lamport != x->lamport || y->val_len != x->val_len ||
+            memcmp(slot_value(a, x), slot_value(b, y), x->val_len))
+            return false;
+    }
+    return true;
+}
+
+bool sf_index_compact(SfIndex *index, SfWal *wal, const char *path)
+{
+    static SfWal copy;
+    static SfIndex check;
+    char tmp[4096];
+    int n = path ? snprintf(tmp, sizeof tmp, "%s.compact", path) : -1;
+    if (!index || !wal || n < 0 || (size_t)n >= sizeof tmp ||
+        (unlink(tmp) < 0 && errno != ENOENT) ||
+        !sf_wal_compact_to(wal, tmp, still_shows, index, &copy))
+        return false;
+    if (!sf_index_load(&check, &copy) || !same_index(index, &check) ||
+        !sf_wal_replace(wal, &copy, tmp, path)) {
+        if (copy.fd >= 0) { // not renamed: the old log is still in use
+            sf_wal_close(&copy);
+            unlink(tmp);
+        }
+        return false;
+    }
     return true;
 }
 
