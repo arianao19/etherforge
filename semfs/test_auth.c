@@ -3,6 +3,7 @@
 #undef NDEBUG // checks have side effects: never compile them out
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static void hex(const char *text, uint8_t *out, size_t len)
@@ -45,6 +46,15 @@ int main(void)
     sf_sha256(chain, sizeof chain, digest);
     expect_digest(digest, "8c7c9ff69da76fc28823a1cb97268672"
                           "663e628e1ea955868b16db46bab0545d");
+    // 256 MiB: the bit count needs 32 bits, so the high length word (bits
+    // >> 32) is 0 and the low one 2^31. Python:
+    // hashlib.sha256(bytes(1 << 28)).hexdigest()
+    uint8_t *zeros = calloc((size_t)1 << 28, 1);
+    assert(zeros);
+    sf_sha256(zeros, (size_t)1 << 28, digest);
+    free(zeros);
+    expect_digest(digest, "a6d72ac7690f53be6ae46ba88506bd97"
+                          "302a093f7108472bd9efc3cefda06484");
     const char *jefe = "what do ya want for nothing?";
     sf_hmac_sha256((const uint8_t *)"Jefe", 4, jefe, strlen(jefe), digest);
     expect_digest(digest, "5bdcc146bf60754e6a042426089575c7"
