@@ -246,7 +246,188 @@ static void test_bad_parity(void)
     assert(!wb_receive(&rx, 0, parity.bytes, parity.len));
     assert(!rx.recovered && rx.invalid == 1);
     parity.bytes[17] = 0;
+    parity.bytes[16] = 8; // length XOR above 11 bits: corrupt, not stored
+    assert(!wb_receive(&rx, 0, parity.bytes, parity.len) && rx.invalid == 2);
+    parity.bytes[16] = 0;
     assert(wb_receive(&rx, 0, parity.bytes, parity.len) && rx.recovered == 1);
+}
+
+// Corrupt or forged packets that pass the header check: each is counted as
+// invalid and changes no output.
+static void test_corrupt(void)
+{
+    batch(0, 1);
+    assert(!wb_ack(&tx, 0, data[0].bytes, 24)); // DATA where a SACK belongs
+    data[0].bytes[3] = 3;
+    assert(!receive(0, 0) && rx.invalid == 1); // unknown type
+    data[0].bytes[3] = WB_DATA;
+    assert(!wb_receive(&rx, 0, data[0].bytes, WB_V2_HEADER) && rx.invalid == 2);
+    assert(!rx.next); // nothing started
+    // Parity narrower than DATA already seen in its group.
+    batch(2, 2);
+    assert(receive(0, 0));
+    WbPacket narrow = parity;
+    narrow.len = WB_V2_HEADER + 3;
+    assert(!wb_receive(&rx, 0, narrow.bytes, narrow.len) && rx.invalid == 1);
+    // Recovered length shorter than nonzero XOR bytes: rejected, then the
+    // genuine parity still repairs the group.
+    batch(4, 4);
+    assert(receive(0, 0) && receive(1, 0) && receive(3, 0));
+    parity.bytes[17] ^= 3; // recovered length 1, but payload[2] has 2 bytes
+    assert(!wb_receive(&rx, 0, parity.bytes, parity.len) && rx.invalid == 1);
+    parity.bytes[17] ^= 3;
+    assert(wb_receive(&rx, 0, parity.bytes, parity.len) && rx.recovered == 1);
+    // DATA longer than a stored parity: the group can no longer be trusted
+    // for recovery, but the DATA itself still plays.
+    batch(2, 2);
+    assert(wb_receive(&rx, 0, parity.bytes, parity.len));
+    data[1].len = WB_V2_HEADER + 3;
+    assert(receive(1, 0) && rx.invalid == 1);
+    assert(receive(0, 0) && !rx.recovered);
+    uint64_t due = rx.due;
+    assert(wb_play(&rx, due, &out) == WB_PLAY && out.seq == 1);
+    assert(wb_play(&rx, due + 2500, &out) == WB_PLAY && out.len == 3);
+    // FEC on: a DATA body that leaves no room for the length field.
+    uint8_t body[WB_BODY] = {0};
+    batch(2, 0);
+    assert(!wb_send(&tx, 0, body, WB_BODY - 1, data, &parity));
+    batch(0, 0);
+    assert(wb_send(&tx, 0, body, WB_BODY - 1, data, NULL));
+    WbConfig cfg = lan;
+    cfg.group = 2;
+    static WbTx unused;
+    assert(wb_init(&unused, &rx, cfg));
+    assert(!receive(0, 0) && rx.invalid == 1);
+}
+
+// The API requires nondecreasing time. A clock that steps back anyway (the
+// realtime fallback in monotime.h) must fail closed, never replay or crash.
+static void test_clock(void)
+{
+    batch(0, 2);
+    assert(receive(0, 1000));
+    assert(wb_play(&rx, 1000 + 999999, &out) != WB_CLOSED); // 1 s - 1 us
+    batch(0, 2);
+    assert(receive(0, 1000));
+    assert(wb_play(&rx, 1000 + 1000000, &out) == WB_CLOSED); // exactly 1 s
+    assert(!wb_sack(&rx, 1000 + 1000001, &ack));
+    batch(0, 2);
+    assert(receive(0, 1000));
+    assert(!receive(1, 999) && rx.invalid == 1); // 1 us back: closed
+    assert(wb_play(&rx, 5000, &out) == WB_CLOSED);
+    // TX: an ACK or retry check from the past treats pending DATA as expired.
+    batch(0, 0);
+    for (unsigned i = 0; i < 4; i++)
+        assert(wb_send(&tx, 10000, "x", 1, data, NULL));
+    assert(!wb_retry(&tx, 9999, &retry));
+    for (unsigned i = 1; i <= 4; i++)
+        assert(!tx.pending[i].data.seq);
+    assert(!tx.rtt.count);
+}
+
+// Receiver process paused for 0.5 s (scheduler, SIGSTOP, VM pause) while the
+// sender keeps going: the backlog arrives at once. Frames whose deadline
+// passed are gaps, the session survives, and later frames play on time.
+static void test_stall(void)
+{
+    batch(0, 0);
+    unsigned played = 0, gaps = 0, last = 0;
+    for (unsigned i = 0; i < 400; i++) {
+        uint64_t sent = (uint64_t)i * 2500, now = sent + 1000;
+        assert(wb_send(&tx, sent, "x", 1, data, NULL));
+        if (now >= 100000 && now < 600000)
+            now = 600000; // queued in the socket until the process resumes
+        assert(!wb_receive(&rx, now, data->bytes, data->len) ||
+               wb_get32(data->bytes + 4) == i + 1);
+        enum WbResult r;
+        while ((r = wb_play(&rx, now, &out)) == WB_PLAY || r == WB_GAP) {
+            assert(out.seq == ++last);
+            played += r == WB_PLAY;
+            gaps += r == WB_GAP;
+        }
+        assert(r == WB_WAIT);
+    }
+    // Deadlines up to 600 ms (number 239 at a 4 ms target) were missed.
+    assert(gaps == 239 - 40 && rx.late == gaps && played + gaps == last);
+    assert(last >= 398 && !rx.resyncs);
+}
+
+// Network faults from a fixed LCG with XOR4 on: ~3% DATA lost, ~4%
+// duplicated, and a quarter of ticks held back one period so they arrive
+// after the next tick's packets (reordered, 2.5 ms late, inside the 4 ms
+// target). Output stays in order, every played payload is the one sent, and
+// exactly the groups with two or more losses leave gaps.
+static void test_shuffle(bool wifi)
+{
+    enum { N = 4000 };
+    static uint8_t lost[N + 1];
+    WbPacket fresh[3], held[3];
+    unsigned nfresh, nheld = 0, played = 0;
+    WbConfig cfg = lan;
+    cfg.group = 4;
+    cfg.retry = false;
+    cfg.wifi = wifi;
+    assert(wb_init(&tx, &rx, cfg));
+    uint32_t state = 42, last = 0;
+    for (unsigned i = 1; i <= N + 40; i++) {
+        uint64_t now = (uint64_t)i * 2500;
+        nfresh = 0;
+        state = state * 1103515245u + 12345u;
+        unsigned roll = state >> 16 & 1023;
+        if (i <= N) {
+            uint8_t body[4];
+            wb_put32(body, i);
+            WbPacket p;
+            assert(wb_send(&tx, now, body, sizeof body, &fresh[0], &p));
+            if (roll < 31 && i > 1)
+                lost[i] = 1;
+            else
+                nfresh++;
+            if (roll >= 31 && roll < 72)
+                fresh[nfresh++] = fresh[0];
+            if (p.len)
+                fresh[nfresh++] = p;
+        }
+        if (!nheld && roll >= 768) { // hold this tick's packets one period
+            memcpy(held, fresh, sizeof fresh);
+            nheld = nfresh;
+            nfresh = 0;
+        }
+        for (unsigned k = 0; k < nfresh; k++)
+            wb_receive(&rx, now + 500, fresh[k].bytes, fresh[k].len);
+        if (nheld && nfresh) { // last tick's packets, after this tick's
+            for (unsigned k = 0; k < nheld; k++)
+                wb_receive(&rx, now + 500, held[k].bytes, held[k].len);
+            nheld = 0;
+        }
+        enum WbResult r;
+        while (last < N && (r = wb_play(&rx, now + 500, &out)) != WB_WAIT) {
+            assert(r != WB_CLOSED && out.seq == ++last);
+            if (r == WB_PLAY) {
+                assert(out.len == 4 && wb_get32(out.bytes) == out.seq);
+                played++;
+            }
+        }
+    }
+    unsigned single = 0, unrecoverable = 0;
+    for (unsigned g = 1; g + 3 <= N; g += 4) {
+        unsigned miss = lost[g] + lost[g + 1] + lost[g + 2] + lost[g + 3];
+        single += miss == 1;
+        unrecoverable += miss >= 2 ? miss : 0;
+    }
+    printf("faults %s: played=%u/%u single=%u unrecoverable=%u fec=%u gaps=%u "
+           "dup=%u late=%u target_us=%u\n", wifi ? "wifi" : "lan", played, last, single, unrecoverable,
+           (unsigned)rx.recovered, (unsigned)rx.gaps,
+           (unsigned)rx.duplicates, (unsigned)rx.late, (unsigned)rx.target_us);
+    assert(last == N && played + rx.gaps == N && !rx.invalid);
+    if (wifi) {
+        assert(!rx.late && rx.gaps == unrecoverable && rx.recovered >= single);
+        return;
+    }
+    // Known limit: a reordered DATA does not advance the highest number, so
+    // its delay never enters the jitter history. The LAN target decays to
+    // its 2 ms floor and 2.5 ms reordering then arrives late (gaps).
+    assert(rx.target_us == 2000 && rx.late && rx.gaps > unrecoverable);
 }
 
 static void test_config(void)
@@ -446,6 +627,11 @@ int main(void)
     test_rtt();
     test_sizes();
     test_bad_parity();
+    test_corrupt();
+    test_clock();
+    test_stall();
+    test_shuffle(true);
+    test_shuffle(false);
     test_playout();
     puts("transport tests passed");
 }

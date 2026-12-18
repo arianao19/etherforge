@@ -50,9 +50,9 @@ seq=2 ts_ns=... kind=EXIT pid=123 code=0 arg0=... arg1=0
 
 - One run = one file = one WAL record. Key `p/chrono/<start_seconds>-<pid>` (semfs path namespace `p`; `<start_seconds>` is the Unix time when `chrono` started, recorded before `fork`). Value: all events produced by `chrono_format_event`, one line per event ending in a newline.
 - `chrono run --wal PATH -- CMD...` opens/creates the WAL (`repair_tail=true`), loads the semfs index, then writes the run with a single `sf_index_commit` (capacity preflight, so the WAL can always be replayed by `semfsd`) and `fsync`. With one record, a run is never half-written and takes one index slot.
-- The OS can reuse PIDs. If the name already exists (same PID in the same second), the new run gets a `.1`, `.2`, etc. suffix; an older run is never overwritten.
+- The OS can reuse PIDs. If the name already exists (same PID in the same second), the new run gets a `.1`, `.2`, ... suffix up to `.999`; past that the run is refused. An older run is never overwritten.
 - The `/chrono` listing sorts lexicographically, which is start-time order (until the year 2286, when Unix time becomes 11 digits).
-- If the WAL cannot be opened or written, the CLI exits with code 1 (fail-closed); the ring is still built first.
+- If the WAL cannot be opened or written, or the event output cannot be written (closed stdout, full disk), the CLI exits with code 1; the ring is still built first.
 
 ## Core API
 

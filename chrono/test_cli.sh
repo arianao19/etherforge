@@ -40,7 +40,7 @@ rc=$?
 set -e
 test "$rc" -eq 126
 
-if ./chrono run --filter BAD -- /bin/true 2>/dev/null; then
+if ./chrono run --filter BAD -- true 2>/dev/null; then
     exit 1
 else
     test "$?" -eq 2
@@ -49,8 +49,89 @@ fi
 out=$(./chrono run --wal "$tmpwal" -- /bin/sh -c 'exit 0')
 printf '%s\n' "$out" | grep -q 'kind=RESOURCE'
 test -s "$tmpwal"
-if ./chrono run --wal /nonexistent-dir/chrono.wal -- /bin/true 2>/dev/null; then
+if ./chrono run --wal /nonexistent-dir/chrono.wal -- true 2>/dev/null; then
     exit 1
 else
     test "$?" -eq 1
+fi
+
+# rc CODE CMD...: CMD must exit with CODE; stdout and stderr are dropped.
+rc() {
+    want=$1
+    shift
+    set +e
+    "$@" >/dev/null 2>&1
+    got=$?
+    set -e
+    if test "$got" -ne "$want"; then
+        echo "expected exit $want, got $got: $*" >&2
+        exit 1
+    fi
+}
+
+# Every argument error is exit 2 with usage; help is 0.
+rc 2 ./chrono
+rc 0 ./chrono --help
+rc 0 ./chrono -h
+rc 2 ./chrono bogus
+rc 2 ./chrono run
+rc 2 ./chrono run --
+rc 2 ./chrono run --summary
+rc 2 ./chrono run --filter
+rc 2 ./chrono run --filter '' -- true
+rc 2 ./chrono run --filter START, -- true
+rc 2 ./chrono run --filter ,START -- true
+rc 2 ./chrono run --filter start -- true
+rc 2 ./chrono run --wal
+rc 2 ./chrono run --bogus -- true
+rc 0 ./chrono run --help
+test "$(./chrono run --filter ALL -- true | wc -l)" -eq 3
+test "$(./chrono run --filter EXIT,EXIT -- true | wc -l)" -eq 1
+# Without --, the first non-option word starts the command; "-" is a name.
+rc 3 ./chrono run /bin/sh -c 'exit 3'
+rc 127 ./chrono run -
+
+# Killed by signal n: exit 128 + n, also in the EXIT event.
+rc 137 ./chrono run -- /bin/sh -c 'kill -KILL $$'
+set +e
+out=$(./chrono run --filter EXIT -- /bin/sh -c 'kill -TERM $$')
+code=$?
+set -e
+test "$code" -eq 143
+printf '%s\n' "$out" | grep -q ' kind=EXIT .* code=143 '
+
+# SIGINT and SIGQUIT reach chrono while it waits: it keeps waiting and reports.
+set +e
+out=$(./chrono run --summary -- /bin/sh -c 'kill -INT $PPID; kill -QUIT $PPID; exit 5')
+code=$?
+set -e
+test "$code" -eq 5
+printf '%s\n' "$out" | grep -q '^summary events=3 dropped=0 exit=5 '
+# ...but the child gets the inherited action back: 130 normally, 0 when this
+# script itself runs with SIGINT ignored (e.g. a background job).
+set +e
+/bin/sh -c 'kill -INT $$' 2>/dev/null
+plain=$?
+set -e
+rc "$plain" ./chrono run -- /bin/sh -c 'kill -INT $$'
+
+# Long argument lists reach the child unchanged (5000 args, ~80 KB with
+# pointers: under ARG_MAX on Linux, macOS and the BSDs).
+n=$(./chrono run -- /bin/sh -c 'echo $#' sh \
+    $(awk 'BEGIN { for (i = 0; i < 5000; i++) print "arg" i }') | head -n 1)
+test "$n" -eq 5000
+
+# Output that cannot be written is an error, not a silent success.
+# (Not through rc: its own >/dev/null would replace the redirection.)
+set +e
+./chrono run --summary -- true >&- 2>/dev/null
+code=$?
+set -e
+test "$code" -eq 1
+if test -w /dev/full; then # Linux, FreeBSD: every write fails with ENOSPC
+    set +e
+    ./chrono run -- true >/dev/full 2>/dev/null
+    code=$?
+    set -e
+    test "$code" -eq 1
 fi

@@ -116,7 +116,7 @@ The table is the run after the P1/P2 transport changes, without pacing. The bull
 - Wired Pi → FreeBSD played 12,000/12,000 in all patterns. All receivers reported `bad=0`.
 - Raising the burst retry reserve from 30 to 75 ms after the first attempt lifted burst recovery FreeBSD → Mac from 160/360 (44.4%) to 346/360 (96.1%).
 - On the Wi-Fi paths in the clean pattern, `late` and `outside` exceed `gaps`: loss comes mostly from lateness and jitter, not physically lost packets.
-- Later runs added parity/retry pacing in the probe (150-900 µs pauses that follow jitter; DATA is not delayed). Clean loss fell from 2.275% to 0.592% Mac → Pi and from 0.983% to 0.758% FreeBSD → Mac, with burst at 360/360 on all paths.
+- Later runs added parity/retry pacing in the probe (150-900 µs pauses that follow jitter; DATA is not delayed). In those single runs clean loss was 0.592% Mac → Pi (2.275% in an earlier run, 3.292% in the table above) and 0.758% FreeBSD → Mac (0.983% earlier), with burst at 360/360 on all paths. Wi-Fi loss varies between runs this much, so these numbers do not show an improvement on their own.
 - Interleaved FEC (K = 4, depth 3) recovered 360/360 in burst, but raised retries and cut random recovery (97.994% → 91.117%), so it is not enabled.
 
 ## v1 datagram format
@@ -163,7 +163,7 @@ Offsets 0-11 are unchanged except the version byte, which is 2. A nonzero `sessi
 | SACK 4 | 0 / highest DATA number received | u64 mask, exactly 8 bytes. Bit i acknowledges ack − 1 − i. Bits for numbers ≤ 0 must be zero |
 | XOR 5 | first DATA number of the group / 0 | XOR of the K u16 lengths, then XOR of the payloads zero-padded to the largest length |
 
-The 1200-byte UDP limit includes the header. A SACK is 24 bytes; XOR is at most 16 + 2 + 1182 = 1200. SACK and parity consume no DATA numbers. The header (version, type, size, session) is validated before state is touched. Deeper checks (XOR reconstruction length, window) can run after a slot is prepared; on failure the changes roll back and only counters (`invalid`, `late`, `duplicates`) increase. The session ID does not authenticate the peer.
+The 1200-byte UDP limit includes the header. A SACK is 24 bytes; XOR is at most 16 + 2 + 1182 = 1200. SACK and parity consume no DATA numbers. The header (version, type, size, session) is validated before state is touched. Deeper checks (XOR reconstruction length, window) can run after a slot is prepared; on failure the changes roll back and `invalid` increases. Late and duplicate DATA increase `late` or `duplicates` but can still update the jitter history, resync state and ACK timer. A DATA longer than its group's parity increases `invalid` and makes that group unrecoverable by XOR. The session ID does not authenticate the peer.
 
 ### C11 integration
 
@@ -183,7 +183,7 @@ bool start_stream(void)
 }
 ```
 
-Replace the example ID for every new session. Compile the application with `transport.c`. The caller owns sockets and time, passing monotonic microsecond timestamps that never go backwards per direction. All state and output pointers must be valid, and output buffers separate from state and input.
+Replace the example ID for every new session. Compile the application with `transport.c`. The caller owns sockets and time, passing monotonic microsecond timestamps that never go backwards per direction; on the receiver a step backwards, even 1 µs, closes the session, and on the sender it drops pending DATA as expired. All state and output pointers must be valid, and output buffers separate from state and input.
 
 1. Sender: call `wb_send(&tx, now, payload, len, &data, &parity)` with two `WbPacket`s. On success, send `data.bytes` with length `data.len`, then the parity if `parity.len > 0`. With FEC off, the last argument may be NULL. Failure can mean a wrong size, a slot still active, or exhausted session numbers; then send nothing.
 2. Receiver: reject truncated datagrams. Feed DATA and XOR to `wb_receive(&rx, now, bytes, len)`. Call `wb_sack(&rx, now, &ack)` after every receive, duplicates included, and when the timer is due; send only when it returns true. The sender passes the SACK to `wb_ack(&tx, now, bytes, len)`.
@@ -231,7 +231,7 @@ P1: base RTT 9 ms, permanent one-way delay added after frame 6,000, once the RX 
 | +10.5 ms | 6,000 | 11,997 | 1 | 12,000 |
 | +15 ms | 6,000 | 11,996 | 1 | 12,000 |
 
-Before the fix, the last two scenarios closed the session after number 6,395, gaps included. The test now allows at most eight gaps while the target is exceeded and requires the session to stay active to the end. A separate test covers a receive callback arriving before an already-due playout.
+The table shows measured counts; the test asserts at least 11,992 played. Before the fix, the last two scenarios closed the session after number 6,395, gaps included. The test now allows at most eight gaps while the target is exceeded and requires the session to stay active to the end. A separate test covers a receive callback arriving before an already-due playout.
 
 P2: skip DATA 44-46 out of every 100 numbers, seed 42. RTT is the simulated round-trip time, excluding SACK wait.
 
@@ -241,7 +241,7 @@ P2: skip DATA 44-46 out of every 100 numbers, seed 42. RTT is the simulated roun
 | 5 ms | 172/360 | 360/360 | 214 → 120 |
 | 9 ms | 156/360 | 360/360 | 240 → 240 |
 
-An extra test at 22 ms RTT gave 120/360 without retries on the first P2 iteration (30 ms reserve); the final version reaches 360/360 with 240 retries. At 9 ms, the first iteration already reached 360/360 with 120 retries. A longer reserve gives more chances to resend packets XOR could sometimes recover.
+An extra test at 22 ms RTT gave 120/360 without retries on the first P2 iteration (30 ms reserve); the final version reaches 360/360 with 240 retries. At 9 ms, the first P2 iteration reached 360/360 with 120 retries; the final version uses 240 (table). The test asserts recovery, not retry counts. A longer reserve gives more chances to resend packets XOR could sometimes recover.
 
 With RTT p95 at 4 ms and a 30 ms limit, the deadline test accepts a retry at packet age 24,999 µs and rejects it at 25,000 µs; tests before the fix failed the rejection case. The wire format, XOR group order and one-retry-per-DATA limit did not change. P3 has not started.
 

@@ -46,3 +46,18 @@ if ./probe v2 ping 127.0.0.1 127.0.0.1 clean 0 42 2>/dev/null; then
 else
     test "$?" -eq 2
 fi
+# Argument errors exit 2 before any socket is opened.
+for args in '' 'bogus 127.0.0.1 127.0.0.1' 'ping 0.0.0.0 127.0.0.1' \
+    'ping :: ::1' 'ping localhost 127.0.0.1' 'ping 127.0.0.1 256.0.0.1' \
+    'v2 ping 127.0.0.1 127.0.0.1 bogus 1 42' \
+    'v2 ping 127.0.0.1 127.0.0.1 clean 121 42' \
+    'v2 ping 127.0.0.1 127.0.0.1 clean x 42' \
+    'v2 ping 127.0.0.1 127.0.0.1 clean 1 65536' \
+    'v2 ping 127.0.0.1 127.0.0.1 clean 1 0' \
+    'v2 ping 127.0.0.1 127.0.0.1 clean 1'; do
+    set +e
+    ./probe $args 2>/dev/null
+    code=$?
+    set -e
+    test "$code" -eq 2
+done

@@ -139,6 +139,14 @@ int main(int argc, char **argv)
     ChronoRing ring;
     if (!chrono_ring_init(&ring, storage, 8))
         return 1;
+    // Like time(1): a terminal ^C or ^\ stops the child; chrono still reports.
+    // Ignored before fork, as system(3) does, so no signal lands in between.
+    struct sigaction ignore, old_int, old_quit;
+    memset(&ignore, 0, sizeof ignore);
+    ignore.sa_handler = SIG_IGN;
+    sigemptyset(&ignore.sa_mask);
+    sigaction(SIGINT, &ignore, &old_int);
+    sigaction(SIGQUIT, &ignore, &old_quit);
     uint64_t started = (uint64_t)time(NULL);
     uint64_t start = chrono_now_ns();
     pid_t pid = fork();
@@ -147,18 +155,13 @@ int main(int argc, char **argv)
         return 1;
     }
     if (!pid) {
+        sigaction(SIGINT, &old_int, NULL);
+        sigaction(SIGQUIT, &old_quit, NULL);
         execvp(argv[command], &argv[command]);
         int error = errno;
         fprintf(stderr, "chrono: %s: %s\n", argv[command], strerror(error));
         _exit(error == ENOENT ? 127 : 126); // shell convention
     }
-    // Like time(1): a terminal ^C or ^\ stops the child; chrono still reports.
-    struct sigaction ignore, old_int, old_quit;
-    memset(&ignore, 0, sizeof ignore);
-    ignore.sa_handler = SIG_IGN;
-    sigemptyset(&ignore.sa_mask);
-    sigaction(SIGINT, &ignore, &old_int);
-    sigaction(SIGQUIT, &ignore, &old_quit);
     if (!chrono_record(&ring, start, CHRONO_START, (uint32_t)pid, 0, 0, 0))
         return 1;
     int status = 0;
@@ -211,6 +214,11 @@ int main(int argc, char **argv)
                 continue;
             puts(line);
         }
+    }
+    // A full disk or closed stdout must not pass for a recorded run.
+    if (fflush(stdout) != 0 || ferror(stdout)) {
+        fprintf(stderr, "chrono: failed to write output\n");
+        return 1;
     }
     return (int)(code > 255 ? 255 : code);
 }

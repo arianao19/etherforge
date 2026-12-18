@@ -10,6 +10,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/types.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static void fresh_file(char *path)
@@ -84,6 +86,52 @@ int main(void)
         assert(entries[0].type == SF_INDEX_FILE);
         assert(sf_wal_close(&wal));
     }
+
+    // Another process (e.g. semfsd) holds the WAL: the write fails closed and
+    // leaves the WAL as it was; once released, the next run is stored.
+    int ready[2], done[2];
+    assert(pipe(ready) == 0 && pipe(done) == 0);
+    pid_t holder = fork();
+    assert(holder >= 0);
+    if (!holder) {
+        char c = 0;
+        bool held = sf_wal_open(&wal, path, false, false);
+        if (write(ready[1], &held, 1) != 1 || read(done[0], &c, 1) != 1)
+            _exit(1);
+        _exit(held && sf_wal_close(&wal) ? 0 : 1);
+    }
+    bool held = false;
+    assert(read(ready[0], &held, 1) == 1 && held);
+    assert(!chrono_wal_write(path, &ring, 9, 1700000000));
+    assert(write(done[1], "x", 1) == 1);
+    int status = 0;
+    assert(waitpid(holder, &status, 0) == holder && WIFEXITED(status) &&
+           WEXITSTATUS(status) == 0);
+    close(ready[0]);
+    close(ready[1]);
+    close(done[0]);
+    close(done[1]);
+    assert(sf_wal_open(&wal, path, false, false) && sf_index_load(&index, &wal));
+    const uint8_t *value = NULL;
+    size_t value_len = 0;
+    assert(!sf_index_lookup(&index, "/chrono/1700000000-9", &value, &value_len));
+    assert(sf_wal_close(&wal));
+    assert(chrono_wal_write(path, &ring, 9, 1700000000));
+
+    // The text buffer always fits the CLI's eight events at full width; a
+    // bigger ring that does not fit is refused, not truncated.
+    ChronoEvent wide_storage[16];
+    ChronoRing wide;
+    assert(chrono_ring_init(&wide, wide_storage, 16));
+    for (unsigned i = 0; i < 16; i++)
+        assert(chrono_record(&wide, UINT64_MAX, CHRONO_RESOURCE, UINT32_MAX,
+                             UINT64_MAX, UINT64_MAX, UINT64_MAX));
+    assert(!chrono_wal_write(path, &wide, 9, 1700000001));
+    for (unsigned i = 0; i < 16; i++)
+        wide_storage[i].seq = UINT64_MAX;
+    wide.count = 8;
+    assert(chrono_wal_write(path, &wide, 9, 1700000001));
+
     assert(unlink(path) == 0);
     puts("chrono WAL tests passed");
     return 0;

@@ -47,6 +47,33 @@ int main(void)
     assert(!chrono_format_event(mark, line, 8));
     assert(!chrono_format_event(NULL, line, sizeof line));
 
+    // Every kind name round-trips through --filter; anything else is UNKNOWN.
+    const char *names[] = {"UNKNOWN", "START", "STOP", "MARK", "SYSCALL",
+                           "SIGNAL", "EXIT", "SAMPLE", "RESOURCE", "UNKNOWN"};
+    for (uint16_t kind = 0; kind <= CHRONO_RESOURCE + 1; kind++)
+        assert(!strcmp(chrono_kind_name(kind), names[kind]));
+    assert(!strcmp(chrono_kind_name(UINT16_MAX), "UNKNOWN"));
+    assert(chrono_ring_count(NULL) == 0 && chrono_ring_at(NULL, 0) == NULL);
+
+    // Widest line (all fields at maximum) fits the CLI's 160-byte buffer.
+    ChronoEvent wide;
+    memset(&wide, 0xff, sizeof wide);
+    wide.kind = CHRONO_RESOURCE;
+    char big[160];
+    assert(chrono_format_event(&wide, big, sizeof big));
+    assert(chrono_format_event(&wide, big, strlen(big) + 1));
+    assert(!chrono_format_event(&wide, big, strlen(big)));
+
+    // A one-slot ring under a long run: only the newest survives, seq has no
+    // gaps and every overwrite is counted.
+    ChronoEvent one;
+    assert(chrono_ring_init(&ring, &one, 1));
+    for (uint64_t i = 1; i <= 100000; i++)
+        assert(chrono_record(&ring, i, CHRONO_SAMPLE, 1, i, 0, 0));
+    assert(chrono_ring_count(&ring) == 1 && ring.dropped == 99999);
+    assert(chrono_ring_at(&ring, 0)->seq == 100000);
+    assert(chrono_ring_at(&ring, 0)->code == 100000);
+
     uint64_t first = chrono_now_ns();
     uint64_t second = chrono_now_ns();
     assert(first > 0 && second >= first);
