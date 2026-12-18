@@ -296,6 +296,15 @@ static void write_bytes(const char *path, const uint8_t *bytes, size_t len)
     assert(fd >= 0 && write(fd, bytes, len) == (ssize_t)len && close(fd) == 0);
 }
 
+static size_t read_bytes(const char *path, uint8_t *bytes, size_t cap)
+{
+    int fd = open(path, O_RDONLY);
+    assert(fd >= 0);
+    ssize_t n = read(fd, bytes, cap);
+    assert(n >= 0 && (size_t)n < cap && close(fd) == 0);
+    return (size_t)n;
+}
+
 // Every record shape (v1/v2, meta, RETIRE, a value crossing a 512-byte
 // sector); ends[i] is the file size after record i + 1.
 enum { SHAPES = 7 };
@@ -454,6 +463,48 @@ static void test_bit_flips(void)
     assert(unlink(path) == 0);
 }
 
+// A torn append whose value holds a whole record copied from another WAL
+// (a backup stored in semfs) is still a torn append. A complete last record
+// with a damaged length is not: it fails instead of being cut.
+static void test_torn_holds_wal(void)
+{
+    char path[] = "/tmp/semfs-walh-XXXXXX";
+    int fd = mkstemp(path);
+    assert(fd >= 0 && close(fd) == 0 && unlink(path) == 0);
+    SfWal wal;
+    static uint8_t other[4096], value[400];
+    assert(sf_wal_open(&wal, path, true, true));
+    for (unsigned i = 0; i < 100; i++)
+        assert(sf_wal_append(&wal, SF_WAL_PUT, "pk", 2, "v", 1, NULL));
+    assert(sf_wal_close(&wal));
+    size_t size = read_bytes(path, other, sizeof other), rec = 28 + 2 + 1;
+    assert(unlink(path) == 0);
+    memset(value, 'z', sizeof value);
+    memcpy(value + 10, other + size - rec, rec); // seq 100
+    assert(sf_wal_open(&wal, path, true, true));
+    for (unsigned i = 0; i < 3; i++)
+        assert(sf_wal_append(&wal, SF_WAL_PUT, "pa", 2, "x", 1, NULL));
+    uint64_t good = wal.valid_end;
+    assert(sf_wal_append(&wal, SF_WAL_PUT, "pf", 2, value, sizeof value, NULL));
+    uint64_t full = wal.valid_end;
+    assert(sf_wal_close(&wal));
+    static uint8_t bytes[4096];
+    assert(read_bytes(path, bytes, sizeof bytes) == full);
+    write_bytes(path, bytes, (size_t)full - 100);
+    assert(sf_wal_open(&wal, path, false, true) && wal.valid_end == good);
+    assert(sf_wal_close(&wal));
+    // Whole last record, value length grown or shrunk by one bit.
+    for (uint32_t flip = 1; flip <= 256; flip <<= 1) {
+        memcpy(other, bytes, (size_t)full);
+        put_be32(other + good + 20, (uint32_t)sizeof value ^ flip);
+        write_bytes(path, other, (size_t)full);
+        assert(!sf_wal_open(&wal, path, false, true));
+        struct stat st;
+        assert(stat(path, &st) == 0 && (uint64_t)st.st_size == full);
+    }
+    assert(unlink(path) == 0);
+}
+
 // The file changed under an open WAL (another tool, bit rot): reads fail
 // instead of returning bad bytes, and the next open still sees the damage.
 static void test_changed_under_us(void)
@@ -555,6 +606,7 @@ int main(void)
     test_sync_dir();
     test_crash_every_byte();
     test_bit_flips();
+    test_torn_holds_wal();
     test_window();
     test_read_window();
     test_failed_append();

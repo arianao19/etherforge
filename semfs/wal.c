@@ -249,8 +249,35 @@ static void read_drop(const SfWal *wal)
         read_win.owner = NULL;
 }
 
-// A whole record with a later seq inside bytes that claim to be one torn
-// record: a length field was damaged, not an append cut short.
+// The record at p passes its CRC if it ends at end instead: one of its two
+// length fields was damaged. A torn append never passes (short of a CRC
+// collision), even when its value holds whole records copied from a WAL.
+static bool ends_at(const uint8_t *p, size_t end)
+{
+    Head head;
+    if (!head_parse(p, &head) || end < head.header_len)
+        return false;
+    uint8_t h[SF_WAL_HEADER_V2];
+    size_t body = end - head.header_len;
+    uint32_t want = get32(p + 24);
+    for (int field = 16; field <= 20; field += 4) {
+        uint32_t kept = field == 16 ? head.value_len : head.key_len;
+        if (body < kept ||
+            body - kept > (field == 16 ? SF_WAL_KEY_MAX : SF_WAL_VALUE_MAX))
+            continue;
+        uint32_t key_len = field == 16 ? (uint32_t)(body - kept) : kept;
+        memcpy(h, p, head.header_len);
+        put32(h + field, (uint32_t)(body - kept));
+        const uint8_t *key = p + head.header_len;
+        if (crc_record(h, head.header_len, key, key_len, key + key_len,
+                       body - key_len) == want)
+            return true;
+    }
+    return false;
+}
+
+// The bad record at p claims len bytes. It is a damaged record, not an append
+// cut short, if it ends exactly where a whole later record starts, or at EOF.
 static bool holds_record(const uint8_t *p, size_t len, uint64_t last_seq)
 {
     for (size_t i = 1; i + SF_WAL_HEADER <= len; i++) {
@@ -261,10 +288,12 @@ static bool holds_record(const uint8_t *p, size_t len, uint64_t last_seq)
             continue;
         const uint8_t *key = p + i + head.header_len;
         if (crc_record(p + i, head.header_len, key, head.key_len,
-                       key + head.key_len, head.value_len) == get32(p + i + 24))
+                       key + head.key_len, head.value_len) ==
+                get32(p + i + 24) &&
+            ends_at(p, i))
             return true;
     }
-    return false;
+    return ends_at(p, len);
 }
 
 // torn_out: the bad bytes can only be an interrupted append (they reach EOF

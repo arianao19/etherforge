@@ -271,7 +271,7 @@ sh mesh.sh 30 42                                           # 3-node test (needs 
 
 | Aspect | Guarantee |
 |---|---|
-| Integrity | Every WAL record has a CRC32. A torn tail (interrupted append, or zero-fill after a crash) is cut off on open. A corrupt record with a valid record after it makes open fail without cutting anything, so those records survive. A corrupt *last* record looks the same as a torn append and is cut |
+| Integrity | Every WAL record has a CRC32. A torn tail (interrupted append, or zero-fill after a crash) is cut off on open. A corrupt record with a valid record after it makes open fail without cutting anything, so those records survive. A complete record whose length field is damaged is recognized by its CRC and also makes open fail. Other damage to the *last* record looks the same as a torn append and is cut |
 | Atomicity | Capacity preflight before append, so the WAL and the index never diverge. Replay succeeds for a WAL written by a build with the same or larger limits (`SF_INDEX_*`, `SF_WAL_VALUE_MAX`); a smaller build refuses to load it |
 | Durability | 9P/FUSE writes reach media before success is returned, so they survive power loss: `fsync`, or `F_FULLFSYNC` on macOS (where `fsync` only reaches the disk cache; on a filesystem that refuses `F_FULLFSYNC` it falls back to `fsync`). A failed flush returns an error, but the record is already in the log and can still appear after a restart. The WAL and the epoch file are flushed before anything goes to a peer, so a crash never takes back a write or nonce another node has seen |
 | Single writer | Inter-process `fcntl` lock + in-process dev/inode registry. A second writer fails instead of overwriting |
