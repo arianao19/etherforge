@@ -20,6 +20,9 @@ All notable changes are listed here. Dates are UTC. Format: [Keep a Changelog](h
 
 ### Fixed
 
+- wirebus: a receiver whose playout fell a whole window behind the sender dropped every new DATA as outside the window and could stay so until the sender went idle (seen once in about 50 UDP-only catch-ups on a Raspberry Pi, 2 min instead of 3 s). Three paced new DATA past the window now move the playout forward; the skipped numbers count as gaps.
+- semfs: replay truncated a record with a damaged length that ended where an older copy of a record started, as if it were a torn tail. It is now refused as corruption, as DESIGN.md says.
+- semfs: a node with no IDENT and a full origin table logged and synced an IDENT, then refused the write. It now refuses before writing anything.
 - wirebus: a reordered DATA never entered the jitter history, so the LAN target fell to 2 ms and sustained reordering arrived late. Every original arrival is now sampled once against the highest number seen.
 - wirebus: with XOR on, a skipped number now reserves (K−1)T plus the jitter target, so parity for a group's first member can still arrive in time; before, LAN with XOR4 recovered 35 of 121 single losses in the fault test without reordering.
 - semfs: tail repair cut every valid record after one with a damaged length field, and cut a complete last record whose length was damaged; both now make open fail. A header torn at a sector edge made the WAL fail to open.
