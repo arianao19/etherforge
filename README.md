@@ -2,7 +2,7 @@
 
 etherforge keeps a set of files in sync between a few machines on a local network. Each machine runs `semfsd`, which writes every change to a log on disk and serves the files over 9P; `semfs_fuse` can mount the same log through FUSE instead. Machines exchange log records over UDP with `wirebus`, or over TCP when one has fallen far behind. `chrono` runs a command and stores its process events in the same log.
 
-The code is C11 (C99 for older compilers) on POSIX. FUSE is the only optional dependency.
+The code is C11 (C99 for older compilers) on POSIX, and builds as native Win32 programs with mingw-w64. FUSE is the only optional dependency.
 
 > Status: prototype. Sync can be encrypted and authenticated with `--sync-key` (see [Security](#security)); tested systems are under [Supported platforms](#supported-platforms).
 
@@ -43,13 +43,13 @@ The code is C11 (C99 for older compilers) on POSIX. FUSE is the only optional de
 | [`semfs`](semfs/) | `SFW1` WAL, graph/directory index, 9P2000 server, `semfsd` daemon with N-node sync (version vector + LWW + tombstone GC), FUSE adapter | [DESIGN](semfs/DESIGN.md) |
 | [`chrono`](chrono/) | `chrono run -- CMD` tracer: START/EXIT/RESOURCE events (48 bytes per event) in a ring buffer, optionally written to the semfs WAL | [DESIGN](chrono/DESIGN.md) |
 
-Dependencies: `semfs` uses `wirebus` (transport and `monotime.h`); `chrono` uses `semfs` (WAL + index) and `wirebus/monotime.h`.
+Dependencies: `semfs` uses `wirebus` (transport, `monotime.h`, and on Windows `os.h`); `chrono` uses `semfs` (WAL + index) and `wirebus/monotime.h` (and `os.h`).
 
 ## Supported platforms
 
-The code uses C11 + POSIX.1-2008, with a C99 + POSIX.1-2001 fallback for old systems. Byte order is serialized explicitly, so nothing depends on endianness, and `-D_FILE_OFFSET_BITS=64` forces 64-bit `off_t`. Only the optional FUSE adapter is outside POSIX.
+The code uses C11 + POSIX.1-2008, with a C99 + POSIX.1-2001 fallback for old systems. Byte order is serialized explicitly, so nothing depends on endianness, and `-D_FILE_OFFSET_BITS=64` forces 64-bit `off_t`. Only the optional FUSE adapter is outside POSIX. On Windows, `wirebus/os.h` maps the POSIX calls to Win32 and Winsock; see [Windows](#windows).
 
-Tested platforms. The `make test` columns of the first four rows ran on the current code on 18 December 2026. So did the macOS Real FUSE cell (`semfs_fuse` through `semfsd`'s socket: `test_fuse_mount.sh` and 30 cycles of `test_crash.sh`). The other rows, and the other Real FUSE cells, ran on version 0.1.0 (when `semfs_fuse` still opened the WAL itself) and have not been repeated since:
+Tested platforms. The `make test` columns of the first five rows ran on the current code on 18 December 2026. So did the macOS Real FUSE cell (`semfs_fuse` through `semfsd`'s socket: `test_fuse_mount.sh` and 30 cycles of `test_crash.sh`). The other rows, and the other Real FUSE cells, ran on version 0.1.0 (when `semfs_fuse` still opened the WAL itself) and have not been repeated since:
 
 | OS | Architecture | Compiler / libc | `make test` C11 | C99 (`STD=-std=c99`) | ASan + UBSan | Real FUSE |
 |---|---|---|---|---|---|---|
@@ -57,6 +57,7 @@ Tested platforms. The `make test` columns of the first four rows ran on the curr
 | Debian 12 (Raspberry Pi OS) | aarch64 | gcc 12.2, glibc 2.36 | ✅ | ✅ | ✅ | ✅ v9fs (9P); fuse3 on the previous revision |
 | FreeBSD 15.1 | amd64 | clang 19.1 | ✅ | ✅ | ✅ | ✅ fusefs |
 | FreeBSD 15.1 (lib32) | i386 | clang 19.1 `-m32` | ✅ | - | - | - |
+| Windows Server 2025 (GitHub Actions `windows-latest`), native | x86_64 | gcc 16.2 (MSYS2 UCRT64), UCRT | ✅ | ✅ | - | - (no mount) |
 | FreeBSD 13.0 (UTM VM) | arm64 | clang 11.0.1 | ✅ | ✅ | - | - |
 | OpenBSD 8.0 (UTM VM) | arm64 | clang 22.1.6 | ✅ | ✅ | - (no ASan on this target) | - |
 | Mac OS X 10.6.8 Snow Leopard (UTM VM) | x86_64 | clang with the 10.6 SDK, built on macOS 27 | ✅ | ✅ | - | - |
@@ -83,7 +84,7 @@ Old and special systems (code paths exist, not verified for lack of a test machi
 | Older Linux, glibc < 2.11 (CentOS 5, kernel 2.6.18) | `make test STD=-std=c99 LDLIBS=-lrt` | `-lrt` for `clock_gettime`. glibc 2.11 with gcc 4.4 is verified (Debian 6 above); gcc 4.1 should work with C99 but is untested |
 | Old FreeBSD kernels (8 to 10) | `make test` (clang) or `STD=-std=c99` (base gcc 4.2) | The 9.3 and 10.4 userlands (libc, compilers) pass above, but in a chroot on a 15.1 kernel; an old kernel is untested. The APIs used (`poll`, `pread`, `writev`, `fcntl` lock, `getaddrinfo`, `CLOCK_MONOTONIC`) exist since FreeBSD 7 |
 | Old OpenBSD (before 8.0) | `make test STD=-std=c99` (base gcc 4.2.1 in old releases) | OpenBSD 8.0 is verified above. An OpenBSD 6.0 VM install did not complete. BSD `make` is supported |
-| Windows 10/11 | WSL2 (recommended) or Cygwin/MSYS2 | - |
+| Windows 10 1803 and later, Windows 11 | [Windows](#windows) | Only Windows Server 2025 runs in CI. 1803 is the first release with `AF_UNIX` sockets |
 | Other big-endian (PowerPC, MIPS, SPARC) | `make test` | s390x big-endian passes; the format is serialized byte by byte, so it is the same |
 
 ## Quick start
@@ -122,6 +123,17 @@ You need a C99 or newer compiler and `make` (GNU or BSD). The default is `-std=c
 | `make -C wirebus test-probe` | Test `probe` v2 on loopback |
 
 `-Werror` is off by default so new warnings in newer compilers do not break the build.
+
+### Windows
+
+Build in an MSYS2 UCRT64 shell (packages `make` and `mingw-w64-ucrt-x86_64-gcc`):
+
+```sh
+mkdir -p "$(pwd -W | cut -c1-2)/tmp"  # the tests use /tmp, which Windows reads as \tmp on the current drive
+make test CC=gcc
+```
+
+The programs (`semfs/semfsd.exe`, `chrono/chrono.exe`, `wirebus/probe.exe`, and the tests) are linked statically and use only Windows system DLLs, so they run from any folder on Windows 10 1803 or later without MSYS2. To run the test programs elsewhere, create `\tmp` on that drive and start them from their own folder (`test_daemon.exe` starts `semfsd.exe` and `..\chrono\chrono.exe`). `test_cli.sh` needs a POSIX shell. `bench`, `test_powerloss` and `semfs_fuse` are not built for Windows. Differences in behavior are listed in [semfs/DESIGN.md](semfs/DESIGN.md#windows), [chrono/DESIGN.md](chrono/DESIGN.md#windows) and [wirebus/DESIGN.md](wirebus/DESIGN.md#windows).
 
 Sanitizers (ASan + UBSan):
 
@@ -267,7 +279,7 @@ plan9port should also work (`9p -a unix!/tmp/semfs.sock ls /`), but is untested.
 | OpenBSD, NetBSD | run `semfsd --nfs-port 111` as root, then `mount_nfs -T -3 127.0.0.1:/ /mnt` | These clients always ask the portmapper on port 111 for the MOUNT port. Not tested |
 | Windows Pro/Enterprise ("Client for NFS") | run `semfsd --nfs-port 111`, then `mount -o anon,nolock,mtype=hard \\127.0.0.1\! Z:` | The client has no port option and always asks the portmapper on port 111; Windows lets any user bind it. Not tested |
 
-With `port` and `mountport` given, macOS, Linux and FreeBSD never contact a portmapper. Locking must stay local (`locallocks`, `nolock`, `nolockd`): there is no NLM server. Every file is mode `0644`, every directory `0755`, both owned by the user running `semfsd`. The client's credentials are ignored: anyone who can connect to the loopback port can read and write the whole tree. `sh semfs/test_nfs_mount.sh` mounts two synced nodes and runs the FUSE test's file operations. The differences from 9P (handles that end at a rename, client caches) are in [semfs/DESIGN.md](semfs/DESIGN.md#nfsv3-loopback-server).
+With `port` and `mountport` given, macOS, Linux and FreeBSD never contact a portmapper. Locking must stay local (`locallocks`, `nolock`, `nolockd`): there is no NLM server. Every file is mode `0644`, every directory `0755`, both owned by the user running `semfsd` (on Windows, which has no uid, by 4294967294: the anonymous uid and gid the Windows client uses by default). The client's credentials are ignored: anyone who can connect to the loopback port can read and write the whole tree. `sh semfs/test_nfs_mount.sh` mounts two synced nodes and runs the FUSE test's file operations. The differences from 9P (handles that end at a rename, client caches) are in [semfs/DESIGN.md](semfs/DESIGN.md#nfsv3-loopback-server).
 
 ### chrono: process tracer
 
@@ -371,7 +383,7 @@ etherforge/
 ├── .github/             CI, issue and PR templates (CI: Linux, macOS, FreeBSD)
 ├── docs/WALKTHROUGH.md  guided tour of the code
 ├── docs/architecture.svg  the diagram above
-├── wirebus/             UDP transport v2 + probe + mesh.sh
+├── wirebus/             UDP transport v2 + probe + mesh.sh + Win32 layer (os.h, os_win.c)
 ├── semfs/               WAL, index, 9P, NFS, sync, semfsd, semfs_fuse
 │   ├── wal.[ch]         SFW1 format, lock, read cursor, truncate
 │   ├── index.[ch]       index arena, compaction, commit/write/truncate/create/remove/rename

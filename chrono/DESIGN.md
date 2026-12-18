@@ -54,6 +54,18 @@ seq=2 ts_ns=... kind=EXIT pid=123 code=0 arg0=... arg1=0
 - The `/chrono` listing sorts lexicographically, which is start-time order (until the year 2286, when Unix time becomes 11 digits).
 - If the WAL cannot be opened or written, or the event output cannot be written (closed stdout, full disk), the CLI exits with code 1; the ring is still built first.
 
+## Windows
+
+`chrono` starts the command with `CreateProcessW` in a job object instead of `fork`/`execvp`. Events and output keep the same format; these values differ:
+
+- The command is searched the way `CreateProcess` does (the directory of `chrono`, the current directory, system directories, then `PATH`; `.exe` is added). `cmd /c` runs shell built-ins and `.bat` files.
+- A command that cannot start records no events: there is no child. `chrono` prints the error and exits 127 (not found) or 126 (any other error), as on POSIX.
+- `EXIT` carries the full 32-bit exit code. A crashed child reports its NTSTATUS (for example `3221225477` for an access violation), not `128 + signal`. A child stopped by `TerminateProcess` reports the code given to it.
+- `RESOURCE` user and system time come from the job, so they include every process the child started, as `RUSAGE_CHILDREN` does for waited-for descendants. Max RSS is the peak working set of the direct child only: the job has no peak resident size.
+- `pid` is the Windows process id.
+- Ctrl+C and Ctrl+Break go to the child (same console) while `chrono` keeps waiting and then reports, like the ignored `SIGINT`/`SIGQUIT` on POSIX.
+- `test_cli.sh` skips the signal checks and `/dev/full`, and passes 3000 instead of 5000 arguments (a command line holds at most 32767 characters). Each skip prints its reason.
+
 ## Core API
 
 - `chrono_ring_init(ring, storage, capacity)`: binds the ring to fixed storage owned by the caller.

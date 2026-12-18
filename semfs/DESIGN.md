@@ -177,7 +177,7 @@ Clients by platform:
 - 9P: `semfsd` serves `sf_p9_handle` on a local `AF_UNIX` socket. Linux v9fs mounts it (`trans=unix`); `sh test_9p_mount.sh` is the manual mount test and passes on Raspberry Pi OS (kernel 6.12). plan9port `9p` should work but is not tested. Kernel clients that need TCP (for example macOS `mount_9p`) are not supported.
 - FUSE: `semfs_fuse` on macOS (macFUSE), FreeBSD (`fusefs.ko`) and Linux (`libfuse3`), through `semfsd`'s socket. Tested on the current code on macOS only; FreeBSD and Linux FUSE passed on 0.1.0, when the adapter still opened the WAL.
 - NFS: `semfsd --nfs-port` serves NFSv3 on `127.0.0.1` for the NFS clients built into macOS, Linux, the BSDs and Windows Pro/Enterprise (see [NFSv3 loopback server](#nfsv3-loopback-server)). `sh test_nfs_mount.sh` mounts two synced nodes with the OS client and passes on macOS 27; the other clients are not tested.
-- Windows/mobile: no native client. On Windows, `semfsd` and a userspace 9P client can run under WSL2 or Cygwin; mobile is not supported.
+- Windows: `semfsd` runs natively and serves 9P on an `AF_UNIX` socket (Windows 10 1803 or later) and NFSv3 with `--nfs-port`. Windows Pro/Enterprise can mount it with its own NFS client; that mount is not tested yet. The Windows kernel has no 9P or FUSE client. Mobile is not supported.
 
 ## WAL sync over `wirebus`
 
@@ -316,9 +316,23 @@ Implementation order:
 2. 9P2000 server (`p9.c` + `semfsd`): done, tested end to end by `test_daemon.c` and `test_p9_server.c` with their own clients. Linux v9fs (`trans=unix`) passes `test_9p_mount.sh`; plan9port is not tested; TCP is not implemented.
 3. FUSE client (`semfs_fuse`, a 9P client of `semfsd`): done; the kernel mount test and the crash test pass on macOS (macFUSE). FreeBSD 15.1 (fusefs) and Linux (fuse3) passed with the earlier adapter that opened the WAL itself.
 4. NFS loopback (`nfs.c` + `semfsd --nfs-port`): done, tested end to end by `test_nfs_daemon.c`; the kernel clients of macOS, Linux and FreeBSD 15.1 pass `test_nfs_mount.sh`.
-5. Windows/mobile: no native client.
+5. Windows: `semfsd` with 9P and NFS runs natively (see [Windows](#windows)); a mount through the Windows NFS client is untested, `semfs_fuse` (WinFsp) is not ported. Mobile: no client.
 
 Mounts are 9P clients of `semfsd` and never touch the WAL. A write from a mount goes to the WAL first, then the index is updated, then the sync engine sends the delta.
+
+## Windows
+
+The same sources build as native Win32 programs with mingw-w64 (`wirebus/os.h`, `wirebus/os_win.c`). The WAL format, the sync protocol and the tests are the same; these mappings differ:
+
+- Durability: `sf_wal_durable` and `fsync` call `FlushFileBuffers`, which writes the file data, its metadata and the NTFS log to stable storage. A record is reported durable only after it returns success.
+- Directory sync: a directory cannot be flushed without opening it for writing, so `sf_wal_sync_dir` only checks that the directory exists. Renames use `MoveFileExW` with `MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH`, which returns after the rename is committed to the NTFS log.
+- Compaction: Windows cannot replace a file that has a handle open, so `sf_wal_replace` closes the live WAL before the rename and opens the result. If the rename fails, the old WAL is opened again and the call fails.
+- Locking: `LockFileEx` takes an exclusive lock on one byte at offset 2^62, far past any record, because Windows range locks are mandatory and would otherwise block reads of the log. The lock is held per handle, so a second `sf_wal_open` in the same process also fails; the dev/inode registry stays as the first check. Files are opened with full share mode, so `unlink` and `rename` behave as on POSIX (POSIX delete semantics where the file system supports them).
+- Socket: `AF_UNIX` stream sockets need Windows 10 1803 or later. The socket file is a reparse point that `stat` reports as `S_IFSOCK`. Its mode `0600` becomes a protected DACL with full access for the current user, SYSTEM and Administrators, set before `listen`. `stat` reports group and other bits from allow entries for any other account, so the `--sync-key` file check (`mode 0600`) refuses a key readable by other users; `icacls KEY /inheritance:r /grant:r %USERNAME%:F` fixes it.
+- Signals: Ctrl+C, Ctrl+Break, closing the console, logoff and shutdown stop the daemon as `SIGINT`/`SIGTERM` do.
+- Random: `BCryptGenRandom` replaces `/dev/urandom` for the origin id and the run id.
+- NFS: Windows has no uid, so files are reported as owned by uid and gid 4294967294 (-2), the default anonymous identity of the Windows NFS client. The NFS write verifier uses `GetSystemTimePreciseAsFileTime`.
+- `semfs_fuse` is not built for Windows.
 
 ## Prototype file layout
 

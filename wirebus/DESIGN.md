@@ -24,13 +24,13 @@ wait "$pid"
 LAN test, with this host at 192.0.2.10 and the peer at 192.0.2.5, reachable over SSH as `peer`. In the first terminal, this copies the sources to a temporary directory on the peer, builds them, and removes the copy when done.
 
 ```sh
-COPYFILE_DISABLE=1 tar -cf - Makefile frame.h monotime.h probe.c test_frame.c transport.h transport.c test_transport.c |
+COPYFILE_DISABLE=1 tar -cf - Makefile frame.h monotime.h os.h os_win.c probe.c test_frame.c transport.h transport.c test_transport.c |
 ssh peer '
   set -e
   dir=$(mktemp -d)
   cd "$dir"
   cleanup() {
-    for f in probe test_frame test_transport Makefile frame.h monotime.h probe.c test_frame.c transport.h transport.c test_transport.c; do
+    for f in probe test_frame test_transport Makefile frame.h monotime.h os.h os_win.c probe.c test_frame.c transport.h transport.c test_transport.c; do
       if test -f "$f"; then unlink "$f"; fi
     done
     cd /
@@ -191,6 +191,19 @@ Replace the example ID for every new session. Compile the application with `tran
 4. Playout: call `wb_play(&rx, now, &out)` until `WB_WAIT` or `WB_CLOSED`. `WB_PLAY` fills the caller's `WbData`. `WB_GAP` reports a lost number with zero length. After `WB_CLOSED`, initialize a new session.
 
 Memory is fixed; there is no heap allocation. TX and RX each have a 64-slot ring with full seq tags. RX keeps 33 accumulators to hold the smallest group that crosses the ring boundary. V2 copies data into slots, so socket buffer lifetime does not limit recovery. T is limited to 2.5-50 ms; at the minimum T, `ceil(130/2.5) + 2 = 54` slots fit. TX refuses to reuse an active slot.
+
+### Windows
+
+`transport.c` does no I/O. Everything else (`probe`, `semfsd`, `chrono`, the tests) reaches the OS through POSIX calls; on Windows, `os.h` maps them to `os_win.c` (mingw-w64, Windows 10 1803 or later). On POSIX `os_win.c` compiles to an empty unit and the POSIX code paths are unchanged.
+
+- Descriptors are the low 32 bits of a `HANDLE` or `SOCKET`, which Windows guarantees fit; 0, 1, 2 are the standard handles. `read`/`write`/`close`/`poll` look the value up in a table of open sockets to pick the Winsock or file call.
+- Files: `CreateFileW` with full share mode; `pread`/`pwrite` use `OVERLAPPED` offsets and put the file pointer back; `writev` gathers into one static buffer for a single `WriteFile`; `ftruncate` is `SetFileInformationByHandle(FileEndOfFileInfo)`; `fsync` is `FlushFileBuffers` on files and fails with `EINVAL` on pipes and devices, as on POSIX; `O_NONBLOCK` on a pipe is `PIPE_NOWAIT`; `fcntl(F_SETLK)` is `LockFileEx` on one byte at 2^62; `rename` is `MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)`; `unlink` uses POSIX delete semantics. Paths are UTF-8, converted with `MultiByteToWideChar`; `/dev/null` is `NUL`. Permission bits in `open`, `chmod` and `stat` map to a DACL: owner only, or also read or read/write for Everyone.
+- `RLIMIT_FSIZE` has no Windows equivalent; `setrlimit` stores the limit and `write`/`pwrite` past it write what fits, then fail with `EFBIG`, so the tests of failed appends run unchanged.
+- Sockets: Winsock 2 (`WSAStartup` on first use), errors mapped to `errno` (`WSAEWOULDBLOCK` to `EAGAIN`), `ioctlsocket(FIONBIO)` for `O_NONBLOCK`, `WSAPoll` for sockets, a 1 ms `PeekNamedPipe` loop when `poll` also waits on a pipe. UDP sockets turn off `SIO_UDP_CONNRESET`, so an ICMP port unreachable does not fail the next `recvfrom`. `SO_REUSEADDR` is skipped: Windows rebinds ports in `TIME_WAIT` without it, and its Windows meaning would let another socket take a bound port.
+- Time: `QueryPerformanceCounter` for `wb_monotonic_ns` and `clock_gettime(CLOCK_MONOTONIC)`, `GetSystemTimePreciseAsFileTime` for `CLOCK_REALTIME`; `nanosleep` waits on a high-resolution waitable timer and never returns early.
+- Processes: tests start children with `CreateProcessW` (no `fork`) inside a job that kills them when the test exits. `kill(SIGTERM)` sends Ctrl+Break to the child's process group, `SIGKILL` is `TerminateProcess`, `SIGSTOP`/`SIGCONT` suspend and resume its threads. `waitpid` encodes exit codes as POSIX does.
+- `main` converts the wide command line to UTF-8 and sets stdout and stderr to binary, so output lines end in `\n` as on POSIX.
+- Programs link `-static -lws2_32 -lbcrypt` and depend only on Windows system DLLs.
 
 ### RX and jitter
 
