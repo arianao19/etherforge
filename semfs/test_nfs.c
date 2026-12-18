@@ -1189,7 +1189,9 @@ static void test_readdir(const Fh *root)
     Page first, rest;
     assert(readdir_page(&dir, 0, 4000, &first) == OK && first.count == total);
     size_t cut = 5;
-    snprintf(name, sizeof name, "%s", first.names[cut]);
+    size_t name_len = strlen(first.names[cut]); // gcc: no %s into name[]
+    assert(name_len < sizeof name);
+    memcpy(name, first.names[cut], name_len + 1);
     assert(strcmp(name, ".") && strcmp(name, ".."));
     assert(make(&dir, "zz-new", 1, 0, -1, NULL) == OK);
     assert(unlink_name(&dir, name, !strcmp(name, "subdir")) == OK);
