@@ -1,6 +1,8 @@
 # etherforge
 
-A set of small system components in plain C11 for home/lab networks: real-time UDP transport, a WAL-based virtual filesystem synced between nodes, and a process tracer. No module has external dependencies (except the optional FUSE), none uses the heap on the hot path, and all are designed to *fail closed*.
+etherforge keeps a set of files in sync between a few machines on a local network. Each machine runs `semfsd`, which writes every change to a log on disk and serves the files over 9P; `semfs_fuse` can mount the same log through FUSE instead. Machines exchange log records over UDP with `wirebus`, or over TCP when one has fallen far behind. `chrono` runs a command and stores its process events in the same log.
+
+The code is C11 (C99 for older compilers) on POSIX. FUSE is the only optional dependency.
 
 > **Status:** a prototype tested across platforms. Sync between nodes can be encrypted and authenticated with `--sync-key`. See [Security](#security).
 
@@ -27,25 +29,7 @@ A set of small system components in plain C11 for home/lab networks: real-time U
 
 ## Architecture
 
-```
-             9P client (AF_UNIX)       mount FUSE         chrono run --wal
-                     │                     │                    │
-                     ▼                     ▼                    │
-              ┌─────────────┐       ┌────────────┐              │
-              │   semfsd    │       │ semfs_fuse │              │
-              └──────┬──────┘       └─────┬──────┘              │
-                     │   sf_index_write / sf_index_commit       │
-                     ▼                     ▼                    ▼
-              ┌──────────────────────────────────────────────────────┐
-              │ index (fixed arena)  ◄── replay ──  WAL "SFW1" (CRC)  │
-              └──────────────────────────────────────────────────────┘
-                     │ WAL records (fragments "SS", resend "SR")
-                     ▼
-              ┌─────────────┐   UDP, jitter buffer, SACK, XOR FEC   ┌─────────────┐
-              │ wirebus v2  │ ◄───────────────────────────────────► │ wirebus v2  │
-              └─────────────┘                                        └─────────────┘
-                  node A                                                 node B
-```
+![Node A with its writers, WAL and index, syncing with nodes B and C](docs/architecture.svg)
 
 - The **WAL** is the only source of truth. The index is rebuilt from the WAL at startup.
 - Every write goes through one path: capacity *preflight* → WAL append → apply to index → `fsync`. Because of this, the WAL never contains a record that fails to replay.
@@ -356,6 +340,7 @@ etherforge/
 ├── Makefile             make test / make clean for all modules
 ├── .github/             CI, issue and PR templates (CI: Linux, macOS, FreeBSD)
 ├── docs/WALKTHROUGH.md  guided tour of the code
+├── docs/architecture.svg  the diagram above
 ├── wirebus/             UDP transport v2 + probe + mesh.sh
 ├── semfs/               WAL, index, 9P, sync, semfsd, semfs_fuse
 │   ├── wal.[ch]         SFW1 format, lock, read cursor, truncate

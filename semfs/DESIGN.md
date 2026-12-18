@@ -1,8 +1,8 @@
-# semfs: offline-first cross-OS semantic and graph filesystem
+# semfs: replicated file store
 
 ## Goal
 
-`semfs` provides a single cross-OS virtual workspace (`~/brain`) for files, metadata, and graph relations. Data stays readable and writable while a remote node or the Wi-Fi network is down. Inter-node sync uses `wirebus` v2 as a transport pipe, not as the store of truth.
+`semfs` stores files, tags, and links between paths in a write-ahead log and serves them over 9P or FUSE. A node keeps working while the network or another node is down, and its changes reach the others later. Sync uses `wirebus` v2 only to move records; the log is the only source of truth.
 
 ## Limits and guardrails
 

@@ -1,16 +1,16 @@
-# chrono: C11 ring buffer tracer
+# chrono: process tracer
 
 ## Goal
 
-`chrono` is the foundation of a lightweight system/performance tracer for `etherforge`:
+`chrono` runs a command and records when it started, when it ended, and what resources it used:
 
 - Records monotonic-timestamped events into a fixed-size ring buffer provided by the caller.
-- No heap allocation on the recording/ring path; no external dependencies.
+- No heap allocation on the recording path.
 - The first phase is limited to its own child processes (`chrono run -- CMD ...`); it does not attach to other processes and does not trace kernel syscalls yet.
 
 ## Principles and guardrails
 
-- Pure C11 with a thin POSIX API for the monotonic clock and child processes.
+- C11, plus POSIX calls for the monotonic clock and child processes.
 - Fixed-size 48-byte event record; `CLOCK_MONOTONIC` timestamp in nanoseconds.
 - The ring has a fixed capacity; when full, the oldest event is overwritten and the `dropped` counter increases.
 - `seq` is monotonic starting at 1, assigned by the ring; `seq` gaps do not occur in the local ring because overwrites are marked as `dropped`.
