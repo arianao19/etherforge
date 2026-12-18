@@ -49,7 +49,7 @@ Dependencies: `semfs` uses `wirebus` (transport, `monotime.h`, and on Windows `o
 
 The code uses C11 + POSIX.1-2008, with a C99 + POSIX.1-2001 fallback for old systems. Byte order is serialized explicitly, so nothing depends on endianness, and `-D_FILE_OFFSET_BITS=64` forces 64-bit `off_t`. Only the optional FUSE adapter is outside POSIX. On Windows, `wirebus/os.h` maps the POSIX calls to Win32 and Winsock; see [Windows](#windows).
 
-Tested platforms. The `make test` columns of the first five rows ran on the current code on 18 December 2026. So did the macOS Real FUSE cell (`semfs_fuse` through `semfsd`'s socket: `test_fuse_mount.sh` and 30 cycles of `test_crash.sh`). The other rows, and the other Real FUSE cells, ran on version 0.1.0 (when `semfs_fuse` still opened the WAL itself) and have not been repeated since:
+Tested platforms. The `make test` columns of the first six rows ran on the current code on 18 December 2026. So did these Real FUSE cells: macOS (`semfs_fuse` through `semfsd`'s socket: `test_fuse_mount.sh` and 30 cycles of `test_crash.sh`), FreeBSD 15.1 fusefs (40 cycles of `test_crash.sh`) and the Raspberry Pi v9fs mount (60 cycles of `test_crash.sh`). On Windows 11 the CI-built programs ran on a real PC: every test program of `make test` except `test_cli.sh` (no POSIX shell installed there), and sync with a macOS node over a LAN. The other rows, and the other Real FUSE cells, ran on version 0.1.0 (when `semfs_fuse` still opened the WAL itself) and have not been repeated since:
 
 | OS | Architecture | Compiler / libc | `make test` C11 | C99 (`STD=-std=c99`) | ASan + UBSan | Real FUSE |
 |---|---|---|---|---|---|---|
@@ -58,6 +58,7 @@ Tested platforms. The `make test` columns of the first five rows ran on the curr
 | FreeBSD 15.1 | amd64 | clang 19.1 | ✅ | ✅ | ✅ | ✅ fusefs |
 | FreeBSD 15.1 (lib32) | i386 | clang 19.1 `-m32` | ✅ | - | - | - |
 | Windows Server 2025 (GitHub Actions `windows-latest`), native | x86_64 | gcc 16.2 (MSYS2 UCRT64), UCRT | ✅ | ✅ | - | - (no mount) |
+| Windows 11 build 26300 (PC), native | x86_64 | the C11 CI build above | ✅ (no `test_cli.sh`) | - | - | - (no mount) |
 | FreeBSD 13.0 (UTM VM) | arm64 | clang 11.0.1 | ✅ | ✅ | - | - |
 | OpenBSD 8.0 (UTM VM) | arm64 | clang 22.1.6 | ✅ | ✅ | - (no ASan on this target) | - |
 | Mac OS X 10.6.8 Snow Leopard (UTM VM) | x86_64 | clang with the 10.6 SDK, built on macOS 27 | ✅ | ✅ | - | - |
@@ -84,7 +85,7 @@ Old and special systems (code paths exist, not verified for lack of a test machi
 | Older Linux, glibc < 2.11 (CentOS 5, kernel 2.6.18) | `make test STD=-std=c99 LDLIBS=-lrt` | `-lrt` for `clock_gettime`. glibc 2.11 with gcc 4.4 is verified (Debian 6 above); gcc 4.1 should work with C99 but is untested |
 | Old FreeBSD kernels (8 to 10) | `make test` (clang) or `STD=-std=c99` (base gcc 4.2) | The 9.3 and 10.4 userlands (libc, compilers) pass above, but in a chroot on a 15.1 kernel; an old kernel is untested. The APIs used (`poll`, `pread`, `writev`, `fcntl` lock, `getaddrinfo`, `CLOCK_MONOTONIC`) exist since FreeBSD 7 |
 | Old OpenBSD (before 8.0) | `make test STD=-std=c99` (base gcc 4.2.1 in old releases) | OpenBSD 8.0 is verified above. An OpenBSD 6.0 VM install did not complete. BSD `make` is supported |
-| Windows 10 1803 and later, Windows 11 | [Windows](#windows) | Only Windows Server 2025 runs in CI. 1803 is the first release with `AF_UNIX` sockets |
+| Windows 10 1803 and later | [Windows](#windows) | Windows Server 2025 runs in CI and Windows 11 build 26300 was tested on a PC (above). 1803 is the first release with `AF_UNIX` sockets |
 | Other big-endian (PowerPC, MIPS, SPARC) | `make test` | s390x big-endian passes; the format is serialized byte by byte, so it is the same |
 
 ## Quick start
