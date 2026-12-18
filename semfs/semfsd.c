@@ -86,6 +86,7 @@ typedef struct {
     SfAuth bulk_auth;    // TCP catch-up keys: own channel, own counter
     bool bulk_in;        // the peer streams its log to us over TCP
     uint64_t bulk_retry; // no outgoing catch-up to this peer before then
+    uint64_t rejected;   // last record logged as rejected
 } Link;
 
 // TCP catch-up. wirebus plays one packet per 2.5 ms slot, ~400 KB/s, which
@@ -1008,10 +1009,14 @@ static enum SfSyncResult merge_payload(Daemon *daemon, Link *link,
         &link->rx, &daemon->wal, &daemon->index, bytes, len, &seq);
     if (applied == SF_SYNC_GAP)
         request_resend(link);
-    else if (applied == SF_SYNC_INVALID && seq)
+    else if (applied == SF_SYNC_INVALID && seq && seq != link->rejected) {
+        // The stalled link offers the same record again every 20 ms (and
+        // every TCP retry); one line per record, not ~30 a second forever.
+        link->rejected = seq;
         fprintf(stderr, "semfsd: rejected record %" PRIu64
                         " from peer session %" PRIu32 "\n",
                 seq, link->session);
+    }
     // A packed payload may merge records and then stop at a gap.
     if (applied != SF_SYNC_INCOMPLETE)
         update_horizon(daemon);
@@ -1574,11 +1579,13 @@ int main(int argc, char **argv)
     }
     if (options.members || options.retire)
         return admin(&options);
+    // Before the socket exists: a SIGTERM right after a client could connect
+    // killed the process outright (no fsync, socket left behind).
+    install_signals();
     if (!daemon_init(&daemon_state, &options)) {
         fprintf(stderr, "semfsd: init failed\n");
         return 1;
     }
-    install_signals();
     run_daemon(&daemon_state);
     daemon_stop(&daemon_state);
     return 0;

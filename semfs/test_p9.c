@@ -495,6 +495,27 @@ int main(void)
     remove_fid(15, true, 59);
     bool is_dir = false;
     assert(!sf_index_exists(&index, "/dsub", &is_dir));
+
+    // Another client removes the file between this client's walk and its
+    // open, stat or read (the index is shared by all sessions).
+    const char *renamed_path[] = {"renamed"};
+    walk(1, 16, renamed_path, 1, 1, 60);
+    assert(sf_index_remove(&index, &wal, "/renamed", NULL));
+    open_fid(16, 0, false);
+    pos = frame_begin(SF_P9_TSTAT, 61);
+    w32(&pos, 16);
+    exchange(frame_end(pos), SF_P9_RERROR, 61);
+    read_error(12, 0, 8, 62); // fid 12 was open on it
+    // A fresh sync node refuses writes until caught up: create and OTRUNC
+    // fail with Rerror, nothing is half-done.
+    walk(1, 17, NULL, 0, 0, 63);
+    write_fid(17, 0, "x", 1, false, 64); // not open
+    index.frozen = true;
+    create_fid(17, "late", 0644, 1, false, 65);
+    walk(1, 18, readme_path, 2, 2, 66);
+    open_fid(18, 1 | SF_P9_OTRUNC, false);
+    index.frozen = false;
+    assert(!sf_index_exists(&index, "/late", &is_dir));
     assert(sf_wal_close(&wal));
     assert(unlink(tmp) == 0);
     puts("p9 tests passed");

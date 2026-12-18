@@ -8,7 +8,9 @@
 #undef NDEBUG // checks have side effects: never compile them out
 #include <assert.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <inttypes.h>
@@ -989,6 +991,885 @@ static void test_three_node_chain(void)
         assert(unlink(wal[i]) == 0);
 }
 
+// Runs ./semfsd to completion with output discarded; its exit code, or -1.
+static int run_status(char **args)
+{
+    fflush(NULL); // or the child's freopen writes our buffer a second time
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (!pid) {
+        if (!freopen("/dev/null", "w", stdout) ||
+            !freopen("/dev/null", "w", stderr))
+            _exit(127);
+        alarm(30);
+        execv("./semfsd", args);
+        _exit(127);
+    }
+    int status = 0;
+    assert(waitpid(pid, &status, 0) == pid);
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+// Like spawn_peers, from a ready argument list; stderr to log when given.
+static pid_t spawn_args(char **args, const char *log)
+{
+    fflush(NULL);
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (!pid) {
+        if (log && !freopen(log, "w", stderr))
+            _exit(127);
+        alarm(300); // survives execv: an aborted test leaves no orphan daemon
+        execv("./semfsd", args);
+        _exit(127);
+    }
+    return pid;
+}
+
+static void temp_name(char *path, size_t size, const char *tag)
+{
+    snprintf(path, size, "/tmp/semfsd-%s-XXXXXX", tag);
+    int fd = mkstemp(path);
+    assert(fd >= 0 && close(fd) == 0 && unlink(path) == 0);
+}
+
+static void write_file(const char *path, const void *data, size_t len,
+                       mode_t mode)
+{
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, mode);
+    assert(fd >= 0 && write(fd, data, len) == (ssize_t)len && close(fd) == 0);
+    assert(chmod(path, mode) == 0);
+}
+
+static size_t read_file(const char *path, char *text, size_t size)
+{
+    FILE *file = fopen(path, "r");
+    assert(file);
+    size_t len = fread(text, 1, size - 1, file);
+    text[len] = 0;
+    fclose(file);
+    return len;
+}
+
+static int connect_tcp(uint16_t port)
+{
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in address;
+    memset(&address, 0, sizeof address);
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(UINT32_C(0x7f000001));
+    address.sin_port = htons(port);
+    assert(fd >= 0 && connect(fd, (const struct sockaddr *)&address,
+                              sizeof address) == 0);
+    return fd;
+}
+
+// Milliseconds until the daemon closes fd (EOF or reset), at most limit_ms.
+static unsigned ms_until_closed(int fd, unsigned limit_ms)
+{
+    uint64_t start = wb_monotonic_ns();
+    struct pollfd p = {fd, POLLIN, 0};
+    if (poll(&p, 1, (int)limit_ms) == 1) {
+        uint8_t byte;
+        assert(recv(fd, &byte, 1, 0) <= 0); // nothing is ever sent back
+    }
+    return (unsigned)((wb_monotonic_ns() - start) / 1000000u);
+}
+
+// Operator mistakes and broken environments: semfsd must refuse to start
+// (exit 2 for arguments, 1 for the environment) and never half-start.
+static void test_startup(void)
+{
+    char wal[48], sock[56], key[48], epoch[56], text[512];
+    temp_name(wal, sizeof wal, "st");
+    snprintf(sock, sizeof sock, "%s.sock", wal);
+    snprintf(epoch, sizeof epoch, "%s.epoch", wal);
+    temp_name(key, sizeof key, "stkey");
+    uint8_t secret[32];
+    memset(secret, 0x5a, sizeof secret);
+    write_file(key, secret, sizeof secret, 0600);
+    { // history, so the daemon is not a fresh node waiting for its peers
+        SfWal w;
+        static SfIndex idx;
+        assert(sf_wal_open(&w, wal, true, true) && sf_index_load(&idx, &w) &&
+               sf_index_write(&idx, &w, "/alive", 0, "yes", 3, NULL) &&
+               sf_wal_close(&w));
+    }
+    char *W = wal, *S = sock, *K = key;
+    char *bad[][24] = {
+        {"semfsd", NULL},
+        {"semfsd", "--wal", W, NULL},
+        {"semfsd", "--wal", W, "--socket", NULL},
+        {"semfsd", "--wal", W, "--socket", S, "--bogus", NULL},
+        {"semfsd", "--wal", W, "--socket", S, "--sync-port", "", NULL},
+        {"semfsd", "--wal", W, "--socket", S, "--sync-port", "0", NULL},
+        {"semfsd", "--wal", W, "--socket", S, "--sync-port", "65536", NULL},
+        {"semfsd", "--wal", W, "--socket", S, "--sync-port", "31x", NULL},
+        {"semfsd", "--wal", W, "--socket", S, "--sync-port", "99999999999",
+         NULL},
+        {"semfsd", "--wal", W, "--socket", S, "--sync-key", K, NULL},
+        {"semfsd", "--wal", W, "--socket", S, "--sync-port", "1", NULL},
+        {"semfsd", "--wal", W, "--socket", S, "--sync-port", "1",
+         "--sync-session", "1", "--sync-peer", "127.0.0.1", NULL},
+        {"semfsd", "--wal", W, "--socket", S, "--sync-port", "1",
+         "--sync-session", "1", "--sync-peer", ":2", NULL},
+        {"semfsd", "--wal", W, "--socket", S, "--sync-port", "1",
+         "--sync-session", "1", "--sync-peer", "[::1:2", NULL},
+        {"semfsd", "--wal", W, "--socket", S, "--sync-port", "1",
+         "--sync-session", "1", "--sync-peer", "127.0.0.1:123456", NULL},
+        {"semfsd", "--wal", W, "--socket", S, "--sync-port", "1",
+         "--sync-session", "1", "--sync-peer", "127.0.0.1:0", NULL},
+        {"semfsd", "--wal", W, "--socket", S, "--sync-port", "1",
+         "--sync-session", "0", NULL},
+        {"semfsd", "--wal", W, "--socket", S, "--sync-port", "1",
+         "--sync-session", "1", "--sync-peer", "127.0.0.1:2", NULL},
+        {"semfsd", "--wal", W, "--socket", S, "--sync-port", "1",
+         "--sync-session", "1", "--sync-peer", "127.0.0.1:2",
+         "--sync-peer-session", "1", NULL},
+        {"semfsd", "--wal", W, "--socket", S, "--sync-port", "1",
+         "--sync-session", "1", "--sync-peer", "127.0.0.1:2",
+         "--sync-peer-session", "0", NULL},
+        {"semfsd", "--wal", W, "--socket", S, "--sync-port", "1",
+         "--sync-session", "1", "--sync-peer", "127.0.0.1:2",
+         "--sync-peer-session", "2", "--sync-peer", "127.0.0.1:3",
+         "--sync-peer-session", "2", NULL},
+        {"semfsd", "--wal", W, "--socket", S, "--sync-port", "1",
+         "--sync-session", "1", "--sync-peer", "127.0.0.1:2",
+         "--sync-peer-session", "2", "--sync-peer", "[::1]:3",
+         "--sync-peer-session", "3", NULL},
+        {"semfsd", "--wal", W, "--members", "--socket", S, NULL},
+        {"semfsd", "--wal", W, "--members", "--retire", "5", NULL},
+        {"semfsd", "--wal", W, "--retire", "0", NULL},
+        {"semfsd", "--wal", W, "--retire", "x", NULL},
+    };
+    for (unsigned i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        if (run_status(bad[i]) != 2) {
+            fprintf(stderr, "startup case %u: expected exit 2\n", i);
+            assert(0);
+        }
+    }
+    char host[300] = "", *long_host[] = {"semfsd", "--wal", W, "--socket", S,
+                                         "--sync-port", "1", "--sync-session",
+                                         "1", "--sync-peer", host, NULL};
+    memset(host, 'h', 280);
+    memcpy(host + 280, ":2", 3);
+    assert(run_status(long_host) == 2);
+    char *help[] = {"semfsd", "--help", NULL};
+    assert(run_status(help) == 0);
+
+    // Peers: 8 accepted, a 9th address or session refused.
+    uint16_t own = free_port(), peer_ports[9];
+    static char peer_text[9][32], id_text[9][16], own_text[16];
+    snprintf(own_text, sizeof own_text, "%u", own);
+    char *eight[48] = {"semfsd", "--wal", W, "--socket", S, "--sync-port",
+                       own_text, "--sync-session", "100", "--sync-key", K};
+    unsigned n = 11;
+    for (unsigned i = 0; i < 9; i++) {
+        do
+            peer_ports[i] = free_port();
+        while (peer_ports[i] == own);
+        snprintf(peer_text[i], sizeof peer_text[i], "127.0.0.1:%u",
+                 peer_ports[i]);
+        snprintf(id_text[i], sizeof id_text[i], "%u", 101 + i);
+        eight[n++] = "--sync-peer";
+        eight[n++] = peer_text[i];
+        eight[n++] = "--sync-peer-session";
+        eight[n++] = id_text[i];
+    }
+    eight[n] = NULL;
+    assert(run_status(eight) == 2);
+    char *swapped[48];
+    memcpy(swapped, eight, sizeof swapped);
+    swapped[n - 4] = "--sync-peer-session"; // 8 addresses, 9 sessions
+    swapped[n - 3] = id_text[7];
+    swapped[n - 2] = "--sync-peer-session";
+    swapped[n - 1] = id_text[8];
+    swapped[n] = NULL;
+    assert(run_status(swapped) == 2);
+    eight[n - 4] = NULL;
+    pid_t pid = spawn_args(eight, NULL);
+    close(connect_retry(sock));
+    // One epoch line for us, one per peer, all fsynced before any packet.
+    assert(read_file(epoch, text, sizeof text) == 22 * 9);
+    assert(!memcmp(text, "0000000001 0000000000\n0000000101 0000000000\n", 44));
+
+    // The catch-up port: an authenticated hello within 2 s, one stream at a
+    // time, anything else closed at once. 9P keeps working throughout.
+    uint64_t opened = wb_monotonic_ns();
+    int idle = connect_tcp(own);
+    sleep_ms(100); // accepted first: the stream slot is now taken
+    int second = connect_tcp(own);
+    assert(ms_until_closed(second, 2000) < 500);
+    close(second);
+    (void)ms_until_closed(idle, 5000);
+    unsigned idle_ms = (unsigned)((wb_monotonic_ns() - opened) / 1000000u);
+    printf("catch-up hello timeout: %u ms\n", idle_ms);
+    assert(idle_ms >= 1950 && idle_ms < 3500);
+    close(idle);
+    uint8_t garbage[41] = {0, 39};
+    for (unsigned i = 2; i < sizeof garbage; i++)
+        garbage[i] = (uint8_t)(i * 29);
+    int forged = connect_tcp(own);
+    assert(send(forged, garbage, sizeof garbage, 0) == (ssize_t)sizeof garbage);
+    assert(ms_until_closed(forged, 2000) < 500);
+    close(forged);
+    int cut = connect_tcp(own);
+    assert(send(cut, garbage, 10, 0) == 10);
+    close(cut); // half a hello, then gone
+    int stray = socket(AF_INET, SOCK_DGRAM, 0); // not a configured peer
+    struct sockaddr_in to;
+    memset(&to, 0, sizeof to);
+    to.sin_family = AF_INET;
+    to.sin_addr.s_addr = htonl(UINT32_C(0x7f000001));
+    to.sin_port = htons(own);
+    assert(stray >= 0 && sendto(stray, garbage, sizeof garbage, 0,
+                                (const struct sockaddr *)&to,
+                                sizeof to) == (ssize_t)sizeof garbage);
+    close(stray);
+    assert(read_named(sock, "alive", "yes", 3));
+
+    // A second daemon on the same WAL fails on the lock, the running one
+    // keeps it. A taken UDP port fails the start.
+    char sock2[64];
+    snprintf(sock2, sizeof sock2, "%s2", sock);
+    char *same_wal[] = {"semfsd", "--wal", W, "--socket", sock2, NULL};
+    assert(run_status(same_wal) == 1);
+    assert(access(sock2, F_OK) != 0);
+    assert(read_named(sock, "alive", "yes", 3));
+    stop_daemon(pid);
+    assert(access(sock, F_OK) != 0);
+    char wal2[48];
+    temp_name(wal2, sizeof wal2, "st2");
+    char port_text[16], peer[32];
+    uint16_t port = free_port(); // own may still hold TIME_WAIT entries
+    snprintf(port_text, sizeof port_text, "%u", port);
+    snprintf(peer, sizeof peer, "127.0.0.1:%u", peer_ports[0]);
+    int taken = socket(AF_INET, SOCK_DGRAM, 0);
+    struct sockaddr_in address;
+    memset(&address, 0, sizeof address);
+    address.sin_family = AF_INET;
+    address.sin_port = htons(port);
+    assert(taken >= 0 &&
+           bind(taken, (const struct sockaddr *)&address, sizeof address) == 0);
+    char *busy[] = {"semfsd", "--wal", wal2, "--socket", sock2, "--sync-port",
+                    port_text, "--sync-session", "1", "--sync-peer", peer,
+                    "--sync-peer-session", "2", "--sync-key", K, NULL};
+    assert(run_status(busy) == 1);
+    assert(access(sock2, F_OK) != 0);
+    close(taken);
+    // TCP port taken: the daemon warns and syncs over UDP only.
+    taken = socket(AF_INET, SOCK_STREAM, 0);
+    assert(taken >= 0 &&
+           bind(taken, (const struct sockaddr *)&address, sizeof address) == 0 &&
+           listen(taken, 1) == 0);
+    pid = spawn_args(busy, "/dev/null");
+    close(connect_retry(sock2));
+    stop_daemon(pid);
+    close(taken);
+    char epoch2[64];
+    snprintf(epoch2, sizeof epoch2, "%s.epoch", wal2);
+    assert(unlink(epoch2) == 0 && unlink(wal2) == 0);
+
+    // The epoch file: missing key, short key, unusable or damaged file.
+    char *keyed[] = {"semfsd", "--wal", W, "--socket", S, "--sync-port",
+                     port_text, "--sync-session", "1", "--sync-peer", peer,
+                     "--sync-peer-session", "2", "--sync-key", K, NULL};
+    keyed[14] = "/nonexistent/semfsd.key";
+    assert(run_status(keyed) == 1);
+    keyed[14] = K;
+    write_file(key, secret, 16, 0600);
+    assert(run_status(keyed) == 1);
+    write_file(key, secret, sizeof secret, 0600);
+    const char *broken[] = {
+        "0000000001 0000000000\n0000000002 00000", // torn line
+        "4294967295 0000000000\n",                 // own epoch used up
+        "0000000001 0000000000\nxxxxxxxxxx 0000000001\n",
+    };
+    for (unsigned i = 0; i < 3; i++) {
+        write_file(epoch, broken[i], strlen(broken[i]), 0600);
+        assert(run_status(keyed) == 1);
+        assert(read_file(epoch, text, sizeof text) == strlen(broken[i]));
+    }
+    assert(unlink(epoch) == 0 && mkdir(epoch, 0700) == 0);
+    assert(run_status(keyed) == 1);
+    assert(rmdir(epoch) == 0);
+    // Old single-peer file: line 0 holds the peer epoch as second field.
+    // Peer lines: the highest epoch per session wins, unknown ones drop.
+    const char *legacy = "0000000005 0000000007\n";
+    write_file(epoch, legacy, strlen(legacy), 0600);
+    char *wifi[17];
+    memcpy(wifi, keyed, sizeof keyed);
+    wifi[15] = "--wifi";
+    wifi[16] = NULL;
+    pid = spawn_args(wifi, NULL);
+    close(connect_retry(sock));
+    stop_daemon(pid);
+    assert(read_file(epoch, text, sizeof text) == 44 &&
+           !strcmp(text, "0000000006 0000000000\n0000000002 0000000007\n"));
+    const char *lines = "0000000009 0000000000\n0000000002 0000000003\n"
+                        "0000000077 0000000050\n0000000002 0000000004\n";
+    write_file(epoch, lines, strlen(lines), 0600);
+    pid = spawn_args(keyed, NULL);
+    close(connect_retry(sock));
+    stop_daemon(pid);
+    assert(read_file(epoch, text, sizeof text) == 44 &&
+           !strcmp(text, "0000000010 0000000000\n0000000002 0000000004\n"));
+
+    // SIGTERM as soon as a client can connect still stops cleanly (exit 0,
+    // socket removed). It used to land before the handlers in ~4% of starts.
+    char *quick[] = {"semfsd", "--wal", W, "--socket", S, NULL};
+    for (unsigned i = 0; i < 100; i++) {
+        pid = spawn_args(quick, NULL);
+        int fd;
+        for (unsigned tries = 0; (fd = connect_once(sock)) < 0; tries++) {
+            assert(tries < 20000); // 0.2 ms steps: land just after listen()
+            nanosleep(&(struct timespec){0, 200000}, NULL);
+        }
+        close(fd);
+        stop_daemon(pid);
+        assert(access(sock, F_OK) != 0);
+    }
+
+    // A socket path that is a regular file is never replaced.
+    write_file(sock, "keep", 4, 0600);
+    char *plain[] = {"semfsd", "--wal", W, "--socket", S, NULL};
+    assert(run_status(plain) == 1);
+    assert(run_status(keyed) == 1); // also with sync sockets to close again
+    assert(read_file(sock, text, sizeof text) == 4 && !strcmp(text, "keep"));
+    char *members[] = {"semfsd", "--wal", "/nonexistent/semfsd.wal",
+                       "--members", NULL};
+    assert(run_status(members) == 1);
+    assert(unlink(sock) == 0 && unlink(epoch) == 0 && unlink(wal) == 0 &&
+           unlink(key) == 0);
+}
+
+// Network faults between two daemons, injected by a proxy in a child
+// process. UDP: a seeded generator drops, duplicates, corrupts or delays
+// each datagram (both directions, data and SACK alike). TCP catch-up from A
+// to B: stream n follows plan[n]; a connection the receiver refuses (its
+// one stream slot is busy) closes before the hello reply and does not count.
+enum { PLAN_HELLO, PLAN_PASS, PLAN_MILESTONE, PLAN_CUT, PLAN_STALL };
+enum { PROXY_PIPES = 4, MILESTONE_BYTES = 150000, CUT_BYTES = 60007 };
+
+typedef struct {
+    int in, out;      // in: from the connecting sender; out: to the receiver
+    int plan;
+    size_t forwarded, replied; // sender -> receiver, receiver -> sender
+    unsigned direction;
+    uint64_t started, stalled;
+    bool told;
+} ProxyPipe;
+
+typedef struct {
+    uint32_t dropped, duplicated, corrupted, delayed, passed, connections;
+} ProxyStats;
+
+static volatile sig_atomic_t proxy_stop;
+
+static void proxy_signal(int signal_number)
+{
+    (void)signal_number;
+    proxy_stop = 1;
+}
+
+static uint32_t proxy_rng = 0x5eed1234u;
+
+static uint32_t proxy_next(void)
+{
+    proxy_rng ^= proxy_rng << 13; // xorshift32: same faults on every run
+    proxy_rng ^= proxy_rng >> 17;
+    proxy_rng ^= proxy_rng << 5;
+    return proxy_rng;
+}
+
+static void set_address(struct sockaddr_in *address, uint16_t port)
+{
+    memset(address, 0, sizeof *address);
+    address->sin_family = AF_INET;
+    address->sin_addr.s_addr = htonl(UINT32_C(0x7f000001));
+    address->sin_port = htons(port);
+}
+
+static int proxy_udp(uint16_t port)
+{
+    struct sockaddr_in address;
+    set_address(&address, port);
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    assert(fd >= 0 &&
+           bind(fd, (const struct sockaddr *)&address, sizeof address) == 0);
+    assert(fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK) == 0);
+    return fd;
+}
+
+static void proxy_send(int fd, uint16_t port, const uint8_t *bytes,
+                       size_t len)
+{
+    struct sockaddr_in address;
+    set_address(&address, port);
+    (void)sendto(fd, bytes, len, 0, (const struct sockaddr *)&address,
+                 sizeof address);
+}
+
+// Moves what is readable from one side to the other; false at EOF/error.
+static bool proxy_copy(int from, int to, size_t limit, size_t *moved)
+{
+    static uint8_t chunk[16384];
+    if (limit > sizeof chunk)
+        limit = sizeof chunk;
+    if (!limit)
+        return true;
+    ssize_t got = recv(from, chunk, limit, 0); // nonblocking sockets
+    if (got < 0)
+        return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR;
+    if (got == 0)
+        return false;
+    for (ssize_t sent = 0; sent < got;) {
+        ssize_t n = send(to, chunk + sent, (size_t)(got - sent), 0);
+        struct pollfd room = {to, POLLOUT, 0};
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) &&
+            poll(&room, 1, 1000) == 1)
+            continue;
+        if (n <= 0)
+            return false;
+        sent += n;
+    }
+    if (moved)
+        *moved += (size_t)got;
+    return true;
+}
+
+static void proxy_close(ProxyPipe *pipe)
+{
+    close(pipe->in);
+    close(pipe->out);
+    pipe->in = pipe->out = -1;
+}
+
+static void proxy_report(int report, char event, uint32_t value)
+{
+    uint8_t message[5] = {(uint8_t)event};
+    memcpy(message + 1, &value, 4);
+    assert(write(report, message, sizeof message) == (ssize_t)sizeof message);
+}
+
+// face_b is B as A sees it, face_a is A as B sees it.
+static void proxy_run(uint16_t face_a, uint16_t face_b, uint16_t port_a,
+                      uint16_t port_b, const int *plan, unsigned plan_count,
+                      int report)
+{
+    signal(SIGPIPE, SIG_IGN);
+    signal(SIGTERM, proxy_signal);
+    alarm(120);
+    int udp[2] = {proxy_udp(face_b), proxy_udp(face_a)};
+    uint16_t udp_to[2] = {port_b, port_a};
+    int listener[2];
+    uint16_t tcp_to[2] = {port_b, port_a};
+    for (unsigned d = 0; d < 2; d++) {
+        listener[d] = bind_tcp(d ? face_a : face_b);
+        assert(listener[d] >= 0 && listen(listener[d], 4) == 0);
+        assert(fcntl(listener[d], F_SETFL,
+                     fcntl(listener[d], F_GETFL, 0) | O_NONBLOCK) == 0);
+    }
+    ProxyPipe pipes[PROXY_PIPES];
+    for (unsigned i = 0; i < PROXY_PIPES; i++)
+        pipes[i].in = pipes[i].out = -1;
+    ProxyStats stats;
+    memset(&stats, 0, sizeof stats);
+    uint8_t held[2][2048];
+    size_t held_len[2] = {0, 0};
+    uint64_t held_at[2] = {0, 0};
+    unsigned a_to_b = 0;
+    while (!proxy_stop) {
+        struct pollfd fds[4 + 2 * PROXY_PIPES];
+        nfds_t count = 0;
+        for (unsigned d = 0; d < 2; d++) {
+            fds[count++] = (struct pollfd){udp[d], POLLIN, 0};
+            fds[count++] = (struct pollfd){listener[d], POLLIN, 0};
+        }
+        for (unsigned i = 0; i < PROXY_PIPES; i++) {
+            if (pipes[i].in < 0)
+                continue;
+            fds[count++] = (struct pollfd){pipes[i].in, POLLIN, 0};
+            fds[count++] = (struct pollfd){pipes[i].out, POLLIN, 0};
+        }
+        (void)poll(fds, count, 2);
+        uint64_t now = wb_monotonic_ns();
+        for (unsigned d = 0; d < 2; d++) {
+            uint8_t packet[2048];
+            ssize_t got;
+            while ((got = recv(udp[d], packet, sizeof packet, 0)) > 0) {
+                int out = udp[1 - d];
+                uint32_t roll = proxy_next() % 100;
+                if (roll < 8) {
+                    stats.dropped++;
+                    continue;
+                }
+                if (roll < 13) {
+                    stats.duplicated++;
+                    proxy_send(out, udp_to[d], packet, (size_t)got);
+                } else if (roll < 18) {
+                    stats.corrupted++;
+                    packet[proxy_next() % (uint32_t)got] ^=
+                        (uint8_t)(1u << (proxy_next() % 8));
+                } else if (roll < 28 && !held_len[d]) {
+                    stats.delayed++; // goes out behind the next datagram
+                    memcpy(held[d], packet, (size_t)got);
+                    held_len[d] = (size_t)got;
+                    held_at[d] = now;
+                    continue;
+                }
+                stats.passed++;
+                proxy_send(out, udp_to[d], packet, (size_t)got);
+                if (held_len[d]) {
+                    proxy_send(out, udp_to[d], held[d], held_len[d]);
+                    held_len[d] = 0;
+                }
+            }
+            if (held_len[d] && now - held_at[d] > 20000000u) {
+                proxy_send(udp[1 - d], udp_to[d], held[d], held_len[d]);
+                held_len[d] = 0;
+            }
+            int in = accept(listener[d], NULL, NULL);
+            if (in < 0)
+                continue;
+            int out = socket(AF_INET, SOCK_STREAM, 0);
+            struct sockaddr_in address;
+            set_address(&address, tcp_to[d]);
+            ProxyPipe *pipe = NULL;
+            for (unsigned i = 0; !pipe && i < PROXY_PIPES; i++)
+                if (pipes[i].in < 0)
+                    pipe = &pipes[i];
+            if (!pipe || out < 0 ||
+                connect(out, (const struct sockaddr *)&address,
+                        sizeof address) != 0) {
+                close(in); // receiver down: the sender retries later
+                if (out >= 0)
+                    close(out);
+                continue;
+            }
+            assert(fcntl(in, F_SETFL, fcntl(in, F_GETFL, 0) | O_NONBLOCK) == 0 &&
+                   fcntl(out, F_SETFL, fcntl(out, F_GETFL, 0) | O_NONBLOCK) ==
+                       0);
+            *pipe = (ProxyPipe){in, out, PLAN_HELLO, 0, 0, d, now, 0, false};
+        }
+        for (unsigned i = 0; i < PROXY_PIPES; i++) {
+            ProxyPipe *p = &pipes[i];
+            if (p->in < 0)
+                continue;
+            if (p->plan == PLAN_HELLO && p->replied >= 41) { // accepted
+                stats.connections++;
+                unsigned index = p->direction ? plan_count : a_to_b++;
+                p->plan = index < plan_count ? plan[index] : PLAN_PASS;
+                p->started = now;
+                if (p->plan == PLAN_STALL)
+                    p->stalled = now;
+            }
+            size_t limit = SIZE_MAX;
+            if (p->plan == PLAN_HELLO || p->plan == PLAN_STALL) {
+                limit = p->forwarded < 41 ? 41 - p->forwarded : 0;
+            } else if (p->plan == PLAN_MILESTONE) { // ~1 MB/s, so it is caught midway
+                size_t budget = 16384 + (size_t)((now - p->started) / 1000u);
+                limit = budget > p->forwarded ? budget - p->forwarded : 0;
+            } else if (p->plan == PLAN_CUT) {
+                limit = CUT_BYTES - p->forwarded;
+            }
+            bool ok = proxy_copy(p->in, p->out, limit, &p->forwarded) &&
+                      proxy_copy(p->out, p->in, SIZE_MAX, &p->replied);
+            if (p->plan == PLAN_MILESTONE && !p->told &&
+                p->forwarded >= MILESTONE_BYTES) { // still throttled after
+                proxy_report(report, 'M', (uint32_t)p->forwarded);
+                p->told = true;
+            }
+            if (ok && p->plan == PLAN_CUT && p->forwarded == CUT_BYTES) {
+                proxy_report(report, 'C', (uint32_t)p->forwarded);
+                ok = false; // mid-frame: both sides see the stream break
+            }
+            if (!ok && p->plan == PLAN_STALL)
+                proxy_report(report, 'S',
+                             (uint32_t)((now - p->stalled) / 1000000u));
+            if (!ok)
+                proxy_close(p);
+        }
+    }
+    uint8_t message[1 + sizeof stats] = {'Z'};
+    memcpy(message + 1, &stats, sizeof stats);
+    assert(write(report, message, sizeof message) == (ssize_t)sizeof message);
+    _exit(0);
+}
+
+static uint32_t proxy_event(int report, char expected, unsigned limit_ms)
+{
+    struct pollfd p = {report, POLLIN, 0};
+    assert(poll(&p, 1, (int)limit_ms) == 1);
+    uint8_t message[5];
+    assert(read(report, message, sizeof message) == (ssize_t)sizeof message);
+    if (message[0] != (uint8_t)expected) {
+        fprintf(stderr, "proxy event %c, expected %c\n", message[0], expected);
+        assert(0);
+    }
+    uint32_t value;
+    memcpy(&value, message + 1, 4);
+    return value;
+}
+
+static void seed_records(const char *path, unsigned count, uint32_t *origin)
+{
+    SfWal wal;
+    static SfIndex index;
+    assert(sf_wal_open(&wal, path, true, true) && sf_index_load(&index, &wal) &&
+           sf_index_ensure_self(&index, &wal));
+    *origin = index.self;
+    static uint8_t value[60000];
+    char key[16];
+    for (unsigned i = 0; i < count; i++) { // commit: no fsync per record
+        // Mostly small records; every 997th spans several fragments, and
+        // one is near the 64 KiB file limit (61 fragments).
+        size_t len = i == count / 2 ? sizeof value : i % 997 ? 200 : 3000;
+        int n = snprintf(key, sizeof key, "p/n%u", i % 50);
+        memset(value, (int)(i & 0xff), len);
+        assert(sf_index_commit(&index, &wal, SF_WAL_PUT, (const uint8_t *)key,
+                               (size_t)n, value, len, NULL));
+    }
+    assert(sf_index_write(&index, &wal, "/done", 0, "Y", 1, NULL)); // syncs
+    assert(sf_wal_close(&wal));
+}
+
+static void expect_same(const char *wal_a, const char *wal_b,
+                        const uint32_t *origins, unsigned origin_count,
+                        const char *const *keys, unsigned key_count)
+{
+    static SfIndex ia, ib;
+    SfWal wa, wb;
+    assert(sf_wal_open(&wa, wal_a, false, false) &&
+           sf_wal_open(&wb, wal_b, false, false));
+    assert(sf_index_load(&ia, &wa) && sf_index_load(&ib, &wb));
+    for (unsigned i = 0; i < origin_count; i++)
+        assert(sf_index_vv(&ia, origins[i]) == sf_index_vv(&ib, origins[i]));
+    for (unsigned i = 0; i < key_count; i++) {
+        const uint8_t *va = NULL, *vb = NULL;
+        size_t la = 0, lb = 0;
+        assert(sf_index_lookup(&ia, keys[i], &va, &la) &&
+               sf_index_lookup(&ib, keys[i], &vb, &lb) && la == lb &&
+               !memcmp(va, vb, la));
+    }
+    assert(ia.entry_count == ib.entry_count);
+    assert(sf_wal_close(&wa) && sf_wal_close(&wb));
+}
+
+// A catch-up of 8000 records over a lossy, reordering, corrupting UDP path
+// while the TCP stream is killed with its receiver, cut mid-frame, killed
+// with its sender (SIGTERM), and with SEMFS_TEST_SLOW=1 also blackholed
+// until the 5 s timeout. Both nodes must end with identical state, and the
+// nonce epochs must survive both restarts.
+static void test_faults(const char *key_path)
+{
+    char wal_a[48], wal_b[48], sock_a[56], sock_b[56], epoch[64], text[128];
+    temp_name(wal_a, sizeof wal_a, "fa");
+    temp_name(wal_b, sizeof wal_b, "fb");
+    snprintf(sock_a, sizeof sock_a, "%s.sock", wal_a);
+    snprintf(sock_b, sizeof sock_b, "%s.sock", wal_b);
+    uint32_t origins[2] = {0, 0};
+    seed_records(wal_a, 8000, &origins[0]);
+    uint16_t ports[4];
+    for (unsigned i = 0; i < 4; i++) {
+        bool fresh;
+        do {
+            ports[i] = free_port();
+            fresh = true;
+            for (unsigned j = 0; j < i; j++)
+                fresh = fresh && ports[j] != ports[i];
+        } while (!fresh);
+    }
+    uint16_t port_a = ports[0], port_b = ports[1], face_a = ports[2],
+             face_b = ports[3];
+    bool slow = getenv("SEMFS_TEST_SLOW") != NULL;
+    int plan[4] = {PLAN_MILESTONE, PLAN_CUT, PLAN_MILESTONE,
+                   slow ? PLAN_STALL : PLAN_PASS};
+    int report[2];
+    assert(pipe(report) == 0);
+    fflush(NULL);
+    pid_t proxy = fork();
+    assert(proxy >= 0);
+    if (!proxy) {
+        close(report[0]);
+        proxy_run(face_a, face_b, port_a, port_b, plan, 4, report[1]);
+    }
+    close(report[1]);
+    sync_key = key_path;
+    pid_t pid_b = spawn_daemon(wal_b, sock_b, port_b, face_a, 602, 601);
+    close(connect_retry(sock_b));
+    pid_t pid_a = spawn_daemon(wal_a, sock_a, port_a, face_b, 601, 602);
+    uint64_t start = wb_monotonic_ns();
+
+    proxy_event(report[0], 'M', 10000); // receiver dies mid-stream
+    assert(kill(pid_b, SIGKILL) == 0 && waitpid(pid_b, NULL, 0) == pid_b);
+    pid_b = spawn_daemon(wal_b, sock_b, port_b, face_a, 602, 601);
+    proxy_event(report[0], 'C', 10000);
+    proxy_event(report[0], 'M', 10000); // sender stopped mid-stream
+    stop_daemon(pid_a);
+    pid_a = spawn_daemon(wal_a, sock_a, port_a, face_b, 601, 602);
+    if (slow) {
+        uint32_t ms = proxy_event(report[0], 'S', 15000);
+        printf("blackholed catch-up stream closed after %" PRIu32 " ms\n", ms);
+        assert(ms >= 4500 && ms < 8000);
+    }
+    assert(wait_named(sock_b, "done", "Y"));
+    write_named(sock_b, "done", "B"); // back to A over the lossy path
+    assert(wait_named(sock_a, "done", "B"));
+    printf("catch-up of 8000 records through faults: %.2f s\n",
+           (double)(wb_monotonic_ns() - start) / 1e9);
+    stop_daemon(pid_a);
+    stop_daemon(pid_b);
+    sync_key = NULL;
+    assert(kill(proxy, SIGTERM) == 0 && waitpid(proxy, NULL, 0) == proxy);
+    uint8_t message[1 + sizeof(ProxyStats)];
+    assert(read(report[0], message, sizeof message) == (ssize_t)sizeof message &&
+           message[0] == 'Z');
+    close(report[0]);
+    ProxyStats stats;
+    memcpy(&stats, message + 1, sizeof stats);
+    printf("proxy: %" PRIu32 " datagrams passed, %" PRIu32 " dropped, %" PRIu32
+           " duplicated, %" PRIu32 " corrupted, %" PRIu32 " reordered; %" PRIu32
+           " TCP streams\n",
+           stats.passed, stats.dropped, stats.duplicated, stats.corrupted,
+           stats.delayed, stats.connections);
+    assert(stats.dropped && stats.duplicated && stats.corrupted &&
+           stats.delayed && stats.connections >= 4);
+
+    {
+        SfWal w;
+        static SfIndex idx;
+        assert(sf_wal_open(&w, wal_b, false, false) && sf_index_load(&idx, &w));
+        origins[1] = idx.self;
+        assert(sf_index_vv(&idx, origins[0]) == 8001);
+        assert(sf_wal_close(&w));
+    }
+    static char names[50][8];
+    const char *keys[51];
+    for (unsigned i = 0; i < 50; i++) {
+        snprintf(names[i], sizeof names[i], "/n%u", i);
+        keys[i] = names[i];
+    }
+    keys[50] = "/done";
+    expect_same(wal_a, wal_b, origins, 2, keys, 51);
+    // Two runs each: own epoch 2, and each saw the other's second epoch.
+    const char *expect[2] = {"0000000002 0000000000\n0000000602 0000000002\n",
+                             "0000000002 0000000000\n0000000601 0000000002\n"};
+    const char *wals[2] = {wal_a, wal_b};
+    for (unsigned i = 0; i < 2; i++) {
+        snprintf(epoch, sizeof epoch, "%s.epoch", wals[i]);
+        assert(read_file(epoch, text, sizeof text) == 44 &&
+               !strcmp(text, expect[i]));
+        assert(unlink(epoch) == 0 && unlink(wals[i]) == 0);
+    }
+}
+
+static unsigned count_lines(const char *path, const char *needle)
+{
+    char line[256];
+    unsigned count = 0;
+    FILE *file = fopen(path, "r");
+    assert(file);
+    while (fgets(line, sizeof line, file))
+        count += strstr(line, needle) != NULL;
+    fclose(file);
+    return count;
+}
+
+// A node started with the wrong key gets nothing (every packet and the TCP
+// hello fail verification) until it restarts with the right one. Then: two
+// nodes whose data together exceed the index (4096 live entries). The
+// receiver rejects the first record that does not fit, logs it once, and
+// that link stops there (fail-closed). Neither daemon crashes and both
+// WALs still replay.
+static void test_capacity(const char *key_path)
+{
+    char wal[2][48], sock[2][56], log[2][56];
+    uint32_t origin[2];
+    unsigned files[2] = {2500, 2000};
+    uint16_t port[2] = {free_port(), 0};
+    do
+        port[1] = free_port();
+    while (port[1] == port[0]);
+    for (unsigned i = 0; i < 2; i++) {
+        temp_name(wal[i], sizeof wal[i], i ? "cpb" : "cpa");
+        snprintf(sock[i], sizeof sock[i], "%s.sock", wal[i]);
+        snprintf(log[i], sizeof log[i], "%s.log", wal[i]);
+        SfWal w;
+        static SfIndex idx;
+        assert(sf_wal_open(&w, wal[i], true, true) && sf_index_load(&idx, &w) &&
+               sf_index_ensure_self(&idx, &w));
+        origin[i] = idx.self;
+        char key[16];
+        for (unsigned f = 0; f < files[i]; f++) {
+            int n = snprintf(key, sizeof key, "p/%c%u", i ? 'b' : 'a', f);
+            assert(sf_index_commit(&idx, &w, SF_WAL_PUT, (const uint8_t *)key,
+                                   (size_t)n, (const uint8_t *)"12345678", 8,
+                                   NULL));
+        }
+        assert(sf_wal_close(&w));
+    }
+    char wrong_key[48];
+    temp_name(wrong_key, sizeof wrong_key, "cpkey");
+    uint8_t other[32];
+    memset(other, 0x33, sizeof other);
+    write_file(wrong_key, other, sizeof other, 0600);
+    pid_t pid[2];
+    static char text[2][4][16];
+    char *args[2][16];
+    for (unsigned i = 0; i < 2; i++) {
+        snprintf(text[i][0], 16, "%u", port[i]);
+        snprintf(text[i][1], 16, "127.0.0.1:%u", port[1 - i]);
+        snprintf(text[i][2], 16, "%u", 701 + i);
+        snprintf(text[i][3], 16, "%u", 702 - i);
+        char *list[] = {"semfsd", "--wal", wal[i], "--socket", sock[i],
+                        "--sync-port", text[i][0], "--sync-peer", text[i][1],
+                        "--sync-session", text[i][2], "--sync-peer-session",
+                        text[i][3], "--sync-key", i ? wrong_key
+                                                    : (char *)key_path,
+                        NULL};
+        memcpy(args[i], list, sizeof list);
+        pid[i] = spawn_args(args[i], log[i]);
+    }
+    close(connect_retry(sock[1]));
+    sleep_ms(500); // with the same key the first records take ~10 ms
+    assert(!read_named(sock[1], "a0", "12345678", 8));
+    assert(!read_named(sock[0], "b0", "12345678", 8));
+    stop_daemon(pid[1]);
+    args[1][14] = (char *)key_path;
+    pid[1] = spawn_args(args[1], log[1]);
+    assert(wait_named(sock[1], "a0", "12345678"));
+    assert(wait_named(sock[0], "b0", "12345678"));
+    for (unsigned i = 0; i < 2; i++) { // until both links hit the limit
+        unsigned tries = 0;
+        while (!count_lines(log[i], "rejected record") && tries++ < 1000)
+            sleep_ms(10);
+    }
+    sleep_ms(500); // the stalled links keep retrying meanwhile
+    for (unsigned i = 0; i < 2; i++)
+        stop_daemon(pid[i]);
+    assert(unlink(wrong_key) == 0);
+    for (unsigned i = 0; i < 2; i++) {
+        SfWal w;
+        static SfIndex idx;
+        assert(sf_wal_open(&w, wal[i], false, false) && sf_index_load(&idx, &w));
+        uint64_t own = sf_index_vv(&idx, origin[i]);
+        uint64_t got = sf_index_vv(&idx, origin[1 - i]);
+        assert(own == files[i] && got < files[1 - i]);
+        assert(idx.entry_count <= SF_INDEX_MAX_ENTRIES);
+        printf("node %c full: %u live entries, %" PRIu64 " of the peer's %u "
+               "records merged\n",
+               'a' + i, (unsigned)idx.entry_count, got, files[1 - i]);
+        assert(sf_wal_close(&w));
+        // The stalled link retries every 20 ms; it is logged once.
+        assert(count_lines(log[i], "rejected record") == 1);
+        char epoch[64];
+        snprintf(epoch, sizeof epoch, "%s.epoch", wal[i]);
+        assert(unlink(epoch) == 0 && unlink(log[i]) == 0 &&
+               unlink(wal[i]) == 0);
+    }
+}
+
 int main(int argc, char **argv)
 {
     const char *chrono_path = argc > 1 ? argv[1] : "../chrono/chrono";
@@ -1112,6 +1993,17 @@ int main(int argc, char **argv)
     test_conflict_converges();
     test_three_node_chain();
     test_catch_up();
+    test_startup();
+    char key_path[] = "/tmp/semfsd-fkey-XXXXXX";
+    int key_fd = mkstemp(key_path); // 0600
+    uint8_t key[32];
+    for (unsigned i = 0; i < sizeof key; i++)
+        key[i] = (uint8_t)(i * 71 + 3);
+    assert(key_fd >= 0 && write(key_fd, key, sizeof key) == (ssize_t)sizeof key &&
+           close(key_fd) == 0);
+    test_faults(key_path);
+    test_capacity(key_path);
+    assert(unlink(key_path) == 0);
     puts("daemon tests passed");
     return 0;
 }

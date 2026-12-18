@@ -166,6 +166,33 @@ int main(void)
     assert(sf_auth_open(&b, fresh, fresh_len, fresh, sizeof fresh, &plain_len,
                         &advanced) &&
            plain_len == 5 && !memcmp(fresh, "again", 5));
+    // A restarted receiver reads the peer epoch back from WAL.epoch but not
+    // the window: packets of the peer's current epoch recorded before the
+    // restart open once more (old epochs stay rejected).
+    SfAuth tx, rx;
+    assert(sf_auth_init(&tx, psk, sizeof psk, 1, 2, 7, 0));
+    assert(sf_auth_init(&rx, psk, sizeof psk, 2, 1, 1, 0));
+    uint8_t taped[64];
+    size_t taped_len = 0;
+    assert(sf_auth_seal(&tx, (const uint8_t *)"t", 1, taped, sizeof taped,
+                        &taped_len));
+    assert(sf_auth_open(&rx, taped, taped_len, plain, sizeof plain,
+                        &plain_len, &advanced) && advanced);
+    assert(!sf_auth_open(&rx, taped, taped_len, plain, sizeof plain,
+                         &plain_len, &advanced));
+    SfAuth restarted;
+    assert(sf_auth_init(&restarted, psk, sizeof psk, 2, 1, 2, 7));
+    assert(sf_auth_open(&restarted, taped, taped_len, plain, sizeof plain,
+                        &plain_len, &advanced) && !advanced);
+    assert(!sf_auth_open(&restarted, taped, taped_len, plain, sizeof plain,
+                         &plain_len, &advanced));
+    assert(sf_auth_init(&restarted, psk, sizeof psk, 2, 1, 2, 8));
+    assert(!sf_auth_open(&restarted, taped, taped_len, plain, sizeof plain,
+                         &plain_len, &advanced));
+    // The nonce counter never wraps: the last value is refused, not reused.
+    tx.counter = UINT64_MAX;
+    assert(!sf_auth_seal(&tx, (const uint8_t *)"t", 1, taped, sizeof taped,
+                         &taped_len));
     puts("auth tests passed");
     return 0;
 }

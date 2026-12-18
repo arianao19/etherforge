@@ -10,6 +10,7 @@
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -268,6 +269,174 @@ static void create_remove(void)
     assert(exchange(frame_end(pos), SF_P9_RREMOVE, 9) == 7);
 }
 
+static void version_msize(uint32_t msize, uint32_t expected)
+{
+    size_t pos = frame_begin(SF_P9_TVERSION, SF_P9_NOTAG);
+    w32(&pos, msize);
+    wstr(&pos, "9P2000");
+    if (!expected) {
+        assert(exchange(frame_end(pos), SF_P9_RERROR, SF_P9_NOTAG) > 7);
+        return;
+    }
+    assert(exchange(frame_end(pos), SF_P9_RVERSION, SF_P9_NOTAG) == 19);
+    assert(get32(response + 7) == expected);
+}
+
+static void attach_fid(uint32_t fid)
+{
+    size_t pos = frame_begin(SF_P9_TATTACH, 1);
+    w32(&pos, fid);
+    w32(&pos, SF_P9_NOFID);
+    wstr(&pos, "semfs");
+    wstr(&pos, "");
+    assert(exchange(frame_end(pos), SF_P9_RATTACH, 1) == 20);
+}
+
+static bool clone_fid(uint32_t fid, uint32_t newfid)
+{
+    size_t pos = frame_begin(SF_P9_TWALK, 2);
+    w32(&pos, fid);
+    w32(&pos, newfid);
+    w16(&pos, 0);
+    send_all(request, frame_end(pos));
+    assert(recv_exact(response, 7) == 7);
+    size_t len = get32(response);
+    assert(len >= 7 && recv_exact(response + 7, len - 7) == len - 7);
+    return response[4] == SF_P9_RWALK && len == 9;
+}
+
+static size_t read_request(uint32_t fid, uint32_t count)
+{
+    size_t pos = frame_begin(SF_P9_TREAD, 4);
+    w32(&pos, fid);
+    w64(&pos, 0);
+    w32(&pos, count);
+    return frame_end(pos);
+}
+
+static uint8_t pattern(size_t i)
+{
+    return (uint8_t)(i * 7u + i / 251u);
+}
+
+// What real clients do at the edges: a fifth client while four are served,
+// more fids than the table holds, msize far above or below the limits,
+// a 60 KB reply larger than the socket buffer, a client that leaves before
+// reading its reply, and pipelined requests.
+static void test_limits(const char *sock_path)
+{
+    int slots[4];
+    for (unsigned i = 0; i < 4; i++) {
+        client_fd = slots[i] = connect_server(sock_path);
+        send_version(false);
+    }
+    // The fifth connects (listen backlog) but is not served until one leaves.
+    int fifth = client_fd = connect_server(sock_path);
+    size_t pos = frame_begin(SF_P9_TVERSION, SF_P9_NOTAG);
+    w32(&pos, 8192);
+    wstr(&pos, "9P2000");
+    send_all(request, frame_end(pos));
+    struct pollfd wait = {fifth, POLLIN, 0};
+    assert(poll(&wait, 1, 300) == 0);
+    close(slots[0]);
+    assert(poll(&wait, 1, 3000) == 1);
+    assert(recv_exact(response, 19) == 19 && response[4] == SF_P9_RVERSION);
+    for (unsigned i = 1; i < 4; i++)
+        close(slots[i]);
+
+    // 32 fids per session: the 33rd fails until one is clunked.
+    attach_fid(1);
+    for (uint32_t fid = 2; fid <= SF_P9_MAX_FIDS; fid++)
+        assert(clone_fid(1, fid));
+    assert(!clone_fid(1, SF_P9_MAX_FIDS + 1));
+    pos = frame_begin(SF_P9_TCLUNK, 3);
+    w32(&pos, 2);
+    assert(exchange(frame_end(pos), SF_P9_RCLUNK, 3) == 7);
+    assert(clone_fid(1, SF_P9_MAX_FIDS + 1));
+
+    // msize is capped at 65536; below 256 the session is refused.
+    version_msize(1000000, SF_P9_MAX_MSG);
+    version_msize(255, 0);
+    version_msize(SF_P9_MAX_MSG, SF_P9_MAX_MSG);
+    attach_fid(1);
+    pos = frame_begin(SF_P9_TCREATE, 5);
+    w32(&pos, 1);
+    wstr(&pos, "big");
+    w32(&pos, 0644);
+    request[pos++] = 2; // ORDWR
+    assert(exchange(frame_end(pos), SF_P9_RCREATE, 5) == 24);
+    const size_t big = 60000;
+    pos = frame_begin(SF_P9_TWRITE, 6);
+    w32(&pos, 1);
+    w64(&pos, 0);
+    w32(&pos, (uint32_t)big);
+    for (size_t i = 0; i < big; i++)
+        request[pos++] = pattern(i);
+    assert(exchange(frame_end(pos), SF_P9_RWRITE, 6) == 11 &&
+           get32(response + 7) == big);
+    // The reply outgrows the socket buffer while nobody reads: the daemon
+    // keeps the rest queued and serves other clients meanwhile.
+    send_all(request, read_request(1, 65000));
+    nanosleep(&(struct timespec){0, 100000000}, NULL);
+    int other = connect_server(sock_path);
+    int reader = client_fd;
+    client_fd = other;
+    send_version(false);
+    close(other);
+    client_fd = reader;
+    assert(recv_exact(response, 11) == 11 && response[4] == SF_P9_RREAD &&
+           get32(response) == 11 + big && get32(response + 7) == big);
+    assert(recv_exact(response + 11, big) == big);
+    for (size_t i = 0; i < big; i++)
+        assert(response[11 + i] == pattern(i));
+    // Gone before reading the reply: the send fails, the slot is freed.
+    send_all(request, read_request(1, 65000));
+    close(client_fd);
+
+    // msize 256 caps every reply, and a larger request ends the session.
+    client_fd = connect_server(sock_path);
+    version_msize(256, 256);
+    attach_fid(1);
+    pos = frame_begin(SF_P9_TWALK, 7);
+    w32(&pos, 1);
+    w32(&pos, 2);
+    w16(&pos, 1);
+    wstr(&pos, "big");
+    assert(exchange(frame_end(pos), SF_P9_RWALK, 7) == 22);
+    pos = frame_begin(SF_P9_TOPEN, 8);
+    w32(&pos, 2);
+    request[pos++] = 0;
+    assert(exchange(frame_end(pos), SF_P9_ROPEN, 8) == 24);
+    assert(exchange(read_request(2, 8192), SF_P9_RREAD, 4) == 256);
+    assert(get32(response + 7) == 256 - 11);
+    for (size_t i = 0; i < 256 - 11; i++)
+        assert(response[11 + i] == pattern(i));
+    pos = frame_begin(SF_P9_TWRITE, 9);
+    w32(&pos, 2);
+    w64(&pos, 0);
+    w32(&pos, 280);
+    pos += 280;
+    send_all(request, frame_end(pos));
+    expect_closed(client_fd);
+    close(client_fd);
+
+    // Two requests in one write (kernel clients keep several in flight).
+    client_fd = connect_server(sock_path);
+    send_version(false);
+    uint8_t both[18];
+    for (unsigned i = 0; i < 2; i++) {
+        pos = frame_begin(SF_P9_TFLUSH, (uint16_t)(21 + i));
+        w16(&pos, 1);
+        memcpy(both + 9 * i, request, frame_end(pos));
+    }
+    send_all(both, sizeof both);
+    for (unsigned i = 0; i < 2; i++) {
+        assert(recv_exact(response, 7) == 7 && get32(response) == 7);
+        assert(response[4] == SF_P9_RFLUSH && get16(response + 5) == 21 + i);
+    }
+    close(client_fd);
+}
+
 int main(void)
 {
     char wal_path[] = "/tmp/semfs-p9sock-XXXXXX";
@@ -293,6 +462,9 @@ int main(void)
     memset(long_path, 'a', sizeof long_path - 1);
     long_path[sizeof long_path - 1] = 0;
     assert(sf_p9_listen(long_path) < 0);
+    // Missing directory (bind fails) or a file where a directory should be.
+    assert(sf_p9_listen("/nonexistent-semfs-dir/p9.sock") < 0);
+    assert(sf_p9_listen("/etc/hosts/p9.sock") < 0);
     // A path that is not a socket is never replaced.
     fd = open(sock_path, O_WRONLY | O_CREAT | O_EXCL, 0600);
     assert(fd >= 0 && close(fd) == 0);
@@ -343,6 +515,8 @@ int main(void)
     uint8_t partial[9] = {20, 0, 0, 0, SF_P9_TVERSION, 0, 0, 0, 0};
     send_all(partial, sizeof partial);
     close(client_fd);
+
+    test_limits(sock_path);
 
     // The daemon outlived every bad client; it still answers.
     client_fd = connect_server(sock_path);

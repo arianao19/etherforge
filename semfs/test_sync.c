@@ -36,6 +36,14 @@ static bool collect(void *ctx, const uint8_t *payload, size_t len)
     return true;
 }
 
+static bool refuse(void *ctx, const uint8_t *payload, size_t len)
+{
+    (void)ctx;
+    (void)payload;
+    (void)len;
+    return false; // a transport that cannot take the payload
+}
+
 static SfWal dest; // shared with the packed-payload helper below
 static SfIndex dest_index;
 static struct {
@@ -553,6 +561,43 @@ int main(void)
                             f[5].len, &seq) == SF_SYNC_INCOMPLETE);
     assert(sf_sync_rx_apply(&sync_rx, &dest, &dest_index, f[6].bytes,
                             f[6].len, &seq) == SF_SYNC_OK);
+    assert(dest.next_seq == 16);
+
+    // Bad arguments and malformed frames are refused; nothing is merged.
+    size_t rec_len = 0;
+    uint8_t frame[SF_SYNC_HEADER + SF_SYNC_CHUNK];
+    size_t frame_len = 0;
+    assert(sf_wal_read(&source, 1, record, sizeof record, &rec_len));
+    assert(!sf_sync_pack_fragment(0, record, rec_len, 0, frame, sizeof frame,
+                                  &frame_len));
+    assert(!sf_sync_pack_fragment(1, record, SF_WAL_HEADER - 1, 0, frame,
+                                  sizeof frame, &frame_len));
+    assert(!sf_sync_pack_fragment(2, record, rec_len, 0, frame, sizeof frame,
+                                  &frame_len)); // seq is not the record's
+    assert(!sf_sync_pack_fragment(1, record, rec_len, 1, frame, sizeof frame,
+                                  &frame_len)); // past the last fragment
+    assert(!sf_sync_pack_fragment(1, record, rec_len, 0, frame, SF_SYNC_HEADER,
+                                  &frame_len)); // no room for the chunk
+    assert(!sf_sync_send_record(0, record, rec_len, collect, &second_inbox));
+    assert(!sf_sync_send_record(1, record, rec_len, refuse, NULL));
+    assert(!sf_sync_send_wal(&source, 0, collect, &second_inbox, &through));
+    assert(!sf_sync_send_wal(&source, 1, refuse, NULL, &through));
+    assert(!sf_sync_encode_resend(7, control, SF_SYNC_RESEND_LEN - 1,
+                                  &control_len));
+    assert(!sf_sync_encode_resend(0, control, sizeof control, &control_len));
+    assert(sf_sync_encode_resend(7, control, sizeof control, &control_len));
+    memset(control + 3, 0, 8);
+    assert(!sf_sync_decode_resend(control, control_len, &requested));
+    assert(sf_sync_rx_apply(NULL, &dest, &dest_index, frame, 1, &seq) ==
+           SF_SYNC_INVALID);
+    // A frame claiming one fragment more than total_len needs carries bytes
+    // where the record has none.
+    assert(sf_sync_pack_fragment(1, record, rec_len, 0, frame, sizeof frame,
+                                 &frame_len));
+    frame[17] = 1; // frag_index 1
+    frame[19] = 2; // frag_count 2
+    assert(sf_sync_rx_apply(&sync_rx, &dest, &dest_index, frame, frame_len,
+                            &seq) == SF_SYNC_INVALID);
     assert(dest.next_seq == 16);
 
     assert(sf_wal_close(&source));
