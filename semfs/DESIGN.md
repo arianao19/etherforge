@@ -19,7 +19,7 @@
 | Local WAL | Append-only operation log, CRC, monotonic order, replay and tail repair | Done: `wal.c` |
 | Graph/index | Mapping of nodes, virtual paths, edges, and versions from WAL replay | Done: `index.c` |
 | Sync engine | WAL records to N peers over `wirebus`, version vectors, offline resume | Done: `sync.c`, `semfsd.c` |
-| Mount/local API | 9P, FUSE, NFS loopback | 9P over `AF_UNIX` (`semfsd`) and FUSE3 (`semfs_fuse`) done; NFS not implemented |
+| Mount/local API | 9P, FUSE, NFS loopback | 9P over `AF_UNIX` (`semfsd`), FUSE3 (`semfs_fuse`) and NFSv3 over loopback TCP (`semfsd --nfs-port`) done |
 | Blob store | Large file contents outside the WAL, referenced by nodes | Not implemented: values live in the WAL, up to `SF_WAL_VALUE_MAX` |
 
 ## Prototype WAL format
@@ -114,6 +114,36 @@ Prototype limits: one session per `SfP9Session`, no xattr/lock/symlink yet.
 
 `p9_server.h`/`p9_server.c` provide `sf_p9_listen`: a listening `AF_UNIX`/`SOCK_STREAM` socket that is owner-only (`0600`) from the start (created under `umask 077`, so there is no window before a `chmod`). Any socket at the path is replaced, including one a running daemon still listens on; any other file is left alone and the call fails. `semfsd` does the framing: fixed `SF_P9_MAX_MSG` buffers per client slot, nonblocking partial reads and writes, `EINTR` handling. A frame `< 7` bytes or larger than `SF_P9_MAX_MSG`/`msize` closes the connection; EOF on a frame boundary closes it cleanly. Each connection gets a new 9P session, and a failed client never stops the others.
 
+## NFSv3 loopback server
+
+`nfs.h`/`nfs.c` answer ONC RPC (RFC 5531) calls for NFSv3 (RFC 1813), MOUNT v3 and portmap v2 over the same `SfWal` + `SfIndex` as 9P, through the same index operations. Like `p9.c` it is a pure function from one call buffer to one reply buffer: fixed buffers, no heap, no system calls besides those inside the index and WAL. `semfsd --nfs-port PORT` adds the transport: a TCP listener on `127.0.0.1:PORT` with RPC record marking (fragments are joined, up to `SF_NFS_MAX_CALL` bytes per call; a larger record closes the connection), up to `SF_NFS_CLIENTS` (4) connections, and a UDP socket on the same port that answers portmap calls only. One daemon, one writer: NFS and 9P clients see one state.
+
+Procedures:
+
+- MOUNT v3: `NULL`, `MNT` (any existing directory; flavors `AUTH_SYS`, `AUTH_NONE`), `UMNT`, `UMNTALL` (no mount list is kept), `EXPORT` (`/` to everyone), `DUMP` (empty).
+- portmap v2: `NULL`, `GETPORT` (this port for NFS v3, MOUNT v3 and portmap v2 over TCP; 0 otherwise), `DUMP`; `SET`/`UNSET` return false. It lets clients without port options (Windows, OpenBSD, NetBSD) mount when `semfsd` itself listens on port 111.
+- NFSv3: `NULL`, `GETATTR`, `SETATTR` (size through `sf_index_truncate`; mode, uid, gid and times accepted and not stored, as in FUSE; the `ctime` guard is checked), `LOOKUP` (`.` and `..` included), `ACCESS`, `READ`, `WRITE`, `CREATE` (`UNCHECKED`, `GUARDED`, `EXCLUSIVE`), `MKDIR`, `REMOVE`, `RMDIR`, `RENAME`, `READDIR`, `READDIRPLUS`, `FSSTAT`, `FSINFO`, `PATHCONF`, `COMMIT`. `READLINK`, `SYMLINK`, `MKNOD` and `LINK` return `NFS3ERR_NOTSUPP`.
+- RPC: version other than 2 gets `RPC_MISMATCH`; credentials must be `AUTH_NONE` with an empty body or a well-formed `AUTH_SYS` (at most 16 gids, name at most 255 bytes), the verifier `AUTH_NONE`; others get `AUTH_BADCRED`/`AUTH_BADVERF`. Unknown programs, versions and procedures get `PROG_UNAVAIL`, `PROG_MISMATCH` and `PROC_UNAVAIL`. Every procedure decodes all of its arguments before it changes anything: a short, overlong or trailing-byte call, an opaque past its bound, a boolean other than 0 or 1, an unknown enum, or a `WRITE` whose count differs from its data gets `GARBAGE_ARGS`. A message that is not a call, or too short to hold the call header, closes the connection.
+
+File handles. A handle is derived from the path only: version byte, FNV-1a 64 of the path (the 9P qid path, also used as `fileid`), path length, then the path itself. A path longer than 53 bytes keeps its last 53 bytes; the server finds it by scanning the live keys for the one path or directory prefix with that length, hash and tail, and two distinct matches fail closed as `NFS3ERR_STALE`. A malformed handle, a hash that does not match the stored path, or a NUL inside it gets `NFS3ERR_BADHANDLE`; a path that no longer exists gets `NFS3ERR_STALE`. Handles need no stored state, so they survive restarts, compaction and replication: every node gives the same handle for the same path. The cost is that semfs has no inode numbers: a handle names a path, not an object. After a rename the old handle is stale and the new name has a new handle; a file deleted and created again at the same path gets the old handle back.
+
+Durability. `WRITE` goes through `sf_index_write`, which appends and `fsync`s (`F_FULLFSYNC` on Darwin) before it returns, so every reply says `FILE_SYNC` whatever `stable_how` asked, and a failed `fsync` fails the `WRITE`. An `UNSTABLE` write is not left in the page cache: a record a peer may already have received must never be lost locally, or its dot would be reused after a crash. `COMMIT` `fsync`s again and fails with `NFS3ERR_IO` if that fails. The write verifier is made from the start time and PID, new on every start, so a client holding unstable data from an earlier run would resend it. This is the 9P guarantee: a successful reply means the record is on disk.
+
+Times. semfs stores no times. `mtime`, `ctime` and `atime` carry the highest Lamport stamp of the entry and everything under it, live or deleted (`sf_index_stamp`): seconds `stamp / 10^9`, nanoseconds the rest. The seconds stay at the epoch, as in the 9P view, and the value changes with every change of a file, or of anything inside a directory, on this node or synced from another, which is what NFS clients compare to decide whether their caches are still good. `time_delta` is 1 ns. `EXCLUSIVE` create verifiers are kept in memory (`SF_NFS_EXCL_SLOTS`), not in the times: a retried create after a restart gets `NFS3ERR_EXIST`.
+
+`READDIR` cookies. Entries are listed in order of a 63-bit hash of their name, and the cookie of an entry is that hash (`.` and `..` are 1 and 2). A cookie therefore names a place in the listing that does not move when other entries are added or removed: across calls, an entry that was neither added nor removed is returned exactly once. The cookie verifier is always 0 and never checked; no cookie goes stale. A reply never ends between two entries with the same hash. `count` and `maxcount` bound the whole result; `dircount` is not used.
+
+Errors and limits. `RENAME` of a non-empty directory returns `NFS3ERR_XDEV`, so `mv` copies and deletes (as with FUSE). A node that has not caught up with its peers (frozen) returns `NFS3ERR_ROFS` to writes; a full index returns `NFS3ERR_NOSPC`. `rtmax`/`wtmax` are 64 KiB, `maxfilesize` is `SF_WAL_VALUE_MAX`, names are at most 255 bytes, paths at most 1023. `FSSTAT` reports index capacity: value bytes and slots.
+
+Security. The listener binds `127.0.0.1` only; there is no option for another address. `AUTH_SYS` credentials are parsed and ignored: every caller may read and write everything, as the owner. Any local user who can connect to the port has that access, unlike the 9P socket, which is mode `0600`; on a machine shared with other users, leave `--nfs-port` off.
+
+Differences from 9P that clients see:
+
+- Close-to-open consistency: an NFS client revalidates attributes on `open` and flushes its writes on `close`, but between those it may serve reads, attributes, names and directory listings from its cache for up to its attribute cache timeout (`acregmax`/`acdirmax`, often 60 s). A change made through 9P or on another node can take that long to show on an open file or a cached directory; `actimeo=0` (or `noac`) turns this off at some cost. 9P has no client cache.
+- A handle is a path: an open file that is renamed or deleted on the server returns `ESTALE` to the process holding it, where a local filesystem would keep the old file. Clients that hide deletes of open files by renaming them (`.nfsXXXX`) see the same.
+- Owner, group and modes are fixed (`0644`/`0755`, the daemon's uid/gid); `chmod`, `chown`, `touch -t` succeed and change nothing.
+- No hard links, symlinks, device nodes or locks (mount with local locking).
+
 ## NFS / FUSE fallback
 
 `fallback.h`/`fallback.c` are a neutral adapter holding `SfMount`, with `lookup`, `info`, `read`, `list`, and `write` on `SfIndex`/`SfWal`. NFS/FUSE adapters call this interface instead of writing the WAL format. `test_mount.c` tests info/read/list/write and WAL persistence after reopen; it needs no FUSE headers, so it runs on every platform.
@@ -130,7 +160,7 @@ Clients by platform:
 
 - 9P: `semfsd` serves `sf_p9_handle` on a local `AF_UNIX` socket. Linux v9fs mounts it (`trans=unix`); `sh test_9p_mount.sh` is the manual mount test and passes on Raspberry Pi OS (kernel 6.12). plan9port `9p` should work but is not tested. Kernel clients that need TCP (for example macOS `mount_9p`) are not supported.
 - FUSE: `semfs_fuse` on macOS (macFUSE), FreeBSD (`fusefs.ko`) and Linux (`libfuse3`).
-- NFS: not implemented. A read-only loopback server on top of `SfMount` is a possible next step for clients with neither 9P nor FUSE.
+- NFS: `semfsd --nfs-port` serves NFSv3 on `127.0.0.1` for the NFS clients built into macOS, Linux, the BSDs and Windows Pro/Enterprise (see [NFSv3 loopback server](#nfsv3-loopback-server)). `sh test_nfs_mount.sh` mounts two synced nodes with the OS client and passes on macOS 27; the other clients are not tested.
 - Windows/mobile: no native client. On Windows, `semfsd` and a userspace 9P client can run under WSL2 or Cygwin; mobile is not supported.
 
 ## WAL sync over `wirebus`
@@ -269,7 +299,7 @@ Implementation order:
 1. Local API (`index.h`, `fallback.h`): done.
 2. 9P2000 server (`p9.c` + `semfsd`): done, tested end to end by `test_daemon.c` and `test_p9_server.c` with their own clients. Linux v9fs (`trans=unix`) passes `test_9p_mount.sh`; plan9port is not tested; TCP is not implemented.
 3. FUSE adapter (`semfs_fuse`): done; the kernel mount test passes on macOS (macFUSE), FreeBSD 15.1 (fusefs) and Linux (fuse3).
-4. NFS loopback: not implemented.
+4. NFS loopback (`nfs.c` + `semfsd --nfs-port`): done, tested end to end by `test_nfs_daemon.c`; the macOS kernel client passes `test_nfs_mount.sh`.
 5. Windows/mobile: no native client.
 
 The mount layer only translates filesystem operations into the core API and never writes the WAL format directly. A write from a mount goes to the WAL first, then the index is updated, then the sync engine sends the delta.
@@ -281,16 +311,20 @@ The mount layer only translates filesystem operations into the core API and neve
 - `index.h`, `index.c`: WAL replay into a fixed-arena path/tag/edge index.
 - `p9.h`, `p9.c`: 9P2000 message handler on top of WAL + index.
 - `p9_server.h`, `p9_server.c`: `sf_p9_listen`, the owner-only `AF_UNIX` listening socket.
+- `nfs.h`, `nfs.c`: NFSv3, MOUNT v3 and portmap v2 call handler (ONC RPC, XDR) on top of WAL + index.
 - `fallback.h`, `fallback.c`: neutral `SfMount` adapter (`lookup`, `info`, `read`, `list`, `write`) for NFS/FUSE.
 - `semfs_fuse.c`: high-level FUSE3 adapter on top of `SfMount` (build uses `pkg-config fuse3`).
 - `sync.h`, `sync.c`: WAL record fragmentation and reassembly in the `wirebus` v2 payload, plus the duplicate/gap guard.
-- `semfsd.c`: daemon and CLI for WAL + index + AF_UNIX 9P + wirebus sync.
+- `semfsd.c`: daemon and CLI for WAL + index + AF_UNIX 9P + loopback NFS + wirebus sync.
 - `auth.c` / `auth.h`: SHA-256, HMAC-SHA256, ChaCha20, and sync packet seal/open.
 - `test_auth.c`: official crypto vectors, tamper, wrong key, reflection, epoch replay, in-epoch replay window, per-link and per-channel key isolation, in-place open.
 - `test_wal.c`: replay, re-append, torn tail (including a torn record followed by zeros), damaged CRC, locks, v1/v2 records, the read window after truncate and reopen, and a failed append (file size limit) that leaves no bytes behind.
 - `test_index.c`: index reconstruction, tombstones, directory listing, tags, edges/backlinks, duplicate seq, create/remove/rename, and churn past the slot limit.
 - `test_p9.c`: the 9P protocol (version, attach, walk, open, create, read, write, stat, wstat, remove, clunk, error) and the fallback adapter.
 - `test_p9_server.c`: runs the real `semfsd` and tests its socket: `0600` mode, refusal to replace a non-socket, split frames, disconnect, short/oversized frames, create/remove, and WAL persistence after shutdown.
+- `test_nfs.c`: every NFSv3, MOUNT and portmap procedure through `sf_nfs_handle` with hand-encoded calls, error and limit cases, write durability with a failing `fsync`, `READDIR` paging while entries change, then a deterministic fuzz loop over truncated and changed calls.
+- `test_nfs_daemon.c`: a real `semfsd --nfs-port` over TCP and UDP: NFS write read over 9P and back, fragmented and pipelined records, handles and a new write verifier after restart, hostile records, bad ports.
+- `test_nfs_mount.sh`: manual; two synced nodes, each mounted with the OS's NFS client.
 - `test_mount.c`: `SfMount` info/read/list/write and WAL persistence after reopen.
 - `test_sync.c`: large-record fragmentation, idempotent replay, gap/resend, out-of-order fragments, invalid magic, and cross-node transfer over the `wirebus` transport.
 - `test_daemon.c`: end-to-end test of two `semfsd` instances: several concurrent 9P sessions on node A; 9P write on A → `wirebus` sync → 9P read on B; write back on B → sync back → 9P read on A; graceful shutdown; WAL persistence after restart. It also runs `chrono run --wal` on node A, syncs the `p/chrono/<start_seconds>-<pid>` record to node B, reads the event over 9P on B, then checks the WAL/index after stop. This pair uses `--sync-key` (encrypted) and checks the contents of `WAL.epoch`; a key with mode `0644` is rejected. With and without a key, a peer restarts with another, shorter WAL (over TCP with a key) and then with the same WAL; the other node must hold all of its log and later writes, each dot once. A node restored from an older copy of its WAL must refuse local writes.
@@ -301,4 +335,4 @@ The mount layer only translates filesystem operations into the core API and neve
 
 - All WAL, index, 9P, socket listener, `wirebus` sync, end-to-end daemon, and `SfMount`/mount view tests pass on Mac, Pi, and FreeBSD with sanitizers.
 - `semfs_fuse` passes the manual kernel mount test on macOS, FreeBSD and Linux; `semfsd` passes the Linux v9fs mount test.
-- Next stage: optional `.graph/` projection, mount tests in CI, a TCP transport for other 9P clients, a userspace NFS adapter.
+- Next stage: optional `.graph/` projection, mount tests in CI, a TCP transport for other 9P clients, NFS client tests on Linux, the BSDs and Windows.

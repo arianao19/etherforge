@@ -1050,6 +1050,26 @@ bool sf_index_exists(const SfIndex *index, const char *path, bool *is_dir)
     return true;
 }
 
+uint64_t sf_index_stamp(const SfIndex *index, const char *path)
+{
+    size_t len = path ? strlen(path) : 0;
+    if (!index || !valid_path((const uint8_t *)path, len))
+        return 0;
+    uint64_t stamp = 0;
+    for (uint32_t i = 0; i < index->entry_count; i++) {
+        const SfIndexSlot *slot = &index->slots[i];
+        const uint8_t *key = slot_key(index, slot);
+        size_t key_path = slot->key_len ? slot->key_len - 1 : 0;
+        if (!key_path || (key[0] != 'p' && key[0] != 'd') ||
+            slot->lamport <= stamp)
+            continue;
+        if (len == 1 || (key_path >= len && !memcmp(key + 1, path, len) &&
+                         (key_path == len || key[1 + len] == '/')))
+            stamp = slot->lamport;
+    }
+    return stamp;
+}
+
 static bool same_name(const SfIndexEntry *entry, const uint8_t *name,
                       size_t len)
 {

@@ -14,6 +14,8 @@
 /semfs/test_gc
 /semfs/test_index
 /semfs/test_mount
+/semfs/test_nfs
+/semfs/test_nfs_daemon
 /semfs/test_p9
 /semfs/test_p9_server
 /semfs/test_sync

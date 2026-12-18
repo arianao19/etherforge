@@ -1,0 +1,111 @@
+#!/bin/sh
+# Manual kernel mount check through semfsd's NFSv3 server and the OS's own
+# NFS client (macOS mount_nfs, Linux mount -t nfs, FreeBSD mount_nfs).
+# Two synced nodes, each mounted; a write on one must show on the other.
+# Not part of `make test`: mounting depends on host setup (Linux and FreeBSD
+# need root). Changes no system config.
+set -eu
+cd "$(dirname "$0")"
+make semfsd chrono >/dev/null
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/semfs-nfs.XXXXXX")
+a=$tmp/a
+b=$tmp/b
+mkdir "$a" "$b"
+pid_a=
+pid_b=
+cleanup() {
+    set +e
+    umount "$a" 2>/dev/null
+    umount "$b" 2>/dev/null
+    test -n "$pid_a" && kill "$pid_a" && wait "$pid_a"
+    test -n "$pid_b" && kill "$pid_b" && wait "$pid_b"
+    rm -rf "$tmp"
+}
+trap cleanup EXIT INT TERM
+
+# Unused local ports (TCP for NFS, UDP for sync): any high number is fine,
+# derived from the PID so parallel runs do not collide.
+base=$((20000 + $$ % 20000))
+nfs_a=$base
+nfs_b=$((base + 1))
+sync_a=$((base + 2))
+sync_b=$((base + 3))
+head -c 32 /dev/urandom > "$tmp/key"
+chmod 600 "$tmp/key"
+
+# Node A has history; node B starts empty and catches up from A.
+../chrono/chrono run --wal "$tmp/wal.a" -- /bin/sh -c 'exit 0' >/dev/null
+./semfsd --wal "$tmp/wal.a" --socket "$tmp/a.sock" --nfs-port "$nfs_a" \
+    --sync-port "$sync_a" --sync-session 1 --sync-key "$tmp/key" \
+    --sync-peer "127.0.0.1:$sync_b" --sync-peer-session 2 &
+pid_a=$!
+./semfsd --wal "$tmp/wal.b" --socket "$tmp/b.sock" --nfs-port "$nfs_b" \
+    --sync-port "$sync_b" --sync-session 2 --sync-key "$tmp/key" \
+    --sync-peer "127.0.0.1:$sync_a" --sync-peer-session 1 &
+pid_b=$!
+
+mount_node() { # port dir
+    tries=0
+    until
+        case $(uname) in
+        Darwin) mount_nfs -o vers=3,tcp,port="$1",mountport="$1",locallocks,actimeo=0 \
+                    127.0.0.1:/ "$2" ;;
+        Linux) mount -t nfs -o vers=3,proto=tcp,port="$1",mountport="$1",mountproto=tcp,mountvers=3,nolock,actimeo=0 \
+                    127.0.0.1:/ "$2" ;;
+        FreeBSD) mount_nfs -o nfsv3,tcp,port="$1",mountport="$1",nolockd,actimeo=0 \
+                    127.0.0.1:/ "$2" ;;
+        *) echo "no mount command for $(uname)" >&2; exit 1 ;;
+        esac
+    do
+        tries=$((tries + 1))
+        test "$tries" -lt 20 || { echo "mount on port $1 failed" >&2; exit 1; }
+        sleep 0.2
+    done
+}
+mount_node "$nfs_a" "$a"
+mount_node "$nfs_b" "$b"
+
+# The same checks as test_fuse_mount.sh, on node A.
+test "$(ls "$a/chrono" | wc -l | tr -d ' ')" -eq 1
+file=$(find "$a/chrono" -type f | head -n 1)
+grep -q "kind=START" "$file"
+test "$(wc -l < "$file" | tr -d ' ')" -eq 3
+printf 'hello' > "$file"
+printf ' world' >> "$file"
+test "$(cat "$file")" = "hello world"
+printf 'X' | dd of="$file" bs=1 seek=1 conv=notrunc 2>/dev/null
+test "$(cat "$file")" = "hXllo world"
+: > "$file"
+test ! -s "$file"
+mkdir "$a/notes"
+echo draft > "$a/notes/a.txt"
+mv "$a/notes/a.txt" "$a/notes/b.txt"
+test "$(cat "$a/notes/b.txt")" = "draft"
+test ! -e "$a/notes/a.txt"
+# A non-empty directory moves by copy and delete (the server says EXDEV).
+mv "$a/notes" "$a/moved"
+test "$(cat "$a/moved/b.txt")" = "draft"
+test ! -e "$a/notes"
+if rmdir "$a/moved" 2>/dev/null; then echo "rmdir of non-empty dir succeeded" >&2; exit 1; fi
+rm "$a/moved/b.txt"
+rmdir "$a/moved"
+test ! -e "$a/moved"
+
+# Written through A's mount, read through B's.
+echo "from node a" > "$a/synced.txt"
+tries=0
+until test "$(cat "$b/synced.txt" 2>/dev/null)" = "from node a"; do
+    tries=$((tries + 1))
+    test "$tries" -lt 100 || { echo "write did not reach node b" >&2; exit 1; }
+    sleep 0.1
+done
+# And back: B's change shows on A.
+echo "from node b" >> "$b/synced.txt"
+tries=0
+until test "$(cat "$a/synced.txt" 2>/dev/null)" = "from node a
+from node b"; do
+    tries=$((tries + 1))
+    test "$tries" -lt 100 || { echo "write did not reach node a" >&2; exit 1; }
+    sleep 0.1
+done
+echo "nfs mount test passed"

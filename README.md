@@ -115,6 +115,7 @@ You need a C99 or newer compiler and `make` (GNU or BSD). The default is `-std=c
 | `make clean` | Remove build output |
 | `make -C semfs semfs_fuse` | Build the FUSE adapter (needs fuse3) |
 | `sh semfs/test_fuse_mount.sh` | Real kernel FUSE mount test (manual, does not change system configuration) |
+| `sh semfs/test_nfs_mount.sh` | Two synced `semfsd` nodes, each mounted with the OS's own NFSv3 client (macOS, Linux, FreeBSD); the FUSE checks on one mount, then a write on each mount read through the other (manual; Linux and FreeBSD need root for `mount`) |
 | `sh semfs/test_9p_mount.sh` | Linux v9fs mount of `semfsd` (manual, needs `sudo` for `mount`) |
 | `sh semfs/test_crash.sh [CYCLES] [SEED]` | Linux v9fs: a writer creates, rewrites, appends, renames and deletes files while `semfsd` is SIGKILLed at random, and every third restart runs `--compact` first (killed part way every sixth); after each restart the tree must match a reference built from the operations that returned success (manual, needs `sudo`) |
 | `make -C semfs test_powerloss` | Power-cut check: `write` reports each flushed write, `check` verifies them after the machine's power was cut and it rebooted (manual; see the comment in `test_powerloss.c`) |
@@ -141,6 +142,8 @@ Test coverage:
 | `test_p9`, `test_p9_server` | `msize` limits, directory listing in whole entries, `OTRUNC`, `create`/`remove`/`wstat`; `test_p9_server` drives the socket of a real `semfsd` (split and oversized frames, disconnects, `0600` mode) |
 | `test_auth` | SHA-256 vectors, HMAC RFC 4231, ChaCha20 RFC 8439, tampering, wrong key, reflection, epoch replay, replay within an epoch (window of 64), key isolation between links, TCP and UDP channel keys kept apart |
 | `test_daemon` | End to end over encrypted UDP: 2 nodes, IPv6 when available, convergence of concurrent writes, peer paused for 1.5 seconds, 3-node chain A-B-C (two-way relay), `--retire` via CLI then synced to other nodes, loose key rejected, `chrono` rejected while the WAL is held, catch-up of 3000 records over TCP and again with TCP blocked (`wirebus` only, same final state) |
+| `test_nfs` | Every NFSv3, MOUNT and portmap procedure driven with hand-encoded RPC calls: RPC and credential errors, forged, stale and long-path handles, names of every XDR pad length, create modes, write durability (a failing fsync fails `WRITE` and `COMMIT`), read and write limits, guarded `SETATTR`, rename and remove errors, `READDIR` paging at every reply size with entries added and removed between pages; then 500,000 truncated, extended and byte-changed calls (deterministic seed) that must never crash |
+| `test_nfs_daemon` | A real `semfsd --nfs-port`: RPC over TCP, a write over NFS read back over 9P and the reverse, a call split into two fragments sent together with a second call, handles valid and a new write verifier after restart, hostile records close only their connection, bad or busy ports refused |
 | `test_mount`, `test_fuse_mount.sh`, `test_9p_mount.sh` | Mount adapter, real FUSE mount, real Linux 9P mount |
 | `test_fuzz` | Every parser that reads peer or client bytes (`wirebus` frames, SACK and parity, sealed packets, WAL records and whole WAL files, sync fragments and packed payloads, 9P requests), fed mutated valid input and well-formed input with hostile fields. Checks: outputs in bounds, no forged or replayed packet opens, a parsed record has no trailing bytes, the merged WAL replays to the same version vector. Standard library only; deterministic per seed: `./test_fuzz ITERATIONS SEED`, best run under the sanitizers above |
 | `test_frame`, `test_transport` | Datagram format, jitter buffer, SACK, parity; fallback clock (Snow Leopard/`gettimeofday` path), sequence exhaustion and stream restart |
@@ -250,6 +253,20 @@ sudo mount -t 9p -o trans=unix,version=9p2000,dfltuid=$(id -u),dfltgid=$(id -g) 
 
 plan9port should also work (`9p -a unix!/tmp/semfs.sock ls /`), but is untested.
 
+### Access via NFS
+
+`semfsd --nfs-port PORT` also serves NFSv3 over TCP on `127.0.0.1:PORT`, so the NFS client built into the OS can mount the tree without extra drivers. It is off unless the option is given and never listens on another address. MOUNT v3 and portmap v2 answer on the same port; portmap also answers over UDP there. Up to 4 NFS connections at once. Mount commands (`20490` is an example port):
+
+| OS | Command | Notes |
+|---|---|---|
+| macOS | `mount_nfs -o vers=3,tcp,port=20490,mountport=20490,locallocks 127.0.0.1:/ ~/semfs` | No `sudo` needed for a mount point you own. Tested |
+| Linux | `sudo mount -t nfs -o vers=3,proto=tcp,port=20490,mountport=20490,mountproto=tcp,mountvers=3,nolock 127.0.0.1:/ /mnt` | Needs root. Not tested |
+| FreeBSD | `sudo mount_nfs -o nfsv3,tcp,port=20490,mountport=20490,nolockd 127.0.0.1:/ /mnt` | Needs root. Not tested |
+| OpenBSD, NetBSD | run `semfsd --nfs-port 111` as root, then `mount_nfs -T -3 127.0.0.1:/ /mnt` | These clients always ask the portmapper on port 111 for the MOUNT port. Not tested |
+| Windows Pro/Enterprise ("Client for NFS") | run `semfsd --nfs-port 111`, then `mount -o anon,nolock,mtype=hard \\127.0.0.1\! Z:` | The client has no port option and always asks the portmapper on port 111; Windows lets any user bind it. Not tested |
+
+With `port` and `mountport` given, macOS, Linux and FreeBSD never contact a portmapper. Locking must stay local (`locallocks`, `nolock`, `nolockd`): there is no NLM server. Every file is mode `0644`, every directory `0755`, both owned by the user running `semfsd`. The client's credentials are ignored: anyone who can connect to the loopback port can read and write the whole tree. `sh semfs/test_nfs_mount.sh` mounts two synced nodes and runs the FUSE test's file operations. The differences from 9P (handles that end at a rename, client caches) are in [semfs/DESIGN.md](semfs/DESIGN.md#nfsv3-loopback-server).
+
 ### chrono: process tracer
 
 ```sh
@@ -334,6 +351,7 @@ Static memory per process is roughly `SF_INDEX_VALUE_BYTES + SF_INDEX_KEY_BYTES 
 - TCP catch-up (only with `--sync-key`) listens on the sync port number. A connection must send an authenticated hello within 2 seconds and is closed at the first frame that fails verification. Its keys come from a separate derivation (channel `b`), so TCP and UDP never share a (key, nonce) pair. One stream is served at a time and extra connections are closed at once, so a connection flood can only push catch-up back to `wirebus`; it cannot reach the merge code. After a receiver restart, a recorded hello from the peer's current epoch is accepted once more and holds that peer's `wirebus` records for up to 5 s.
 - The cryptography in `semfs/auth.c` passes the FIPS 180-4, RFC 4231 and RFC 8439 vectors but has no third-party audit. For sensitive data, run it over WireGuard anyway. Report vulnerabilities as described in [SECURITY.md](SECURITY.md).
 - The 9P socket has mode `0600`, so only its owner can connect. The daemon will not overwrite a socket path that is not a socket.
+- The NFS port (`--nfs-port`, off by default) listens on `127.0.0.1` only, but any local user can connect to it, and NFS `AUTH_SYS` credentials are not checked: whoever connects can read and write the whole tree. Leave it off on a machine shared with other users. `semfs/test_nfs` fuzzes its RPC decoder (`./test_nfs ROUNDS`).
 - All network and protocol input is checked for length and range; unknown or corrupt messages are rejected (fail-closed). `semfs/test_fuzz` covers every such parser; for a long session under ASan/UBSan, run `./test_fuzz 2000000 SEED`.
 - No command in this repo changes system configuration or the firewall, or installs packages.
 
@@ -352,7 +370,7 @@ etherforge/
 ├── docs/WALKTHROUGH.md  guided tour of the code
 ├── docs/architecture.svg  the diagram above
 ├── wirebus/             UDP transport v2 + probe + mesh.sh
-├── semfs/               WAL, index, 9P, sync, semfsd, semfs_fuse
+├── semfs/               WAL, index, 9P, NFS, sync, semfsd, semfs_fuse
 │   ├── wal.[ch]         SFW1 format, lock, read cursor, truncate
 │   ├── index.[ch]       index arena, compaction, commit/write/truncate/create/remove/rename
 │   ├── test_converge.c  N-node property test against an oracle (make stress)
@@ -361,11 +379,12 @@ etherforge/
 │   ├── auth.[ch]        SHA-256, HMAC, ChaCha20, sync packet sealing
 │   ├── p9.[ch]          9P2000 handler
 │   ├── p9_server.[ch]   owner-only AF_UNIX listening socket
+│   ├── nfs.[ch]         NFSv3, MOUNT and portmap handler (ONC RPC)
 │   ├── sync.[ch]        fragments, resend, peer record merge
 │   ├── fallback.[ch]    mount API (SfMount) for FUSE
 │   ├── semfsd.c         daemon
 │   ├── semfs_fuse.c     FUSE3 adapter
-│   └── test_*.c, test_fuse_mount.sh, test_9p_mount.sh
+│   └── test_*.c, test_fuse_mount.sh, test_9p_mount.sh, test_nfs_mount.sh
 └── chrono/              tracer + WAL bridge
 ```
 

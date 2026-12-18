@@ -126,6 +126,9 @@ bool sf_index_rename(SfIndex *index, SfWal *wal, const char *from,
 bool sf_index_lookup(const SfIndex *index, const char *path,
                      const uint8_t **value, size_t *value_len);
 bool sf_index_exists(const SfIndex *index, const char *path, bool *is_dir);
+// Highest Lamport stamp on path and everything below it, live or deleted: it
+// moves whenever that entry or its subtree changes (NFS mtime). 0 if none.
+uint64_t sf_index_stamp(const SfIndex *index, const char *path);
 bool sf_index_list(const SfIndex *index, const char *dir,
                    SfIndexEntry *entries, size_t capacity, size_t *count);
 bool sf_index_tags(const SfIndex *index, const char *path,

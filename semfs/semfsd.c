@@ -2,6 +2,7 @@
 #define _XOPEN_SOURCE 700 // glibc < 2.12 shows pread/mkstemp only with XSI
 #include "auth.h"
 #include "index.h"
+#include "nfs.h"
 #include "p9_server.h"
 #include "p9.h"
 #include "sync.h"
@@ -34,6 +35,9 @@
 #ifndef SF_DAEMON_CLIENTS
 #define SF_DAEMON_CLIENTS 4
 #endif
+#ifndef SF_NFS_CLIENTS
+#define SF_NFS_CLIENTS 4
+#endif
 
 typedef struct {
     struct sockaddr_storage addr;
@@ -50,6 +54,7 @@ typedef struct {
     unsigned peer_count, peer_session_count;
     bool wifi;
     const char *key_path;
+    int nfs_port;      // 0: no NFS listener
     bool members;      // admin: list writers and exit
     bool compact;      // admin: drop data of overwritten writes
     uint32_t retire;   // admin: retire this writer and exit
@@ -63,6 +68,18 @@ typedef struct {
     uint8_t response[SF_P9_MAX_MSG];
     size_t request_len, request_expected, response_len, response_sent;
 } DaemonClient;
+
+// One NFS connection: RPC record marking (RFC 5531 section 11) around
+// sf_nfs_handle; fragments are joined into call.
+typedef struct {
+    int fd;
+    bool used, last;
+    uint8_t mark[4];
+    size_t mark_len, call_len, reply_len, reply_sent;
+    uint32_t frag_left;
+    uint8_t call[SF_NFS_MAX_CALL];
+    uint8_t reply[4 + SF_NFS_MAX_REPLY];
+} NfsClient;
 
 // One replication link: the peer's log is replayed in order over it.
 typedef struct {
@@ -145,6 +162,9 @@ typedef struct {
     Bulk bulk_out, bulk_in;
     uint64_t run;    // random per start, in heartbeats: peers see a restart
     bool self_behind; // peers hold writes of our origin that our WAL lacks
+    int nfs_fd, nfs_udp; // nfs_udp: portmap only
+    SfNfs nfs;
+    NfsClient nfs_clients[SF_NFS_CLIENTS];
 } Daemon;
 
 static Daemon daemon_state;
@@ -269,7 +289,7 @@ static bool parse_options(int argc, char **argv, Options *options)
             puts("usage: semfsd --wal PATH --socket PATH [--wifi] "
                  "[--sync-port PORT --sync-session ID "
                  "(--sync-peer HOST:PORT|[IPV6]:PORT --sync-peer-session ID)... "
-                 "[--sync-key FILE]]\n"
+                 "[--sync-key FILE]] [--nfs-port PORT]\n"
                  "       semfsd --wal PATH --members\n"
                  "       semfsd --wal PATH --retire ORIGIN   (daemon stopped)\n"
                  "       semfsd --wal PATH --compact         (daemon stopped)");
@@ -296,6 +316,12 @@ static bool parse_options(int argc, char **argv, Options *options)
                 !parse_u32(value, &port) || !port || port > 65535)
                 return false;
             options->sync_port = (int)port;
+        } else if (!strcmp(argv[i], "--nfs-port")) {
+            uint32_t port = 0;
+            if (!option_value(argc, argv, &i, &value) ||
+                !parse_u32(value, &port) || !port || port > 65535)
+                return false;
+            options->nfs_port = (int)port;
         } else if (!strcmp(argv[i], "--sync-peer")) {
             if (options->peer_count == SF_SYNC_PEERS_MAX ||
                 !option_value(argc, argv, &i, &value) ||
@@ -322,7 +348,8 @@ static bool parse_options(int argc, char **argv, Options *options)
     }
     if (options->members || options->retire || options->compact)
         return options->wal_path && !options->socket_path &&
-               !options->sync_port && !options->peer_count &&
+               !options->nfs_port && !options->sync_port &&
+               !options->peer_count &&
                options->members + !!options->retire + options->compact == 1;
     if (!options->wal_path || !options->socket_path)
         return false;
@@ -564,6 +591,43 @@ static bool open_sync(Daemon *daemon, const Options *options)
     return true;
 }
 
+static void daemon_stop(Daemon *daemon);
+
+// Loopback only: AUTH_SYS identities are not checked, so the listener must
+// never be reachable from another host.
+static bool nfs_open(Daemon *daemon, int port)
+{
+    struct sockaddr_in address;
+    memset(&address, 0, sizeof address);
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(UINT32_C(0x7f000001)); // 127.0.0.1
+    address.sin_port = htons((uint16_t)port);
+    int fd = socket(AF_INET, SOCK_STREAM, 0), one = 1;
+    if (fd < 0)
+        return false;
+    daemon->nfs_fd = fd;
+    if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one) < 0 ||
+        bind(fd, (const struct sockaddr *)&address, sizeof address) < 0 ||
+        listen(fd, 4) < 0 || !set_nonblocking(fd))
+        return false;
+    // Some clients ask the portmapper over UDP (OpenBSD, maybe Windows).
+    fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0)
+        return false;
+    daemon->nfs_udp = fd;
+    if (bind(fd, (const struct sockaddr *)&address, sizeof address) < 0 ||
+        !set_nonblocking(fd))
+        return false;
+    // Write verifier: new at every start, so clients resend unstable data.
+    struct timespec now;
+    clock_gettime(CLOCK_REALTIME, &now);
+    uint64_t verf = ((uint64_t)now.tv_sec * 1000000000u + (uint64_t)now.tv_nsec) ^
+                    ((uint64_t)getpid() << 40);
+    return sf_nfs_init(&daemon->nfs, &daemon->wal, &daemon->index, verf,
+                       (uint32_t)getuid(), (uint32_t)getgid(),
+                       (uint16_t)port);
+}
+
 static bool daemon_init(Daemon *daemon, const Options *options)
 {
     memset(daemon, 0, sizeof *daemon);
@@ -573,6 +637,9 @@ static bool daemon_init(Daemon *daemon, const Options *options)
     daemon->listen_fd = -1;
     daemon->epoch_fd = -1;
     daemon->bulk_listen = daemon->bulk_out.fd = daemon->bulk_in.fd = -1;
+    daemon->nfs_fd = daemon->nfs_udp = -1;
+    for (unsigned i = 0; i < SF_NFS_CLIENTS; i++)
+        daemon->nfs_clients[i].fd = -1;
     if (!sf_wal_open(&daemon->wal, options->wal_path, true, true))
         return false;
     bool fresh = daemon->wal.next_seq == 1;
@@ -612,6 +679,10 @@ static bool daemon_init(Daemon *daemon, const Options *options)
         return false;
     }
     daemon->socket_path = options->socket_path;
+    if (options->nfs_port && !nfs_open(daemon, options->nfs_port)) {
+        daemon_stop(daemon);
+        return false;
+    }
     return true;
 }
 
@@ -625,10 +696,25 @@ static void close_client(DaemonClient *client)
     client->response_len = client->response_sent = 0;
 }
 
+static void nfs_close(NfsClient *client)
+{
+    if (client->used && client->fd >= 0)
+        close(client->fd);
+    memset(client, 0, offsetof(NfsClient, call));
+    client->fd = -1;
+}
+
 static void daemon_stop(Daemon *daemon)
 {
     for (unsigned i = 0; i < SF_DAEMON_CLIENTS; i++)
         close_client(&daemon->clients[i]);
+    for (unsigned i = 0; i < SF_NFS_CLIENTS; i++)
+        nfs_close(&daemon->nfs_clients[i]);
+    if (daemon->nfs_fd >= 0)
+        close(daemon->nfs_fd);
+    if (daemon->nfs_udp >= 0)
+        close(daemon->nfs_udp);
+    daemon->nfs_fd = daemon->nfs_udp = -1;
     if (daemon->sync_fd >= 0)
         close(daemon->sync_fd);
     daemon->sync_fd = -1;
@@ -782,6 +868,129 @@ static bool client_write(DaemonClient *client)
     client->response_sent = 0;
     client->request_len = 0;
     client->request_expected = 0;
+    return true;
+}
+
+static void nfs_accept(Daemon *daemon)
+{
+    for (unsigned i = 0; i < SF_NFS_CLIENTS; i++) {
+        NfsClient *client = &daemon->nfs_clients[i];
+        if (client->used)
+            continue;
+        int fd = accept(daemon->nfs_fd, NULL, NULL);
+        if (fd < 0)
+            return;
+#ifdef SO_NOSIGPIPE
+        int one = 1;
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+#endif
+        if (!set_nonblocking(fd)) {
+            close(fd);
+            continue;
+        }
+        client->fd = fd;
+        client->used = true;
+    }
+}
+
+// One datagram, one reply; calls to anything but portmap are dropped.
+static void nfs_udp(Daemon *daemon)
+{
+    static uint8_t datagram[1024], reply[1024];
+    for (unsigned n = 0; n < 16; n++) {
+        struct sockaddr_storage from;
+        socklen_t from_len = sizeof from;
+        ssize_t got = recvfrom(daemon->nfs_udp, datagram, sizeof datagram, 0,
+                               (struct sockaddr *)&from, &from_len);
+        if (got < 0)
+            return;
+        size_t len = 0;
+        uint32_t prog = got >= 16 ? (uint32_t)datagram[12] << 24 |
+                                        (uint32_t)datagram[13] << 16 |
+                                        (uint32_t)datagram[14] << 8 |
+                                        datagram[15]
+                                  : 0;
+        if (prog == SF_RPC_PROG_PORTMAP &&
+            sf_nfs_handle(&daemon->nfs, datagram, (size_t)got, reply,
+                          sizeof reply, &len))
+            (void)sendto(daemon->nfs_udp, reply, len, 0,
+                         (const struct sockaddr *)&from, from_len);
+    }
+}
+
+// Reads until one whole call is in, answers it, and stops: the reply goes
+// out before the next call is read.
+static bool nfs_read(Daemon *daemon, NfsClient *client)
+{
+    while (!client->reply_len) {
+        bool in_mark = client->mark_len < 4;
+        uint8_t *dst = in_mark ? client->mark + client->mark_len
+                               : client->call + client->call_len;
+        size_t want = in_mark ? 4 - client->mark_len : client->frag_left;
+        ssize_t got = 0;
+        if (want) {
+            got = recv(client->fd, dst, want, 0);
+            if (got < 0 && errno == EINTR)
+                continue;
+            if (got < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+                return true;
+            if (got <= 0)
+                return false;
+        }
+        if (in_mark) {
+            client->mark_len += (size_t)got;
+            if (client->mark_len < 4)
+                continue;
+            uint32_t mark = (uint32_t)client->mark[0] << 24 |
+                            (uint32_t)client->mark[1] << 16 |
+                            (uint32_t)client->mark[2] << 8 | client->mark[3];
+            client->last = mark >> 31;
+            client->frag_left = mark & UINT32_C(0x7fffffff);
+            if (client->frag_left > sizeof client->call - client->call_len)
+                return false;
+        } else {
+            client->call_len += (size_t)got;
+            client->frag_left -= (uint32_t)got;
+        }
+        if (client->frag_left)
+            continue;
+        client->mark_len = 0;
+        if (!client->last)
+            continue;
+        size_t len = 0;
+        if (!sf_nfs_handle(&daemon->nfs, client->call, client->call_len,
+                           client->reply + 4, sizeof client->reply - 4, &len))
+            return false;
+        uint32_t mark = UINT32_C(0x80000000) | (uint32_t)len;
+        for (unsigned i = 0; i < 4; i++)
+            client->reply[i] = (uint8_t)(mark >> (24 - 8 * i));
+        client->reply_len = 4 + len;
+        client->reply_sent = 0;
+        client->call_len = 0;
+    }
+    return true;
+}
+
+static bool nfs_write(NfsClient *client)
+{
+    while (client->reply_sent < client->reply_len) {
+#ifdef MSG_NOSIGNAL
+        ssize_t sent = send(client->fd, client->reply + client->reply_sent,
+                            client->reply_len - client->reply_sent,
+                            MSG_NOSIGNAL);
+#else
+        ssize_t sent = send(client->fd, client->reply + client->reply_sent,
+                            client->reply_len - client->reply_sent, 0);
+#endif
+        if (sent < 0 && errno == EINTR)
+            continue;
+        if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+            return true;
+        if (sent <= 0)
+            return false;
+        client->reply_sent += (size_t)sent;
+    }
+    client->reply_len = client->reply_sent = 0;
     return true;
 }
 
@@ -1559,9 +1768,9 @@ static void run_daemon(Daemon *daemon)
 {
     while (!stop_flag) {
         sync_service(daemon);
-        struct pollfd fds[SF_DAEMON_CLIENTS + 5];
-        int kinds[SF_DAEMON_CLIENTS + 5];
-        int clients[SF_DAEMON_CLIENTS + 5];
+        struct pollfd fds[SF_DAEMON_CLIENTS + SF_NFS_CLIENTS + 7];
+        int kinds[SF_DAEMON_CLIENTS + SF_NFS_CLIENTS + 7];
+        int clients[SF_DAEMON_CLIENTS + SF_NFS_CLIENTS + 7];
         nfds_t count = 0;
         // Catch-up sockets only wake poll; sync_service does their I/O.
         const Bulk *out = &daemon->bulk_out;
@@ -1599,6 +1808,31 @@ static void run_daemon(Daemon *daemon)
             clients[count] = (int)i;
             count++;
         }
+        bool nfs_room = false;
+        for (unsigned i = 0; i < SF_NFS_CLIENTS; i++) {
+            NfsClient *client = &daemon->nfs_clients[i];
+            if (!client->used) {
+                nfs_room = true;
+                continue;
+            }
+            short events = client->reply_len ? POLLOUT : POLLIN;
+            fds[count] = (struct pollfd){client->fd, events, 0};
+            kinds[count] = 5;
+            clients[count] = (int)i;
+            count++;
+        }
+        if (daemon->nfs_udp >= 0) {
+            fds[count] = (struct pollfd){daemon->nfs_udp, POLLIN, 0};
+            kinds[count] = 6;
+            clients[count] = -1;
+            count++;
+        }
+        if (daemon->nfs_fd >= 0 && nfs_room) {
+            fds[count] = (struct pollfd){daemon->nfs_fd, POLLIN, 0};
+            kinds[count] = 4;
+            clients[count] = -1;
+            count++;
+        }
         int timeout = daemon->sync_on ? 1 : 50;
         int ready = poll(fds, count, timeout);
         if (ready < 0) {
@@ -1611,6 +1845,20 @@ static void run_daemon(Daemon *daemon)
                 continue;
             if (kinds[i] == 3) {
                 continue;
+            } else if (kinds[i] == 6) {
+                nfs_udp(daemon);
+            } else if (kinds[i] == 4) {
+                nfs_accept(daemon);
+            } else if (kinds[i] == 5) {
+                NfsClient *client = &daemon->nfs_clients[clients[i]];
+                short revents = fds[i].revents;
+                if (!client->used)
+                    continue;
+                if ((revents & (POLLERR | POLLNVAL)) ||
+                    ((revents & POLLHUP) && !(revents & POLLIN)) ||
+                    ((revents & POLLIN) && !nfs_read(daemon, client)) ||
+                    (client->reply_len && !nfs_write(client)))
+                    nfs_close(client);
             } else if (kinds[i] == 0) {
                 if (fds[i].revents & POLLIN)
                     accept_clients(daemon);

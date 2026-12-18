@@ -6,6 +6,7 @@ All notable changes are listed here. Dates are UTC. Format: [Keep a Changelog](h
 
 ### Added
 
+- semfsd: `--nfs-port PORT` serves NFSv3 (with MOUNT v3 and portmap v2) on `127.0.0.1`, so the NFS client built into macOS, Linux, the BSDs and Windows Pro/Enterprise can mount the tree without a third-party driver. Same index and WAL as 9P; every write is on disk before the reply. Tests: `test_nfs`, `test_nfs_daemon`, and the manual `semfs/test_nfs_mount.sh`.
 - `semfs/test_crash.sh`: SIGKILL test on a real v9fs mount. `test_powerloss`: power-cut check.
 - `semfsd --compact`: rewrites overwritten writes as 48-byte `NOOP` headers with the same seq and stamp, checks the copy replays to the same index, then renames it into place.
 

@@ -27,8 +27,8 @@ test_p9_server: test_p9_server.c p9_server.c p9.c index.c wal.c p9_server.h p9.h
 test_sync: test_sync.c sync.c wal.c index.c sync.h wal.h index.h $(WB_DIR)/transport.c $(WB_DIR)/transport.h $(WB_DIR)/frame.h
 	$(CC) $(CFLAGS) -o $@ test_sync.c sync.c wal.c index.c $(WB_DIR)/transport.c $(LDLIBS)
 
-semfsd: semfsd.c auth.c p9_server.c p9.c sync.c index.c wal.c auth.h p9_server.h p9.h sync.h index.h wal.h $(WB_DIR)/transport.c $(WB_DIR)/transport.h $(WB_DIR)/frame.h $(WB_DIR)/monotime.h
-	$(CC) $(CFLAGS) -o $@ semfsd.c auth.c p9_server.c p9.c sync.c index.c wal.c $(WB_DIR)/transport.c $(LDLIBS)
+semfsd: semfsd.c auth.c p9_server.c p9.c nfs.c sync.c index.c wal.c auth.h p9_server.h p9.h nfs.h sync.h index.h wal.h $(WB_DIR)/transport.c $(WB_DIR)/transport.h $(WB_DIR)/frame.h $(WB_DIR)/monotime.h
+	$(CC) $(CFLAGS) -o $@ semfsd.c auth.c p9_server.c p9.c nfs.c sync.c index.c wal.c $(WB_DIR)/transport.c $(LDLIBS)
 
 # Always ask chrono's own Makefile: it knows when the binary is stale.
 .PHONY: chrono
@@ -37,6 +37,12 @@ chrono:
 
 test_daemon: test_daemon.c semfsd p9.h p9_server.h index.h wal.h $(WB_DIR)/transport.h
 	$(CC) $(CFLAGS) -o $@ test_daemon.c p9.c index.c wal.c $(LDLIBS)
+
+test_nfs: test_nfs.c nfs.c index.c wal.c nfs.h index.h wal.h
+	$(CC) $(CFLAGS) -o $@ test_nfs.c nfs.c index.c wal.c $(LDLIBS)
+
+test_nfs_daemon: test_nfs_daemon.c semfsd nfs.h p9.h index.h wal.h
+	$(CC) $(CFLAGS) -o $@ test_nfs_daemon.c p9.c index.c wal.c $(LDLIBS)
 
 test_converge: test_converge.c index.c wal.c index.h wal.h
 	$(CC) $(CFLAGS) -o $@ test_converge.c index.c wal.c $(LDLIBS)
@@ -65,7 +71,7 @@ semfs_fuse: semfs_fuse.c fallback.c index.c wal.c fallback.h index.h wal.h
 	fi
 
 .PHONY: test stress benchmark
-test: test_auth test_wal test_index test_gc test_converge test_p9 test_p9_server test_sync test_daemon test_mount test_fuzz chrono
+test: test_auth test_wal test_index test_gc test_converge test_p9 test_p9_server test_sync test_daemon test_nfs test_nfs_daemon test_mount test_fuzz chrono
 	./test_auth
 	./test_wal
 	./test_index
@@ -75,6 +81,8 @@ test: test_auth test_wal test_index test_gc test_converge test_p9 test_p9_server
 	./test_p9_server
 	./test_sync
 	./test_daemon $(CHRONO_DIR)/chrono
+	./test_nfs
+	./test_nfs_daemon
 	./test_mount
 	./test_fuzz
 
@@ -88,5 +96,5 @@ benchmark: bench
 
 .PHONY: clean
 clean:
-	rm -f test_auth test_wal test_index test_p9 test_p9_server test_sync test_daemon test_mount test_gc test_converge test_fuzz test_powerloss bench semfsd semfs_fuse
+	rm -f test_auth test_wal test_index test_p9 test_p9_server test_sync test_daemon test_mount test_gc test_converge test_nfs test_nfs_daemon test_fuzz test_powerloss bench semfsd semfs_fuse
 	rm -rf *.dSYM
