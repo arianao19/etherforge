@@ -175,15 +175,16 @@ static void corrupt(const Script *s, size_t *len)
     }
 }
 
+// Named by the parent: a child killed before it unlinks its WAL would
+// otherwise leave the file in /tmp.
+static char child_path[32];
+
 static void serve(int fd, const Script *s)
 {
     signal(SIGPIPE, SIG_IGN);
     alarm(30); // an aborted test leaves no orphan
-    char path[] = "/tmp/semfs-client-XXXXXX";
-    int tmp = mkstemp(path);
-    assert(tmp >= 0 && close(tmp) == 0 && unlink(path) == 0);
-    assert(sf_wal_open(&child_wal, path, true, true));
-    assert(unlink(path) == 0); // the open fd is all the WAL needs
+    assert(sf_wal_open(&child_wal, child_path, true, true));
+    assert(unlink(child_path) == 0); // the open fd is all the WAL needs
     assert(sf_index_load(&child_index, &child_wal));
     assert(sf_p9_init(&child_session, &child_wal, &child_index));
     int seen = 0;
@@ -228,6 +229,9 @@ static pid_t start(Script s, int timeout_ms, int *adopt_rc)
 {
     int sv[2];
     assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    strcpy(child_path, "/tmp/semfs-client-XXXXXX");
+    int tmp = mkstemp(child_path);
+    assert(tmp >= 0 && close(tmp) == 0 && unlink(child_path) == 0);
     fflush(NULL);
     pid_t pid = fork();
     assert(pid >= 0);
@@ -250,6 +254,7 @@ static void stop(pid_t pid)
     sf_p9c_close(&client);
     kill(pid, SIGKILL); // a hung child would never see EOF
     assert(waitpid(pid, NULL, 0) == pid);
+    assert(unlink(child_path) == 0 || errno == ENOENT);
 }
 
 static Script plain(void)
