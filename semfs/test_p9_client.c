@@ -400,7 +400,8 @@ static void test_operations(uint32_t msize)
     assert(sf_p9c_rmdir(&client, "/d/n00") == 0);
     assert(sf_p9c_rmdir(&client, "/d/n00") == -ENOENT);
 
-    // rename within a directory; everything else is refused
+    // rename: atomic over an existing name of the same type, and across
+    // directories; a non-empty source directory is EXDEV
     put_file("/d/a", "A");
     put_file("/d/b", "B");
     assert(sf_p9c_create(&client, "/e", true) == 0);
@@ -409,16 +410,27 @@ static void test_operations(uint32_t msize)
     assert(file_is("/d/c", "A", 1));
     assert(sf_p9c_rename(&client, "/d/c", "/d/c", false) == 0);
     assert(sf_p9c_rename(&client, "/d/c", "/d/b", true) == -EEXIST);
-    assert(sf_p9c_rename(&client, "/d/c", "/d/b", false) == -EXDEV);
-    assert(sf_p9c_rename(&client, "/d/c", "/e/c", false) == -EXDEV);
+    assert(file_is("/d/b", "B", 1));
+    assert(sf_p9c_rename(&client, "/d/c", "/d/b", false) == 0);
+    assert(file_is("/d/b", "A", 1));
+    assert(sf_p9c_getattr(&client, "/d/c", &is_dir, &size) == -ENOENT);
+    assert(sf_p9c_rename(&client, "/d/b", "/e/b", false) == 0);
+    assert(file_is("/e/b", "A", 1));
+    assert(sf_p9c_getattr(&client, "/d/b", &is_dir, &size) == -ENOENT);
+    assert(sf_p9c_rename(&client, "/e/b", "/d/none/x", false) == -ENOENT);
     assert(sf_p9c_rename(&client, "/d/none", "/d/x", false) == -ENOENT);
-    assert(sf_p9c_rename(&client, "/d/c", "/d/n03", false) == -EISDIR);
-    assert(sf_p9c_rename(&client, "/d/n03", "/d/c", false) == -ENOTDIR);
-    assert(sf_p9c_rename(&client, "/d/n03", "/d/m03", false) == 0); // empty
+    assert(sf_p9c_rename(&client, "/e/b", "/d/n03", false) == -EISDIR);
+    assert(sf_p9c_rename(&client, "/d/n03", "/e/b", false) == -ENOTDIR);
+    assert(sf_p9c_rename(&client, "/d/n03", "/d/m03", false) == 0);
+    assert(sf_p9c_rename(&client, "/d/m03", "/d/n06", false) == 0); // empty
+    assert(sf_p9c_getattr(&client, "/d/m03", &is_dir, &size) == -ENOENT);
+    put_file("/d/n09/f", "F");
+    assert(sf_p9c_rename(&client, "/d/n06", "/d/n09", false) == -ENOTEMPTY);
+    assert(sf_p9c_rename(&client, "/d/n06", "/d/n06/x", false) == -EINVAL);
     assert(sf_p9c_rename(&client, "/d", "/moved", false) == -EXDEV);
     assert(sf_p9c_rename(&client, "/", "/x", false) == -EBUSY);
-    assert(file_is("/d/c", "A", 1) && file_is("/d/b", "B", 1));
-    assert(sf_p9c_getattr(&client, "/d/m03", &is_dir, &size) == 0 && is_dir);
+    assert(file_is("/e/b", "A", 1) && file_is("/d/n09/f", "F", 1));
+    assert(sf_p9c_getattr(&client, "/d/n06", &is_dir, &size) == 0 && is_dir);
 
     // Deeper than one Twalk (16 names) and malformed paths.
     char deep[SF_P9_PATH_MAX] = "";

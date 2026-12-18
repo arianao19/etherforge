@@ -101,7 +101,9 @@ writer() {
     w=$1
     while :; do
         echo "B $w" >> "$tmp/ops"
-        if (op "$w" "$mnt") 2>/dev/null; then
+        # stdout too: bash's printf builtin keeps output a failed write could
+        # not deliver and prints it once the redirection is undone.
+        if (op "$w" "$mnt") >/dev/null 2>&1; then
             echo "A $w" >> "$tmp/ops"
         else
             echo "F $w" >> "$tmp/ops"

@@ -688,8 +688,70 @@ static bool handle_remove(SfP9Session *session, Reader *r, uint8_t *out,
     return reply_done(out, &pos, out_len);
 }
 
-// Supports rename within the same directory and length changes; mode/time
-// changes are accepted and ignored (semfs keeps no such metadata).
+// Unlike stat(5), an existing name is replaced (one index rename), and a
+// name starting with '/' is an absolute target, so a rename may change
+// directory; plain 9P2000 clients never put '/' in a name. NULL: allowed.
+static const char *rename_target(SfP9Session *session, const SfP9Fid *entry,
+                                 const uint8_t *name, size_t name_len,
+                                 bool is_dir, char *to, size_t *to_len)
+{
+    if (name[0] == '/') {
+        to[0] = '/';
+        to[1] = 0;
+        *to_len = 1;
+        for (size_t pos = 1; pos <= name_len;) {
+            const uint8_t *slash = memchr(name + pos, '/', name_len - pos);
+            size_t n = slash ? (size_t)(slash - name) - pos : name_len - pos;
+            char next[SF_P9_PATH_MAX];
+            size_t next_len = 0;
+            if (!append_component(to, *to_len, name + pos, n, next, &next_len))
+                return "rename failed"; // empty, ".", "..", too long
+            memcpy(to, next, next_len + 1);
+            *to_len = next_len;
+            pos += n + 1;
+        }
+    } else {
+        const uint8_t *old_name = NULL;
+        size_t old_len = 0;
+        if (!name_of_path(entry->path, entry->path_len, &old_name, &old_len))
+            return "bad path";
+        size_t parent_len = entry->path_len - old_len - 1;
+        if (!append_component(parent_len ? entry->path : "/",
+                              parent_len ? parent_len : 1, name, name_len, to,
+                              to_len))
+            return "rename failed";
+    }
+    char parent[SF_P9_PATH_MAX];
+    size_t parent_len = (size_t)(strrchr(to, '/') - to);
+    memcpy(parent, parent_len ? to : "/", parent_len ? parent_len : 1);
+    parent[parent_len ? parent_len : 1] = 0;
+    bool parent_dir = false, to_dir = false, busy = false;
+    if (!strcmp(to, entry->path))
+        return NULL;
+    if (!sf_index_exists(session->index, parent, &parent_dir))
+        return "file does not exist";
+    // Strings from the Linux v9fs error table, so its mount gets the errno.
+    if (!parent_dir)
+        return "Not a directory";
+    if (*to_len > entry->path_len && to[entry->path_len] == '/' &&
+        !memcmp(to, entry->path, entry->path_len))
+        return "Invalid argument"; // into itself
+    if (sf_index_exists(session->index, to, &to_dir)) {
+        static SfIndexEntry one[1]; // single-threaded
+        size_t count = 0;
+        if (to_dir != is_dir)
+            return to_dir ? "Is a directory" : "Not a directory";
+        if (to_dir && (!sf_index_list(session->index, to, one, 1, &count) ||
+                       count))
+            return "Directory not empty";
+    }
+    if (!sf_index_rename_ok(session->index, entry->path, to, &busy))
+        return busy ? "Invalid cross-device link" : "rename failed";
+    return NULL;
+}
+
+// Supports rename and length changes; mode/time changes are accepted and
+// ignored (semfs keeps no such metadata).
 static bool handle_wstat(SfP9Session *session, Reader *r, uint8_t *out,
                          size_t cap, uint16_t tag, size_t *out_len)
 {
@@ -723,16 +785,10 @@ static bool handle_wstat(SfP9Session *session, Reader *r, uint8_t *out,
     char to[SF_P9_PATH_MAX];
     size_t to_len = 0;
     if (name_len) {
-        const uint8_t *old_name = NULL;
-        size_t old_len = 0;
-        if (!name_of_path(entry->path, entry->path_len, &old_name, &old_len))
-            return reply_error(out, cap, tag, "bad path", out_len);
-        size_t parent_len = entry->path_len - old_len - 1;
-        if (!append_component(parent_len ? entry->path : "/",
-                              parent_len ? parent_len : 1, name, name_len, to,
-                              &to_len) ||
-            sf_index_exists(session->index, to, NULL))
-            return reply_error(out, cap, tag, "rename failed", out_len);
+        const char *error = rename_target(session, entry, name, name_len,
+                                          is_dir, to, &to_len);
+        if (error)
+            return reply_error(out, cap, tag, error, out_len);
     }
     if (length != UINT64_MAX && (is_dir || !sf_index_truncate(
                                                session->index, session->wal,

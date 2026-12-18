@@ -48,8 +48,9 @@ int sf_p9c_truncate(SfP9Client *c, const char *path, uint64_t size);
 int sf_p9c_create(SfP9Client *c, const char *path, bool dir);
 int sf_p9c_unlink(SfP9Client *c, const char *path);
 int sf_p9c_rmdir(SfP9Client *c, const char *path);
-// 9P2000 renames only within a directory and never over an existing name:
-// those cases return -EXDEV, so mv falls back to copy and delete.
+// Atomic, also over an existing name of the same type (an empty directory
+// for directories) and across directories. A non-empty source directory is
+// -EXDEV, so mv falls back to copy and delete.
 int sf_p9c_rename(SfP9Client *c, const char *from, const char *to,
                   bool noreplace);
 

@@ -269,6 +269,50 @@ static void create_remove(void)
     assert(exchange(frame_end(pos), SF_P9_RREMOVE, 9) == 7);
 }
 
+// Walks fid 20 to names, sends a wstat that only renames, clunks fid 20.
+static void rename_fid(const char **names, uint16_t count, const char *name,
+                       bool ok)
+{
+    size_t pos = frame_begin(SF_P9_TWALK, 11);
+    w32(&pos, 1);
+    w32(&pos, 20);
+    w16(&pos, count);
+    for (uint16_t i = 0; i < count; i++)
+        wstr(&pos, names[i]);
+    assert(exchange(frame_end(pos), SF_P9_RWALK, 11) == 9 + 13u * count);
+    pos = frame_begin(SF_P9_TWSTAT, 12);
+    w32(&pos, 20);
+    size_t n = pos;
+    w16(&pos, 0);
+    size_t start = pos;
+    w16(&pos, 0);
+    memset(request + pos, 0xff, 31 + 8); // keep type ... mtime and length
+    pos += 31 + 8;
+    wstr(&pos, name);
+    wstr(&pos, "");
+    wstr(&pos, "");
+    wstr(&pos, "");
+    put16(request + n, (uint16_t)(pos - start));
+    put16(request + start, (uint16_t)(pos - start - 2));
+    exchange(frame_end(pos), ok ? SF_P9_RWSTAT : SF_P9_RERROR, 12);
+    pos = frame_begin(SF_P9_TCLUNK, 13);
+    w32(&pos, 20);
+    assert(exchange(frame_end(pos), SF_P9_RCLUNK, 13) == 7);
+}
+
+// Over the socket: replace an existing name, move to another directory by
+// absolute name, refuse a name that climbs out.
+static void renames(void)
+{
+    const char *guide[] = {"docs", "guide"}, *readme[] = {"docs", "readme"};
+    const char *moved[] = {"moved"};
+    attach_root(); // create_remove's Tremove clunked fid 1
+    rename_fid(guide, 2, "readme", true);
+    rename_fid(readme, 2, "/moved", true);
+    rename_fid(moved, 1, "/../x", false);
+    rename_fid(moved, 1, "/none/x", false);
+}
+
 static void version_msize(uint32_t msize, uint32_t expected)
 {
     size_t pos = frame_begin(SF_P9_TVERSION, SF_P9_NOTAG);
@@ -493,6 +537,7 @@ int main(void)
     read_docs();
     write_readme();
     create_remove();
+    renames();
     size_t pos = frame_begin(SF_P9_TFLUSH, 10);
     w16(&pos, 4);
     assert(exchange(frame_end(pos), SF_P9_RFLUSH, 10) == 7);
@@ -529,8 +574,11 @@ int main(void)
     assert(sf_index_load(&index_state, &wal));
     const uint8_t *value = NULL;
     size_t value_len = 0;
-    assert(sf_index_lookup(&index_state, "/docs/readme", &value, &value_len));
-    assert(value_len == 7 && !memcmp(value, "updated", 7));
+    assert(sf_index_lookup(&index_state, "/moved", &value, &value_len));
+    assert(value_len == 5 && !memcmp(value, "guide", 5));
+    bool is_dir = false;
+    assert(!sf_index_exists(&index_state, "/docs/readme", &is_dir) &&
+           !sf_index_exists(&index_state, "/docs/guide", &is_dir));
     assert(sf_wal_close(&wal));
     assert(unlink(wal_path) == 0);
     puts("p9 server tests passed");

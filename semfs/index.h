@@ -123,6 +123,9 @@ bool sf_index_remove(SfIndex *index, SfWal *wal, const char *path,
                      uint64_t *seq_out);
 bool sf_index_rename(SfIndex *index, SfWal *wal, const char *from,
                      const char *to, bool *busy_dir, uint64_t *seq_out);
+// The checks sf_index_rename makes before its first write; writes nothing.
+bool sf_index_rename_ok(SfIndex *index, const char *from, const char *to,
+                        bool *busy_dir);
 bool sf_index_lookup(const SfIndex *index, const char *path,
                      const uint8_t **value, size_t *value_len);
 bool sf_index_exists(const SfIndex *index, const char *path, bool *is_dir);

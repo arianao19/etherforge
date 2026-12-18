@@ -271,6 +271,32 @@ static void wstat_fid(uint32_t fid, const char *name, uint64_t length,
     exchange(frame_end(pos), ok ? SF_P9_RWSTAT : SF_P9_RERROR, tag);
 }
 
+// Walks fid 30 to one or two names, renames it through wstat, clunks it.
+// error: the expected Rerror text, or NULL for success.
+static void rename_case(const char *a, const char *b, const char *name,
+                        uint64_t length, const char *error)
+{
+    const char *names[2] = {a, b};
+    walk(1, 30, names, b ? 2 : 1, b ? 2 : 1, 90);
+    wstat_fid(30, name, length, !error, 91);
+    if (error) {
+        size_t pos = 7, len = 0;
+        const uint8_t *text = rstring(&pos, &len);
+        expect_name(text, len, error);
+    }
+    size_t pos = frame_begin(SF_P9_TCLUNK, 92);
+    w32(&pos, 30);
+    exchange(frame_end(pos), SF_P9_RCLUNK, 92);
+}
+
+static bool value_is(const char *path, const char *text)
+{
+    const uint8_t *value = NULL;
+    size_t len = 0;
+    return sf_index_lookup(session.index, path, &value, &len) &&
+           len == strlen(text) && !memcmp(value, text, len);
+}
+
 static void create_fid(uint32_t fid, const char *name, uint32_t perm,
                        uint8_t mode, bool ok, uint16_t tag)
 {
@@ -514,6 +540,42 @@ int main(void)
     open_fid(18, 1 | SF_P9_OTRUNC, false);
     index.frozen = false;
     assert(!sf_index_exists(&index, "/late", &is_dir));
+
+    // Rename onto an existing name replaces it in one index rename; a name
+    // starting with '/' is an absolute target. Failures change nothing.
+    assert(sf_index_write(&index, &wal, "/ra", 0, "A", 1, NULL));
+    assert(sf_index_write(&index, &wal, "/rb", 0, "B", 1, NULL));
+    assert(sf_index_write(&index, &wal, "/rc", 0, "CCCC", 4, NULL));
+    assert(sf_index_create(&index, &wal, "/da", true, NULL));
+    assert(sf_index_create(&index, &wal, "/db", true, NULL));
+    assert(sf_index_write(&index, &wal, "/dc/x", 0, "x", 1, NULL));
+    assert(sf_index_create(&index, &wal, "/dz", true, NULL));
+    rename_case("ra", NULL, "rb", UINT64_MAX, NULL); // file over file
+    assert(value_is("/rb", "A") && !sf_index_exists(&index, "/ra", &is_dir));
+    rename_case("da", NULL, "db", UINT64_MAX, NULL); // empty dir over empty dir
+    assert(!sf_index_exists(&index, "/da", &is_dir) &&
+           sf_index_exists(&index, "/db", &is_dir) && is_dir);
+    rename_case("rb", NULL, "db", UINT64_MAX, "Is a directory");
+    rename_case("db", NULL, "rb", UINT64_MAX, "Not a directory");
+    rename_case("db", NULL, "dc", UINT64_MAX, "Directory not empty");
+    rename_case("dc", NULL, "dd", UINT64_MAX, "Invalid cross-device link");
+    rename_case("rb", NULL, "/dz/moved", UINT64_MAX, NULL);
+    assert(value_is("/dz/moved", "A") && !sf_index_exists(&index, "/rb", &is_dir));
+    rename_case("dz", "moved", "/back", UINT64_MAX, NULL);
+    assert(value_is("/back", "A"));
+    const char *bad[] = {"/", "/../x", "/dz/../x", "/dz/./x", "/dz//x",
+                         "/dz/", "dz/x", ".."};
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++)
+        rename_case("back", NULL, bad[i], UINT64_MAX, "rename failed");
+    rename_case("db", NULL, "/db/sub", UINT64_MAX, "Invalid argument");
+    rename_case("back", NULL, "/none/x", UINT64_MAX, "file does not exist");
+    rename_case("rc", NULL, "/back/x", UINT64_MAX, "Not a directory");
+    // All or nothing: a refused rename must not have truncated first.
+    rename_case("rc", NULL, "db", 1, "Is a directory");
+    rename_case("rc", NULL, "/none/x", 1, "file does not exist");
+    assert(value_is("/rc", "CCCC") && value_is("/back", "A"));
+    rename_case("rc", NULL, "/dz/c", 2, NULL); // both in one wstat
+    assert(value_is("/dz/c", "CC"));
     assert(sf_wal_close(&wal));
     assert(unlink(tmp) == 0);
     puts("p9 tests passed");

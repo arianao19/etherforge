@@ -197,7 +197,8 @@ static bool recv_all(SfP9Client *c, uint8_t *p, size_t len, int64_t deadline)
     return true;
 }
 
-// Rerror strings semfsd sends that name a cause; anything else is EIO.
+// Rerror strings semfsd sends that name a cause (as in the Linux v9fs
+// table); anything else is EIO.
 static int error_code(const uint8_t *text, size_t len)
 {
     static const struct {
@@ -205,7 +206,12 @@ static int error_code(const uint8_t *text, size_t len)
         int code;
     } map[] = {{"file does not exist", ENOENT},
                {"not found", ENOENT},
-               {"file exists", EEXIST}};
+               {"file exists", EEXIST},
+               {"Is a directory", EISDIR},
+               {"Not a directory", ENOTDIR},
+               {"Directory not empty", ENOTEMPTY},
+               {"Invalid cross-device link", EXDEV},
+               {"Invalid argument", EINVAL}};
     for (size_t i = 0; i < sizeof map / sizeof map[0]; i++)
         if (strlen(map[i].text) == len && !memcmp(map[i].text, text, len))
             return -map[i].code;
@@ -736,27 +742,18 @@ int sf_p9c_rename(SfP9Client *c, const char *from, const char *to,
         return rc == -EEXIST ? -EBUSY : rc;
     if ((rc = walk(c, from, &from_dir)) || (rc = clunk(c, 0)))
         return rc;
-    if (!strcmp(from, to))
-        return 0;
-    rc = walk(c, to, &to_dir);
-    if (!rc) {
-        if ((rc = clunk(c, 0)))
+    // semfsd replaces an existing name in one step: only NOREPLACE needs a
+    // look first. Another node could still create the name in between.
+    if (noreplace) {
+        rc = walk(c, to, &to_dir);
+        if (!rc)
+            return (rc = clunk(c, 0)) ? rc : -EEXIST;
+        if (rc != -ENOENT)
             return rc;
-        if (noreplace)
-            return -EEXIST;
-        if (to_dir != from_dir)
-            return to_dir ? -EISDIR : -ENOTDIR;
-        return -EXDEV; // 9P2000 cannot replace a name in one step
     }
-    if (rc != -ENOENT)
-        return rc;
-    if (strcmp(from_parent, to_parent))
-        return -EXDEV; // wstat renames within one directory only
     if ((rc = walk(c, from, &from_dir)))
         return rc;
-    rc = wstat(c, to_name, strlen(to_name), UINT64_MAX);
-    // semfsd moves only empty directories; mv copies on EXDEV.
-    if (rc && from_dir && c->fd >= 0)
-        rc = -EXDEV;
-    return clunk(c, rc);
+    // semfsd takes a name starting with '/' as an absolute target.
+    const char *name = strcmp(from_parent, to_parent) ? to : to_name;
+    return clunk(c, wstat(c, name, strlen(name), UINT64_MAX));
 }

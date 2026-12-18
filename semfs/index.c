@@ -950,34 +950,55 @@ bool sf_index_remove(SfIndex *index, SfWal *wal, const char *path,
            relink(index, wal, path, NULL, seq_out) && sf_wal_sync(wal);
 }
 
+// 1: go ahead, 0: same name (nothing to do), -1: refused.
+static int rename_check(SfIndex *index, const char *from, const char *to,
+                        uint8_t *src, size_t *src_len, uint8_t *dst,
+                        size_t *dst_len, bool *busy_dir)
+{
+    if (busy_dir)
+        *busy_dir = false;
+    if (!index || !path_key('p', from, src, src_len) ||
+        !path_key('p', to, dst, dst_len))
+        return -1;
+    bool from_dir = false, to_dir = false;
+    if (!sf_index_exists(index, from, &from_dir))
+        return -1;
+    if (*src_len == *dst_len && !memcmp(src, dst, *src_len))
+        return 0;
+    if (has_children(index, from, *src_len - 1)) {
+        if (busy_dir)
+            *busy_dir = true;
+        return -1;
+    }
+    if (*dst_len > *src_len && !memcmp(dst, src, *src_len) &&
+        dst[*src_len] == '/')
+        return -1;
+    if ((sf_index_exists(index, to, &to_dir) &&
+         (to_dir != from_dir || has_children(index, to, *dst_len - 1))) ||
+        !relink_fits(index, from, to, src, dst, *src_len, *dst_len))
+        return -1;
+    return 1;
+}
+
+bool sf_index_rename_ok(SfIndex *index, const char *from, const char *to,
+                        bool *busy_dir)
+{
+    uint8_t src[SF_WAL_KEY_MAX], dst[SF_WAL_KEY_MAX];
+    size_t src_len = 0, dst_len = 0;
+    return rename_check(index, from, to, src, &src_len, dst, &dst_len,
+                        busy_dir) >= 0;
+}
+
 // Two records (put new, delete old): a crash in between leaves both names, never neither.
 bool sf_index_rename(SfIndex *index, SfWal *wal, const char *from,
                      const char *to, bool *busy_dir, uint64_t *seq_out)
 {
     uint8_t src[SF_WAL_KEY_MAX], dst[SF_WAL_KEY_MAX];
     size_t src_len = 0, dst_len = 0;
-    if (busy_dir)
-        *busy_dir = false;
-    if (!index || !path_key('p', from, src, &src_len) ||
-        !path_key('p', to, dst, &dst_len))
-        return false;
-    bool from_dir = false, to_dir = false;
-    if (!sf_index_exists(index, from, &from_dir))
-        return false;
-    if (src_len == dst_len && !memcmp(src, dst, src_len))
-        return true;
-    if (has_children(index, from, src_len - 1)) {
-        if (busy_dir)
-            *busy_dir = true;
-        return false;
-    }
-    if (dst_len > src_len && !memcmp(dst, src, src_len) &&
-        dst[src_len] == '/')
-        return false;
-    if ((sf_index_exists(index, to, &to_dir) &&
-         (to_dir != from_dir || has_children(index, to, dst_len - 1))) ||
-        !relink_fits(index, from, to, src, dst, src_len, dst_len))
-        return false;
+    int check = rename_check(index, from, to, src, &src_len, dst, &dst_len,
+                             busy_dir);
+    if (check <= 0)
+        return check == 0;
     for (int pass = 0; pass < 2; pass++) {
         src[0] = dst[0] = pass ? 'd' : 'p';
         const SfIndexSlot *slot = find_slot(index, src, src_len);

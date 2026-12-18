@@ -68,10 +68,19 @@ echo draft > "$mnt/notes/a.txt"
 mv "$mnt/notes/a.txt" "$mnt/notes/b.txt"
 test "$(cat "$mnt/notes/b.txt")" = "draft"
 test ! -e "$mnt/notes/a.txt"
-# Not expressible in 9P2000 (EXDEV): mv falls back to copy and delete.
+# rename(2) itself, so a failure is not hidden by mv's copy fallback.
+rename() { perl -e 'rename($ARGV[0], $ARGV[1]) or die "rename: $!\n"' "$1" "$2"; }
 echo old > "$mnt/notes/c.txt"
-mv "$mnt/notes/b.txt" "$mnt/notes/c.txt"
+rename "$mnt/notes/b.txt" "$mnt/notes/c.txt" # onto an existing file
 test "$(cat "$mnt/notes/c.txt")" = "draft"
+test ! -e "$mnt/notes/b.txt"
+mkdir "$mnt/other"
+rename "$mnt/notes/c.txt" "$mnt/other/c.txt" # across directories
+test "$(cat "$mnt/other/c.txt")" = "draft"
+test ! -e "$mnt/notes/c.txt"
+mv "$mnt/other/c.txt" "$mnt/notes/c.txt"
+rmdir "$mnt/other"
+# A non-empty folder cannot move in one step (EXDEV): mv copies and deletes.
 mv "$mnt/notes" "$mnt/moved"
 test "$(cat "$mnt/moved/c.txt")" = "draft"
 if rmdir "$mnt/moved" 2>/dev/null; then echo "rmdir of non-empty dir succeeded" >&2; exit 1; fi
@@ -80,12 +89,27 @@ rmdir "$mnt/moved"
 test ! -e "$mnt/moved"
 
 # Written through A's mount, read through B's.
+on_b() { # path text
+    tries=0
+    until test "$(cat "$tmp/b/$1" 2>/dev/null)" = "$2"; do
+        tries=$((tries + 1))
+        test "$tries" -lt 100 || { echo "$1 on A did not reach B" >&2; exit 1; }
+        sleep 0.1
+    done
+}
 mkdir "$mnt/shared"
 echo "from a" > "$mnt/shared/note"
-tries=0
-until test "$(cat "$tmp/b/shared/note" 2>/dev/null)" = "from a"; do
+on_b shared/note "from a"
+# Editor-style save: write a temporary file, rename it over the original.
+printf 'saved\n' > "$mnt/shared/.note.tmp"
+rename "$mnt/shared/.note.tmp" "$mnt/shared/note"
+test "$(cat "$mnt/shared/note")" = saved
+test ! -e "$mnt/shared/.note.tmp"
+on_b shared/note saved
+tries=0 # the delete of the old name is the rename's last record
+while test -e "$tmp/b/shared/.note.tmp"; do
     tries=$((tries + 1))
-    test "$tries" -lt 100 || { echo "write on A did not reach B" >&2; exit 1; }
+    test "$tries" -lt 100 || { echo "rename on A left both names on B" >&2; exit 1; }
     sleep 0.1
 done
 echo "fuse mount test passed"
