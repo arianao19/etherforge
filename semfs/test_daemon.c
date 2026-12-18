@@ -367,6 +367,24 @@ static pid_t spawn_daemon(const char *wal, const char *sock,
     return pid;
 }
 
+// <wal>.epoch with one peer: own epoch on line 0, then the peer's session
+// and the highest epoch seen from it. Epochs start at the clock in seconds,
+// so tests compare them rather than expect fixed values.
+static void read_epochs(const char *path, unsigned peer, uint32_t *own,
+                        uint32_t *seen)
+{
+    char text[64] = {0};
+    unsigned a = 0, b = 1, session = 0, epoch = 0;
+    FILE *file = fopen(path, "r");
+    assert(file && fread(text, 1, sizeof text - 1, file) == 44);
+    fclose(file);
+    assert(sscanf(text, "%10u %10u\n%10u %10u\n", &a, &b, &session,
+                  &epoch) == 4 &&
+           a && !b && session == peer && epoch);
+    *own = a;
+    *seen = epoch;
+}
+
 static bool contains_text(const uint8_t *data, size_t len, const char *needle)
 {
     size_t needle_len = strlen(needle);
@@ -594,20 +612,16 @@ static void test_trace_sync(const char *chrono_path)
     SfWal wal;
     static SfIndex index;
     const char *paths[2] = {wal_a, wal_b};
+    uint32_t own[2], seen[2];
     for (unsigned i = 0; i < 2; i++) {
-        // Both sides saw each other's first epoch; b ran once before (refused run
-        // stops before the epoch file), so each own epoch is 1.
-        // Line 0: own epoch; line 1: the peer's session and its epoch.
-        char epoch_path[64], text[64] = {0}, expect[64];
+        // Both sides saw each other's epoch (b's refused run stops before the
+        // epoch file). Line 0: own epoch; line 1: the peer's session and epoch.
+        char epoch_path[64];
         snprintf(epoch_path, sizeof epoch_path, "%s.epoch", paths[i]);
-        snprintf(expect, sizeof expect,
-                 "0000000001 0000000000\n%010u 0000000001\n", i ? 301 : 302);
-        FILE *file = fopen(epoch_path, "r");
-        assert(file && fread(text, 1, sizeof text - 1, file) == 44);
-        assert(!strcmp(text, expect));
-        fclose(file);
+        read_epochs(epoch_path, i ? 301 : 302, &own[i], &seen[i]);
         assert(unlink(epoch_path) == 0);
     }
+    assert(own[0] == seen[1] && own[1] == seen[0]);
     for (unsigned i = 0; i < 2; i++) {
         assert(sf_wal_open(&wal, paths[i], false, false));
         assert(sf_index_load(&index, &wal));
@@ -877,8 +891,9 @@ static double catch_up(const char *key_path, bool block_tcp)
     sync_key = key_path;
     pid_t pid_b = spawn_daemon(wal_b, sock_b, port_b, port_a, 502, 501);
     close(connect_retry(sock_b));
-    uint64_t start = wb_monotonic_ns();
     pid_t pid_a = spawn_daemon(wal_a, sock_a, port_a, port_b, 501, 502);
+    close(connect_retry(sock_a)); // sync starts now: after the epoch wait
+    uint64_t start = wb_monotonic_ns();
     bool done = false;
     for (unsigned attempt = 0; attempt < 6000 && !done; attempt++) {
         done = read_named(sock_b, "done", "Y", 1);
@@ -1240,7 +1255,10 @@ static void test_startup(void)
     close(connect_retry(sock));
     // One epoch line for us, one per peer, all fsynced before any packet.
     assert(read_file(epoch, text, sizeof text) == 22 * 9);
-    assert(!memcmp(text, "0000000001 0000000000\n0000000101 0000000000\n", 44));
+    unsigned first_epoch = 0, unused = 1;
+    assert(sscanf(text, "%10u %10u\n", &first_epoch, &unused) == 2 &&
+           first_epoch && !unused &&
+           !memcmp(text + 22, "0000000101 0000000000\n", 22));
 
     // The catch-up port: an authenticated hello within 2 s, one stream at a
     // time, anything else closed at once. 9P keeps working throughout.
@@ -1353,16 +1371,17 @@ static void test_startup(void)
     pid = spawn_args(wifi, NULL);
     close(connect_retry(sock));
     stop_daemon(pid);
-    assert(read_file(epoch, text, sizeof text) == 44 &&
-           !strcmp(text, "0000000006 0000000000\n0000000002 0000000007\n"));
+    uint32_t own_epoch = 0, seen = 0;
+    read_epochs(epoch, 2, &own_epoch, &seen);
+    assert(own_epoch > 5 && seen == 7);
     const char *lines = "0000000009 0000000000\n0000000002 0000000003\n"
                         "0000000077 0000000050\n0000000002 0000000004\n";
     write_file(epoch, lines, strlen(lines), 0600);
     pid = spawn_args(keyed, NULL);
     close(connect_retry(sock));
     stop_daemon(pid);
-    assert(read_file(epoch, text, sizeof text) == 44 &&
-           !strcmp(text, "0000000010 0000000000\n0000000002 0000000004\n"));
+    read_epochs(epoch, 2, &own_epoch, &seen);
+    assert(own_epoch > 9 && seen == 4);
 
     // SIGTERM as soon as a client can connect still stops cleanly (exit 0,
     // socket removed). It used to land before the handlers in ~4% of starts.
@@ -1716,7 +1735,7 @@ static void expect_same(const char *wal_a, const char *wal_b,
 // nonce epochs must survive both restarts.
 static void test_faults(const char *key_path)
 {
-    char wal_a[48], wal_b[48], sock_a[56], sock_b[56], epoch[64], text[128];
+    char wal_a[48], wal_b[48], sock_a[56], sock_b[56], epoch[64];
     temp_name(wal_a, sizeof wal_a, "fa");
     temp_name(wal_b, sizeof wal_b, "fb");
     snprintf(sock_a, sizeof sock_a, "%s.sock", wal_a);
@@ -1818,16 +1837,15 @@ static void test_faults(const char *key_path)
     }
     keys[50] = "/done";
     expect_same(wal_a, wal_b, origins, 2, keys, 51);
-    // Two runs each: own epoch 2, and each saw the other's second epoch.
-    const char *expect[2] = {"0000000002 0000000000\n0000000602 0000000002\n",
-                             "0000000002 0000000000\n0000000601 0000000002\n"};
+    // Two runs each, and each saw the other's second epoch.
     const char *wals[2] = {wal_a, wal_b};
+    uint32_t own[2], seen[2];
     for (unsigned i = 0; i < 2; i++) {
         snprintf(epoch, sizeof epoch, "%s.epoch", wals[i]);
-        assert(read_file(epoch, text, sizeof text) == 44 &&
-               !strcmp(text, expect[i]));
+        read_epochs(epoch, i ? 601 : 602, &own[i], &seen[i]);
         assert(unlink(epoch) == 0 && unlink(wals[i]) == 0);
     }
+    assert(own[0] == seen[1] && own[1] == seen[0]);
 }
 
 static unsigned count_lines(const char *path, const char *needle)
@@ -1993,11 +2011,12 @@ static void remove_node(const char *wal, bool keyed)
     assert(unlink(wal) == 0 && (!keyed || unlink(epoch) == 0));
 }
 
-// B restarts under the same session with another, shorter WAL: A had merged
-// B's old log past where the new one ends, and over 1000 records ahead, so
-// with a key the new log comes over TCP. Then B restarts with that same WAL.
-// After each restart A must hold all of B's log and B's new writes, and no
-// dot may be applied twice.
+// B restarts under the same session with another, shorter WAL file: A had
+// merged B's old log past where the new one ends, and over 1000 records
+// ahead, so with a key the new log comes over TCP. Then B restarts with that
+// same WAL. After each restart A must hold all of B's log and B's new writes,
+// and no dot may be applied twice. The new WAL brings a new epoch file, yet
+// B's epoch must still rise: the keys are per session, not per WAL.
 static void test_peer_restart(const char *key_path)
 {
     char wal_a[48], wal_b[48], wal_n[48], sock_a[56], sock_b[56];
@@ -2018,13 +2037,21 @@ static void test_peer_restart(const char *key_path)
     assert(wait_named(sock_a, "b2199", "b2199"));
     assert(wait_named(sock_b, "a9", "a9"));
     stop_daemon(pid_b);
-    assert(rename(wal_n, wal_b) == 0); // same path: the epoch file stays
-    pid_b = spawn_daemon(wal_b, sock_b, port_b, port_a, 802, 801);
+    pid_b = spawn_daemon(wal_n, sock_b, port_b, port_a, 802, 801);
     write_named(sock_b, "n0", "new1");
     assert(wait_named(sock_a, "n1199", "n1199"));
     assert(wait_named(sock_a, "n0", "new1"));
     stop_daemon(pid_b);
-    pid_b = spawn_daemon(wal_b, sock_b, port_b, port_a, 802, 801);
+    char path[64];
+    uint32_t first = 0, second = 0, own = 0, seen = 0;
+    if (key_path) { // a fresh epoch file, and still a higher epoch
+        snprintf(path, sizeof path, "%s.epoch", wal_b);
+        read_epochs(path, 801, &first, &seen);
+        snprintf(path, sizeof path, "%s.epoch", wal_n);
+        read_epochs(path, 801, &second, &seen);
+        assert(second > first);
+    }
+    pid_b = spawn_daemon(wal_n, sock_b, port_b, port_a, 802, 801);
     write_named(sock_b, "n1", "new2");
     assert(wait_named(sock_a, "n1", "new2"));
     assert(wait_named(sock_b, "b2199", "b2199"));
@@ -2033,11 +2060,20 @@ static void test_peer_restart(const char *key_path)
     sync_key = NULL;
     const char *keys[] = {"/a0", "/a9", "/b0", "/b2199", "/n0", "/n1",
                           "/n2", "/n1199"};
-    expect_same(wal_a, wal_b, origins, 3, keys, 8);
+    expect_same(wal_a, wal_n, origins, 3, keys, 8);
     expect_dots_once(wal_a, origins, 3);
-    expect_dots_once(wal_b, origins, 3);
+    expect_dots_once(wal_n, origins, 3);
+    if (key_path) { // A keeps B's latest epoch
+        uint32_t last = 0;
+        snprintf(path, sizeof path, "%s.epoch", wal_n);
+        read_epochs(path, 801, &last, &seen);
+        snprintf(path, sizeof path, "%s.epoch", wal_a);
+        read_epochs(path, 802, &own, &seen);
+        assert(last > second && seen == last);
+    }
     remove_node(wal_a, key_path);
     remove_node(wal_b, key_path);
+    remove_node(wal_n, key_path);
 }
 
 // B comes back from an older copy of its own WAL: same origin, shorter log.

@@ -500,7 +500,14 @@ static bool open_auth(Daemon *daemon, const Options *options)
     if (got == EPOCH_LINE && options->peer_count == 1)
         peer_epoch[0] = legacy; // file from the single-peer daemon
     ok = ok && own < UINT32_MAX;
+    // Keys depend on the session ids only, so another WAL (a new .epoch
+    // file) under the same session must not reuse an epoch: start at the
+    // clock in seconds when it is ahead. Peers also see it as a restart.
+    time_t seconds = time(NULL);
     daemon->epoch = own + 1;
+    if (seconds > 0 && (uint64_t)seconds < UINT32_MAX &&
+        (uint32_t)seconds > daemon->epoch)
+        daemon->epoch = (uint32_t)seconds;
     for (unsigned i = 0; ok && i < options->peer_count; i++)
         ok = sf_auth_init(&daemon->links[i].auth, key, key_len,
                           options->session, options->peers[i].session,
@@ -519,6 +526,13 @@ static bool open_auth(Daemon *daemon, const Options *options)
         close(daemon->epoch_fd);
         daemon->epoch_fd = -1;
         return false;
+    }
+    // Hold the start until the clock passes our epoch (at most 2 s), so a
+    // later start under this session, with any WAL, gets a higher one.
+    while (seconds > 0 && daemon->epoch <= (uint64_t)seconds + 1 &&
+           (uint64_t)time(NULL) <= daemon->epoch) {
+        struct timespec pause = {0, 50000000};
+        nanosleep(&pause, NULL);
     }
     daemon->auth_on = true;
     return true;
@@ -1379,9 +1393,11 @@ static void sync_rx_play(Daemon *daemon, Link *link, uint64_t now)
         if ((data.len == 2 || data.len >= 10) && data.bytes[0] == 'S' &&
             data.bytes[1] == 'H') {
             // Without a key this is the only restart signal; check it before
-            // `agreed` is compared with the tip.
+            // `agreed` is compared with the tip. Records merged before the
+            // first run id may be from an earlier run: read them again.
             uint64_t run = heartbeat_run(data.bytes, data.len);
-            if (run && link->peer_run && run != link->peer_run)
+            if (run && run != link->peer_run &&
+                (link->peer_run || (!daemon->auth_on && link->rx.agreed)))
                 peer_restarted(link);
             if (run)
                 link->peer_run = run;
