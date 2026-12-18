@@ -1,8 +1,8 @@
 # Walkthrough
 
-A guided tour for engineers who want to read, change, or review etherforge. The README says what the project does and the module docs specify formats and protocols. This document gives the order to read the code in, follows one write through the whole system, and lists the rules a change must keep.
+For engineers who read, change or review etherforge. The README says what the project does; the module docs specify formats and protocols. This document gives a reading order, follows one write through the system, and lists the rules a change must keep.
 
-Plan on reading about 6,000 lines of C. Every function named here exists; `grep -n 'name(' */*.c` finds it.
+Expect about 6,000 lines of C. Every function named here exists; `grep -n 'name(' */*.c` finds it.
 
 ## Contents
 
@@ -25,7 +25,7 @@ semfs    WAL + index + 9P + N-node sync (uses wirebus)
 chrono   process tracer that can log a run into a semfs WAL (uses semfs)
 ```
 
-Style, everywhere: C11 with a C99 fallback, POSIX only, no heap on hot paths (all state in fixed arrays sized by macros in the headers), single-threaded, every function returns `bool` or an enum, and bad input is rejected before anything is changed.
+Style everywhere: C11 with a C99 fallback, POSIX only, no heap on hot paths (all state in fixed arrays sized by macros in the headers), single-threaded, every function returns `bool` or an enum, and bad input is rejected before anything is changed.
 
 ## 2. Build, test, and a first lab
 
@@ -56,7 +56,7 @@ cd / && rm -rf /tmp/ef-lab
 
 ## 3. Reading order
 
-Read bottom up. Each step only depends on the ones before it.
+Read bottom up. Each step depends only on earlier ones.
 
 | Step | File | Start with | What to take away |
 |---|---|---|---|
@@ -83,9 +83,9 @@ A 9P client writes `hello` to `/notes/a`.
 4. `sf_index_commit`:
    - refuses if this node is frozen (a fresh node that has not caught up), retired, or the record cannot fit (`sf_index_can_apply`, plus a free origin slot);
    - stamps the record with this node's origin, the next oseq and `lamport + 1`;
-   - `append_apply`: `sf_wal_append_stamped` writes the record with one `writev`, then `sf_index_apply` applies it. If apply ever failed after the append, the record is truncated away again, so the WAL never holds what replay would reject;
+   - `append_apply`: `sf_wal_append_stamped` writes the record with one `writev`, then `sf_index_apply` applies it. If apply fails after the append, the record is truncated, so the WAL never holds what replay would reject;
    - `sf_wal_sync`: `fsync`, or `F_FULLFSYNC` on macOS (`sf_wal_durable`).
-5. The reply goes back through `client_write`. Only now does the client see success, and the data is on disk.
+5. `client_write` sends the reply. Only now does the client see success, and the data is on disk.
 
 The index after step 4: a slot in `slots[]`, key bytes in `keys[]`, value bytes in `values[]`, found again by an FNV-1a open-addressing hash with at most half the buckets used.
 
@@ -93,14 +93,14 @@ The index after step 4: a slot in `slots[]`, key bytes in `keys[]`, value bytes 
 
 Every node runs the same loop for each peer (a *link*).
 
-**Sending** (`tx_step`, every 2.5 ms):
+Sending (`tx_step`, every 2.5 ms):
 
 1. `make_durable`, when the next record is not on disk yet: nothing leaves the node before it is, so a crash cannot take back a stamp a peer has seen.
 2. `sf_wal_read` gets the next record for this link (`link->next_seq`), and `sf_sync_pack_fragment` cuts it into fragments of at most 1000 record bytes plus a 20-byte header, one fragment per tick. With nothing to send, the payload is a heartbeat (`encode_heartbeat`: WAL tip plus one `(origin, n, lamport)` snapshot per known origin, used for GC).
-3. `link_send` → `wb_send` adds the `wirebus` header and, every K packets, an XOR parity packet. If the 32-bit sequence ran out, a fresh stream is started.
+3. `link_send` → `wb_send` adds the `wirebus` header and, every K packets, an XOR parity packet. When the 32-bit sequence runs out, a fresh stream starts.
 4. `send_udp` → `sf_auth_seal`: ChaCha20 with nonce `epoch || counter`, then HMAC-SHA256, keys derived per (sender, receiver).
 
-**Receiving** (`handle_udp`, then `sync_service` → `sync_rx_play`):
+Receiving (`handle_udp`, then `sync_service` → `sync_rx_play`):
 
 1. `sf_auth_open` checks the tag in constant time, rejects old epochs and replayed counters, decrypts.
 2. `wb_receive` puts the packet in the jitter buffer (or rebuilds a lost one from parity); `wb_sack` answers with a selective ACK; the sender's `wb_retry` resends what is missing if it can still arrive before its playout deadline.
@@ -111,9 +111,9 @@ Every node runs the same loop for each peer (a *link*).
    - appends it to the local WAL with the original stamp, so it is forwarded to the other links (this is how C gets A's writes through B).
 5. On a gap, a playout hole, or a heartbeat showing records not merged yet, `request_resend` asks the peer to restart that link at `agreed + 1`.
 
-**Catch-up** (`bulk_connect`, `bulk_send`, `bulk_receive`). When a link is more than 1000 records behind and the nodes share a key, the sender opens a TCP connection to the same port number. The receiver answers the hello with `agreed + 1`, the sender streams sealed payloads from there, and each one goes through the same `merge_payload` as a `wirebus` payload. When the stream ends or fails, `bulk_close` calls `request_resend` and `wirebus` takes over. A good exercise: run `test_catch_up` in `test_daemon.c` and read the two timings it prints.
+Catch-up (`bulk_connect`, `bulk_send`, `bulk_receive`). When a link is more than 1000 records behind and the nodes share a key, the sender opens a TCP connection to the same port number. The receiver answers the hello with `agreed + 1`, the sender streams sealed payloads from there, and each one goes through the same `merge_payload` as a `wirebus` payload. When the stream ends or fails, `bulk_close` calls `request_resend` and `wirebus` takes over. To see the difference, run `test_catch_up` in `test_daemon.c` and read the two timings it prints.
 
-**Garbage collection.** A deleted key leaves a tombstone. `update_horizon` computes H, the oldest Lamport value every node is known to have passed, from the gossiped snapshots. Tombstones older than H can be dropped. The H in use is logged as a `HORIZON` record first, so a replay drops exactly the same tombstones. A dead node holds H back until an operator runs `semfsd --retire` (section "Retire" in [semfs/DESIGN.md](../semfs/DESIGN.md)).
+Garbage collection: a deleted key leaves a tombstone. `update_horizon` computes H, the oldest Lamport value every node is known to have passed, from the gossiped snapshots. Tombstones older than H can be dropped. The H in use is first logged as a `HORIZON` record, so replay drops exactly the same tombstones. A dead node holds H back until an operator runs `semfsd --retire` (section "Retire" in [semfs/DESIGN.md](../semfs/DESIGN.md)).
 
 ## 6. wirebus internals
 
@@ -126,12 +126,11 @@ Every node runs the same loop for each peer (a *link*).
 - `wb_retry` with `playout_limit` and `eligible`: resend only if `age + RTT95 + 1 ms` still fits before the receiver plays that slot.
 - `expired`: one second without a valid packet closes the receive stream; the owner (semfsd) opens a new one.
 
-`probe.c` is a measuring tool on top of the same API; `mesh.sh` runs it across three machines.
+`probe.c` measures through the same API; `mesh.sh` runs it across three machines.
 
 ## 7. chrono
 
-**chrono** (`chrono_main.c`): `fork` + `execvp`, ignore `SIGINT`/`SIGQUIT` while waiting (like `time(1)`), record START, EXIT and RESOURCE (`getrusage`) events in a fixed ring (`chrono.c`). With `--wal`, `chrono_wal_write` stores the whole run as one record `p/chrono/<start_seconds>-<pid>` through `sf_index_commit`, so a run is never half-stored.
-
+`chrono_main.c`: `fork` + `execvp`, ignore `SIGINT`/`SIGQUIT` while waiting (like `time(1)`), record START, EXIT and RESOURCE (`getrusage`) events in a fixed ring (`chrono.c`). With `--wal`, `chrono_wal_write` stores the whole run as one record `p/chrono/<start_seconds>-<pid>` through `sf_index_commit`, so a run is never half-stored.
 
 ## 8. Invariants and the tests that hold them
 
@@ -149,12 +148,12 @@ Every node runs the same loop for each peer (a *link*).
 
 ## 9. More labs
 
-- **Sanitizers:** `make clean && make test CC="cc -fsanitize=address,undefined -fno-sanitize-recover=all -g"`.
-- **Old compilers:** `make test STD=-std=c99`; on glibc older than 2.17 add `LDLIBS=-lrt`.
-- **Partition and heal:** in the lab above, start A and C alone (each with its own record from `chrono run`), stop them, then start all three. `--members` on every node lists both origins.
-- **Pause a node:** `kill -STOP` one daemon for two seconds, then `kill -CONT`. The receive stream closes, reopens, and a resend catches up (`test_daemon.c` does this).
-- **Look at a WAL:** records are plain bytes. `xxd a.wal | head` shows the `SFW1` magic and the header fields described in [semfs/DESIGN.md](../semfs/DESIGN.md).
-- **Bigger index:** `make -C semfs bench CPPFLAGS="-DSF_INDEX_MAX_ENTRIES=65536 -DSF_INDEX_VALUE_BYTES=67108864"`, then `./bench 60000 256`.
+- Sanitizers: `make clean && make test CC="cc -fsanitize=address,undefined -fno-sanitize-recover=all -g"`.
+- Old compilers: `make test STD=-std=c99`; on glibc older than 2.17 add `LDLIBS=-lrt`.
+- Partition and heal: in the lab above, start A and C alone (each with its own record from `chrono run`), stop them, then start all three. `--members` on every node lists both origins.
+- Pause a node: `kill -STOP` one daemon for two seconds, then `kill -CONT`. The receive stream closes, reopens, and a resend catches up (`test_daemon.c` does this).
+- Look at a WAL: records are plain bytes. `xxd a.wal | head` shows the `SFW1` magic and the header fields described in [semfs/DESIGN.md](../semfs/DESIGN.md).
+- Bigger index: `make -C semfs bench CPPFLAGS="-DSF_INDEX_MAX_ENTRIES=65536 -DSF_INDEX_VALUE_BYTES=67108864"`, then `./bench 60000 256`.
 
 ## 10. Where to make a change
 

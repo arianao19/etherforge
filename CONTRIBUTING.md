@@ -1,6 +1,6 @@
 # Contributing
 
-Patches, bug reports and questions are welcome. Start with [docs/WALKTHROUGH.md](docs/WALKTHROUGH.md); it shows where things live and which rules a change has to keep.
+Patches, bug reports and questions are welcome. Start with [docs/WALKTHROUGH.md](docs/WALKTHROUGH.md); it shows where things live and which rules a change must keep.
 
 ## Reporting a bug
 
@@ -17,7 +17,7 @@ Security problems (for example in `semfs/auth.c` or the sync path): report them 
 - Zero a struct with `memset`, not `= {0}`: gcc before 4.7 warns about it under `-Wextra`, and old compilers are supported.
 - Match the surrounding style: 4-space indent, `snake_case`, module prefix (`sf_`, `wb_`, `chrono_`), lines up to about 80 columns.
 - Comments say why, not what. A known limit is written as `shortcut: <limit>, <when to replace>`.
-- Keep a change small and about one thing.
+- Keep each change small and about one thing.
 
 ## Tests
 
@@ -32,7 +32,7 @@ make clean && make test CC="cc -fsanitize=address,undefined -fno-sanitize-recove
 make clean
 ```
 
-If you touched merge, sync or GC code, also run `make -C semfs stress`. If you touched portability code, run the suite on at least one Linux and one BSD or macOS system and say which ones in the patch description. CI runs Linux and macOS (C11, C99, sanitizers) and FreeBSD.
+If you touched merge, sync or GC code, also run `make -C semfs stress`. If you touched portability code, run the suite on at least one Linux and one BSD or macOS system and name them in the patch description. CI runs Linux and macOS (C11, C99, sanitizers) and FreeBSD.
 
 ## Documentation
 

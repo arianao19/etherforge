@@ -4,17 +4,17 @@
 
 `chrono` runs a command and records when it started, when it ended, and what resources it used:
 
-- Records monotonic-timestamped events into a fixed-size ring buffer provided by the caller.
+- Events carry monotonic timestamps and go into a fixed-size ring buffer supplied by the caller.
 - No heap allocation on the recording path.
-- The first phase is limited to its own child processes (`chrono run -- CMD ...`); it does not attach to other processes and does not trace kernel syscalls yet.
+- The first phase covers only its own child processes (`chrono run -- CMD ...`). It does not attach to other processes and does not trace kernel syscalls yet.
 
 ## Principles and guardrails
 
 - C11, plus POSIX calls for the monotonic clock and child processes.
 - Fixed-size 48-byte event record; `CLOCK_MONOTONIC` timestamp in nanoseconds.
-- The ring has a fixed capacity; when full, the oldest event is overwritten and the `dropped` counter increases.
-- `seq` is monotonic starting at 1, assigned by the ring; `seq` gaps do not occur in the local ring because overwrites are marked as `dropped`.
-- The tracer does not attach to processes owned by other users; only to child processes it creates itself.
+- The ring has a fixed capacity. When it is full, the oldest event is overwritten and `dropped` is incremented.
+- The ring assigns `seq`, starting at 1. The local ring has no `seq` gaps, because overwrites are counted in `dropped`.
+- The tracer attaches only to child processes it creates, never to processes owned by other users.
 
 ## Event structure
 
@@ -29,9 +29,9 @@
 | `kind` | 2 | event kind |
 | `flags` | 2 | future flags |
 
-Fixed total of 48 bytes. Event kinds: `START`, `STOP`, `MARK`, `SYSCALL`, `SIGNAL`, `EXIT`, `SAMPLE`, `RESOURCE`. For `RESOURCE`: `arg0 = maxrss_bytes`, `arg1 = user_cpu_ns`, `code = sys_cpu_ns`. Telemetry is taken with `getrusage(RUSAGE_CHILDREN)` after `waitpid`; `ru_maxrss` is normalized to bytes (macOS already reports bytes, Linux/FreeBSD are multiplied by 1024).
+Total 48 bytes. Event kinds: `START`, `STOP`, `MARK`, `SYSCALL`, `SIGNAL`, `EXIT`, `SAMPLE`, `RESOURCE`. For `RESOURCE`: `arg0 = maxrss_bytes`, `arg1 = user_cpu_ns`, `code = sys_cpu_ns`. Telemetry is taken with `getrusage(RUSAGE_CHILDREN)` after `waitpid`; `ru_maxrss` is normalized to bytes (macOS already reports bytes, Linux/FreeBSD are multiplied by 1024).
 
-The `chrono run` CLI supports `--summary` (one compact line `summary events=... dropped=... exit=... duration_ns=... user_ns=... sys_ns=... maxrss_bytes=...`) and `--filter K1,K2,...` (`ALL`, `START`, `EXIT`, `RESOURCE`, etc.; unknown names exit with code 2).
+`chrono run` supports `--summary` (one compact line `summary events=... dropped=... exit=... duration_ns=... user_ns=... sys_ns=... maxrss_bytes=...`) and `--filter K1,K2,...` (`ALL`, `START`, `EXIT`, `RESOURCE`, etc.; unknown names exit with code 2).
 
 ## CLI output format
 
@@ -42,22 +42,22 @@ seq=1 ts_ns=... kind=START pid=123 code=0 arg0=0 arg1=0
 seq=2 ts_ns=... kind=EXIT pid=123 code=0 arg0=... arg1=0
 ```
 
-`chrono run -- CMD [ARGS...]` runs the child via `fork`/`execvp`, records `START` before waiting, `EXIT` after `waitpid` with `code` set to the exit status (or `128 + signal`) and `arg0` to the duration in ns, then `RESOURCE` from `getrusage`. The CLI exit code follows the child status: the child's own exit code, `128 + n` if it was killed by signal n, 127 if the command was not found and 126 if it could not be executed (shell convention; the `execvp` error message is printed to stderr). While waiting for the child, `chrono` ignores SIGINT and SIGQUIT like `time(1)`: Ctrl-C from the terminal stops the child, and `chrono` still prints and stores the result.
+`chrono run -- CMD [ARGS...]` starts the child with `fork`/`execvp`, records `START` before waiting, `EXIT` after `waitpid` with `code` set to the exit status (or `128 + signal`) and `arg0` to the duration in ns, then `RESOURCE` from `getrusage`. The CLI exits with the child's status: its own exit code, `128 + n` if it was killed by signal n, 127 if the command was not found and 126 if it could not be executed (shell convention; the `execvp` error message is printed to stderr). While waiting for the child, `chrono` ignores SIGINT and SIGQUIT like `time(1)`: Ctrl-C from the terminal stops the child, and `chrono` still prints and stores the result.
 
 ## `semfs` WAL integration
 
-`chrono_wal.h`/`chrono_wal.c` write the event ring to the `semfs` WAL (`SFW1`) with no heap on the recording path:
+`chrono_wal.h`/`chrono_wal.c` write the event ring to the `semfs` WAL (`SFW1`), with no heap on the recording path:
 
 - One run = one file = one WAL record. Key `p/chrono/<start_seconds>-<pid>` (semfs path namespace `p`; `<start_seconds>` is the Unix time when `chrono` started, recorded before `fork`). Value: all events produced by `chrono_format_event`, one line per event ending in a newline.
-- `chrono run --wal PATH -- CMD...` opens/creates the WAL (`repair_tail=true`), loads the semfs index, then writes the run with a single `sf_index_commit` (capacity preflight, so the WAL can always be replayed by `semfsd`) and `fsync`. One record means a run is never stored half-written, and it uses only one index slot.
-- The OS can reuse PIDs. If the same name already exists (same PID in the same second), the next run gets a `.1`, `.2`, etc. suffix; an older run is never overwritten.
-- The `/chrono` listing is sorted lexicographically, so it is in start-time order (until the year 2286, when Unix time becomes 11 digits).
-- Failure to open/write the WAL makes the CLI exit with code 1 (fail-closed); the ring is still built first.
+- `chrono run --wal PATH -- CMD...` opens/creates the WAL (`repair_tail=true`), loads the semfs index, then writes the run with a single `sf_index_commit` (capacity preflight, so the WAL can always be replayed by `semfsd`) and `fsync`. With one record, a run is never half-written and takes one index slot.
+- The OS can reuse PIDs. If the name already exists (same PID in the same second), the new run gets a `.1`, `.2`, etc. suffix; an older run is never overwritten.
+- The `/chrono` listing sorts lexicographically, which is start-time order (until the year 2286, when Unix time becomes 11 digits).
+- If the WAL cannot be opened or written, the CLI exits with code 1 (fail-closed); the ring is still built first.
 
 ## Core API
 
 - `chrono_ring_init(ring, storage, capacity)`: binds the ring to fixed storage owned by the caller.
-- `chrono_record(ring, ts_ns, kind, pid, code, arg0, arg1)`: adds an event; `false` only for invalid arguments.
+- `chrono_record(ring, ts_ns, kind, pid, code, arg0, arg1)`: adds an event; returns `false` only for invalid arguments.
 - `chrono_ring_count/at`: reads events from the oldest without copying.
 - `chrono_format_event`: formats one event into a caller buffer.
 - `chrono_wal_write(path, ring, pid, started)`: writes the whole ring as a single file `/chrono/<started>-<pid>` in the `semfs` WAL.
@@ -77,4 +77,4 @@ seq=2 ts_ns=... kind=EXIT pid=123 code=0 arg0=... arg1=0
 ## Next steps
 
 - Per-OS child observation backend (e.g. ptrace/ktrace on FreeBSD/Linux, or instrumenting `chrono_record` inside the child), still limited to its own child processes.
-- Periodic sample events and binary/text export; still zero heap on the hot path.
+- Periodic sample events and binary/text export, still with no heap on the hot path.

@@ -12,7 +12,7 @@ First public release.
 
 - `wirebus`: UDP transport v2 with adaptive jitter buffer, selective ACK, deadline-aware retry and XOR parity; `probe` for measurements.
 - `semfs`: WAL `SFW1` (v1 and v2 records), fixed-arena index with tags and edges, 9P2000 over `AF_UNIX`, FUSE3 adapter, `semfsd` with N-node sync (version vectors, last-writer-wins on `(lamport, origin)`, relay, tombstone GC by gossiped horizon, `--retire` for dead nodes), optional ChaCha20 + HMAC-SHA256 sync encryption.
-- `chrono`: process tracer (`chrono run`), each run stored as one WAL record.
+- `chrono`: process tracer (`chrono run`), each run stored as one WAL record at `/chrono/<start_seconds>-<pid>`, one line per event.
 
 ### Wire and file formats
 
@@ -25,10 +25,9 @@ First public release.
 
 - WAL replay reads through a 320 KiB window instead of two `pread` calls per record: 3.4x to 5.6x faster startup.
 - Sync packs small records into one 2.5 ms slot: 122 to 363 KB/s with 316-byte records.
-- Catch-up over TCP: 100,000 records of 316 B in 0.36 s instead of 85 s (0.363 to 86 MB/s on localhost).
-- `make_durable` runs only when a record not yet on disk is about to leave, not every 2.5 ms slot; `sf_wal_read` reads through a window and append no longer seeks per record. Together with not streaming back to a peer that is streaming to us: 57 to 86 MB/s for the catch-up above.
+- Catch-up over TCP: 100,000 records of 316 B in 0.36 s instead of 85 s (localhost: 0.363 MB/s on `wirebus` alone, 86 MB/s over TCP).
+- `make_durable` runs only when a record not yet on disk is about to leave, not every 2.5 ms slot; `sf_wal_read` reads through a window and append no longer seeks per record. With no stream back to a peer that is streaming to us, TCP catch-up went from 57 to 86 MB/s.
 - The WAL keeps one read cursor per reader: with several sync links a read no longer rescans the log (4 ms to 1.8 us per read at 40,000 records).
-- `chrono` stores a run at `/chrono/<start_seconds>-<pid>`, one line per event.
 
 ### Testing
 
