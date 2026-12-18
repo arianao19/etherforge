@@ -88,6 +88,8 @@ typedef struct {
     bool bulk_in;        // the peer streams its log to us over TCP
     uint64_t bulk_retry; // no outgoing catch-up to this peer before then
     uint64_t rejected;   // last record logged as rejected
+    uint64_t peer_run;   // run id in the peer's heartbeats; 0: none seen yet
+    uint32_t run_epoch;  // highest peer epoch whose restart reset `rx`
 } Link;
 
 // TCP catch-up. wirebus plays one packet per 2.5 ms slot, ~400 KB/s, which
@@ -141,6 +143,8 @@ typedef struct {
     DaemonClient clients[SF_DAEMON_CLIENTS];
     int bulk_listen;
     Bulk bulk_out, bulk_in;
+    uint64_t run;    // random per start, in heartbeats: peers see a restart
+    bool self_behind; // peers hold writes of our origin that our WAL lacks
 } Daemon;
 
 static Daemon daemon_state;
@@ -469,6 +473,21 @@ static bool open_auth(Daemon *daemon, const Options *options)
     return true;
 }
 
+// Only has to differ between two starts: urandom, else clock and pid.
+static uint64_t new_run_id(void)
+{
+    uint64_t id = 0;
+    int fd = open("/dev/urandom", O_RDONLY);
+    if (fd >= 0) {
+        if (read(fd, &id, sizeof id) != (ssize_t)sizeof id)
+            id = 0;
+        close(fd);
+    }
+    if (!id)
+        id = (uint64_t)time(NULL) << 32 ^ (uint64_t)getpid() << 8 ^ now_us();
+    return id ? id : 1;
+}
+
 static bool open_sync(Daemon *daemon, const Options *options)
 {
     if (options->key_path && !open_auth(daemon, options))
@@ -528,6 +547,7 @@ static bool open_sync(Daemon *daemon, const Options *options)
     daemon->link_count = options->peer_count;
     daemon->sync_fd = fd;
     daemon->sync_on = true;
+    daemon->run = new_run_id();
     // Catch-up only with keys: unauthenticated sync gets no new listener.
     int tcp = daemon->auth_on ? socket(family, SOCK_STREAM, 0) : -1;
     if (tcp >= 0 &&
@@ -766,9 +786,10 @@ static bool client_write(DaemonClient *client)
 }
 
 // Heartbeat: 'S' 'H' tip[8] count[1] then count x (origin[4] n[8] lamport[8]).
-// Older peers send 2 or 10 bytes (no gossip); both are still accepted.
+// Older peers send 2 or 10 bytes (no gossip); both are still accepted. An
+// entry with origin 0 carries the sender's run id in n; older nodes skip it.
 enum { SF_GOSSIP_HEAD = 11, SF_GOSSIP_ENTRY = 20 };
-_Static_assert(SF_GOSSIP_HEAD + (SF_INDEX_ORIGINS_MAX + 1) * SF_GOSSIP_ENTRY <=
+_Static_assert(SF_GOSSIP_HEAD + (SF_INDEX_ORIGINS_MAX + 2) * SF_GOSSIP_ENTRY <=
                    SF_SYNC_HEADER + SF_SYNC_CHUNK,
                "gossip must fit one heartbeat payload");
 
@@ -810,6 +831,11 @@ static size_t encode_heartbeat(const Daemon *daemon, uint8_t *payload)
         len += SF_GOSSIP_ENTRY;
         count++;
     }
+    put_be(payload + len, 0, 4);
+    put_be(payload + len + 4, daemon->run, 8);
+    put_be(payload + len + 12, 0, 8);
+    len += SF_GOSSIP_ENTRY;
+    count++;
     payload[10] = (uint8_t)count;
     return len;
 }
@@ -849,6 +875,24 @@ static void update_horizon(Daemon *daemon)
     index->gc_candidate = horizon;
 }
 
+// A peer holds write oseq of our own origin, which our WAL lacks: it was
+// restored from an older copy. New writes would reuse those dots, and peers
+// would drop them as duplicates, so refuse local writes from now on.
+static void check_self(Daemon *daemon, uint32_t origin, uint64_t oseq)
+{
+    SfIndex *index = &daemon->index;
+    uint64_t have = sf_index_vv(index, origin);
+    if (daemon->self_behind || !origin || origin != index->self ||
+        oseq <= have)
+        return;
+    daemon->self_behind = true;
+    index->frozen = true;
+    fprintf(stderr, "semfsd: a peer holds write %" PRIu64 " of this node, "
+                    "whose WAL ends at %" PRIu64 " (restored from an older "
+                    "copy?); local writes are refused\n",
+            oseq, have);
+}
+
 static void merge_gossip(Daemon *daemon, Link *link, const uint8_t *p,
                          size_t len)
 {
@@ -858,6 +902,7 @@ static void merge_gossip(Daemon *daemon, Link *link, const uint8_t *p,
     for (size_t at = SF_GOSSIP_HEAD; at < len; at += SF_GOSSIP_ENTRY) {
         uint32_t origin = (uint32_t)get_be(p + at, 4);
         uint64_t n = get_be(p + at + 4, 8), lamport = get_be(p + at + 12, 8);
+        check_self(daemon, origin, n);
         if (!origin || origin == daemon->index.self)
             continue;
         Member *m = NULL;
@@ -1004,6 +1049,37 @@ static void request_resend(Link *link)
     link->resend_pending = true;
 }
 
+// The peer restarted: `agreed` counted its previous run's log, which the new
+// one need not extend. Read it again from 1; merge dedups by dot.
+static void peer_restarted(Link *link)
+{
+    sf_sync_rx_init(&link->rx);
+    link->peer_run = 0;
+    link->rejected = 0;
+    request_resend(link);
+}
+
+// A higher authentic epoch, first seen on UDP or TCP, is a new peer run.
+static void peer_epoch(Link *link, uint32_t epoch)
+{
+    if (epoch <= link->run_epoch)
+        return;
+    link->run_epoch = epoch;
+    peer_restarted(link);
+}
+
+// Run id from a heartbeat's origin-0 entry; 0 if the peer sends none.
+static uint64_t heartbeat_run(const uint8_t *p, size_t len)
+{
+    if (len < SF_GOSSIP_HEAD ||
+        len != SF_GOSSIP_HEAD + (size_t)p[10] * SF_GOSSIP_ENTRY)
+        return 0;
+    for (size_t at = SF_GOSSIP_HEAD; at < len; at += SF_GOSSIP_ENTRY)
+        if (!get_be(p + at, 4))
+            return get_be(p + at + 4, 8);
+    return 0;
+}
+
 // One sync payload from the link's peer, over UDP or TCP.
 static enum SfSyncResult merge_payload(Daemon *daemon, Link *link,
                                        const uint8_t *bytes, size_t len)
@@ -1017,6 +1093,12 @@ static enum SfSyncResult merge_payload(Daemon *daemon, Link *link,
         // The stalled link offers the same record again every 20 ms (and
         // every TCP retry); one line per record, not ~30 a second forever.
         link->rejected = seq;
+        SfStamp stamp;
+        if (sf_wal_parse_record(link->rx.record, link->rx.total, NULL, NULL,
+                                NULL, NULL, NULL, NULL)) {
+            sf_wal_record_stamp(link->rx.record, &stamp);
+            check_self(daemon, stamp.origin, stamp.oseq);
+        }
         fprintf(stderr, "semfsd: rejected record %" PRIu64
                         " from peer session %" PRIu32 "\n",
                 seq, link->session);
@@ -1057,6 +1139,13 @@ static void sync_rx_play(Daemon *daemon, Link *link, uint64_t now)
         }
         if ((data.len == 2 || data.len >= 10) && data.bytes[0] == 'S' &&
             data.bytes[1] == 'H') {
+            // Without a key this is the only restart signal; check it before
+            // `agreed` is compared with the tip.
+            uint64_t run = heartbeat_run(data.bytes, data.len);
+            if (run && link->peer_run && run != link->peer_run)
+                peer_restarted(link);
+            if (run)
+                link->peer_run = run;
             uint64_t tip = data.len >= 10 ? get_be(data.bytes + 2, 8) : 0;
             // Peer is idle with records we have not merged: something was
             // lost; tx_step rate-limits the request.
@@ -1067,7 +1156,7 @@ static void sync_rx_play(Daemon *daemon, Link *link, uint64_t now)
             merge_gossip(daemon, link, data.bytes, data.len);
             // A fresh node writes once caught up with every peer: its stamps
             // then exceed any tombstone horizon those peers relied on.
-            bool all = daemon->index.frozen;
+            bool all = daemon->index.frozen && !daemon->self_behind;
             for (unsigned i = 0; all && i < daemon->link_count; i++)
                 all = daemon->links[i].caught_up;
             if (all)
@@ -1162,14 +1251,14 @@ static int bulk_read_hello(Bulk *bulk)
     return 1;
 }
 
-static bool bulk_open_hello(Bulk *bulk, SfAuth *auth, uint64_t *seq)
+static bool bulk_open_hello(Bulk *bulk, SfAuth *auth, uint64_t *seq,
+                            bool *advanced)
 {
     uint8_t plain[BULK_HELLO_WIRE];
     size_t len = 0;
-    bool advanced = false;
     if (get_be(bulk->hello, 2) != BULK_HELLO_WIRE - 2 ||
         !sf_auth_open(auth, bulk->hello + 2, BULK_HELLO_WIRE - 2, plain,
-                      sizeof plain, &len, &advanced) ||
+                      sizeof plain, &len, advanced) ||
         len != BULK_HELLO || plain[0] != 'S' || plain[1] != 'B' ||
         plain[2] != 1)
         return false;
@@ -1252,9 +1341,14 @@ static void bulk_send(Daemon *daemon, uint64_t now)
     }
     if (!bulk->ready) {
         uint64_t from = 0;
+        bool advanced = false;
         int got = bulk_read_hello(bulk);
-        if (got > 0 && (!bulk_open_hello(bulk, &link->bulk_auth, &from) ||
-                        !from || from > daemon->wal.next_seq))
+        if (got > 0 && !bulk_open_hello(bulk, &link->bulk_auth, &from,
+                                        &advanced))
+            got = -1;
+        if (advanced)
+            peer_epoch(link, link->bulk_auth.peer_epoch);
+        if (got > 0 && (!from || from > daemon->wal.next_seq))
             got = -1;
         if (got < 0)
             bulk_close(daemon, bulk, now);
@@ -1311,10 +1405,15 @@ static void bulk_receive(Daemon *daemon, uint64_t now)
     if (!bulk->link) {
         int got = bulk_read_hello(bulk);
         uint64_t ignored = 0;
+        bool advanced = false;
         Link *link = NULL;
         for (unsigned i = 0; got > 0 && !link && i < daemon->link_count; i++)
-            if (bulk_open_hello(bulk, &daemon->links[i].bulk_auth, &ignored))
+            if (bulk_open_hello(bulk, &daemon->links[i].bulk_auth, &ignored,
+                                &advanced))
                 link = &daemon->links[i];
+        // Before the reply: a restarted sender is read again from 1.
+        if (link && advanced)
+            peer_epoch(link, link->bulk_auth.peer_epoch);
         // Reply with where to start: no gap, nothing merged twice.
         if (got > 0 && (!link || !bulk_queue_hello(bulk, &link->bulk_auth,
                                                    link->rx.agreed + 1) ||
@@ -1435,8 +1534,16 @@ static void handle_udp(Daemon *daemon)
             !sf_auth_open(&link->auth, buffer, len, buffer, sizeof buffer,
                           &len, &advanced))
             continue;
-        if (advanced && !save_epochs(daemon))
-            fprintf(stderr, "semfsd: cannot persist peer epoch\n");
+        if (advanced) {
+            if (!save_epochs(daemon))
+                fprintf(stderr, "semfsd: cannot persist peer epoch\n");
+            // The new run's wirebus stream starts over at 1: take it now,
+            // not after the old one times out. Old heartbeats go with it.
+            (void)wb_init(&link->in_tx_unused, &link->in_rx,
+                          link->in_tx_unused.cfg);
+            link->peer_run = 0;
+            peer_epoch(link, link->auth.peer_epoch);
+        }
         got = (ssize_t)len;
         if (got < 4)
             continue;

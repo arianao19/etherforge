@@ -1871,6 +1871,179 @@ static void test_capacity(const char *key_path)
     }
 }
 
+// Fresh WAL with files /<c>0 .. /<c>(count - 1), each holding its own name.
+static uint32_t seed_files(const char *path, char c, unsigned count)
+{
+    SfWal w;
+    static SfIndex idx;
+    assert(sf_wal_open(&w, path, true, true) && sf_index_load(&idx, &w) &&
+           sf_index_ensure_self(&idx, &w));
+    char key[16];
+    for (unsigned i = 0; i < count; i++) {
+        int n = snprintf(key, sizeof key, "p/%c%u", c, i);
+        assert(sf_index_commit(&idx, &w, SF_WAL_PUT, (const uint8_t *)key,
+                               (size_t)n, (const uint8_t *)key + 2,
+                               (size_t)n - 2, NULL));
+    }
+    assert(sf_index_vv(&idx, idx.self) == count && sf_wal_close(&w));
+    return idx.self;
+}
+
+typedef struct {
+    uint32_t origin;
+    uint64_t dots;
+} DotCount;
+
+static bool count_dots(void *ctx, unsigned op, uint64_t seq,
+                       const SfStamp *stamp, const uint8_t *key,
+                       size_t key_len, const uint8_t *value, size_t value_len)
+{
+    DotCount *count = ctx;
+    (void)op, (void)seq, (void)key, (void)key_len, (void)value,
+        (void)value_len;
+    count->dots += stamp && stamp->origin == count->origin && stamp->oseq;
+    return true;
+}
+
+// Every dot of each origin is in the WAL exactly once: none applied twice.
+static void expect_dots_once(const char *path, const uint32_t *origins,
+                             unsigned count)
+{
+    SfWal w;
+    static SfIndex idx;
+    assert(sf_wal_open(&w, path, false, false) && sf_index_load(&idx, &w));
+    for (unsigned i = 0; i < count; i++) {
+        DotCount dots = {origins[i], 0};
+        assert(sf_wal_scan(&w, count_dots, &dots));
+        assert(dots.dots == sf_index_vv(&idx, origins[i]) && dots.dots);
+    }
+    assert(sf_wal_close(&w));
+}
+
+static void remove_node(const char *wal, bool keyed)
+{
+    char epoch[64];
+    snprintf(epoch, sizeof epoch, "%s.epoch", wal);
+    assert(unlink(wal) == 0 && (!keyed || unlink(epoch) == 0));
+}
+
+// B restarts under the same session with another, shorter WAL: A had merged
+// B's old log past where the new one ends, and over 1000 records ahead, so
+// with a key the new log comes over TCP. Then B restarts with that same WAL.
+// After each restart A must hold all of B's log and B's new writes, and no
+// dot may be applied twice.
+static void test_peer_restart(const char *key_path)
+{
+    char wal_a[48], wal_b[48], wal_n[48], sock_a[56], sock_b[56];
+    temp_name(wal_a, sizeof wal_a, "ra");
+    temp_name(wal_b, sizeof wal_b, "rb");
+    temp_name(wal_n, sizeof wal_n, "rn");
+    snprintf(sock_a, sizeof sock_a, "%s.sock", wal_a);
+    snprintf(sock_b, sizeof sock_b, "%s.sock", wal_b);
+    uint32_t origins[3] = {seed_files(wal_a, 'a', 10),
+                           seed_files(wal_b, 'b', 2200),
+                           seed_files(wal_n, 'n', 1200)};
+    uint16_t port_a = free_port(), port_b = free_port();
+    while (port_b == port_a)
+        port_b = free_port();
+    sync_key = key_path;
+    pid_t pid_a = spawn_daemon(wal_a, sock_a, port_a, port_b, 801, 802);
+    pid_t pid_b = spawn_daemon(wal_b, sock_b, port_b, port_a, 802, 801);
+    assert(wait_named(sock_a, "b2199", "b2199"));
+    assert(wait_named(sock_b, "a9", "a9"));
+    stop_daemon(pid_b);
+    assert(rename(wal_n, wal_b) == 0); // same path: the epoch file stays
+    pid_b = spawn_daemon(wal_b, sock_b, port_b, port_a, 802, 801);
+    write_named(sock_b, "n0", "new1");
+    assert(wait_named(sock_a, "n1199", "n1199"));
+    assert(wait_named(sock_a, "n0", "new1"));
+    stop_daemon(pid_b);
+    pid_b = spawn_daemon(wal_b, sock_b, port_b, port_a, 802, 801);
+    write_named(sock_b, "n1", "new2");
+    assert(wait_named(sock_a, "n1", "new2"));
+    assert(wait_named(sock_b, "b2199", "b2199"));
+    stop_daemon(pid_a);
+    stop_daemon(pid_b);
+    sync_key = NULL;
+    const char *keys[] = {"/a0", "/a9", "/b0", "/b2199", "/n0", "/n1",
+                          "/n2", "/n1199"};
+    expect_same(wal_a, wal_b, origins, 3, keys, 8);
+    expect_dots_once(wal_a, origins, 3);
+    expect_dots_once(wal_b, origins, 3);
+    remove_node(wal_a, key_path);
+    remove_node(wal_b, key_path);
+}
+
+// B comes back from an older copy of its own WAL: same origin, shorter log.
+// Its next writes would reuse dots A already holds with other contents, and
+// A would drop them as duplicates. Once A shows it holds more of B's writes,
+// B must refuse local writes, and its WAL must gain no dot of its own.
+static void test_restore_backup(void)
+{
+    char wal_a[48], wal_b[48], copy[48], sock_a[56], sock_b[56], log[56];
+    static char bytes[1 << 16];
+    temp_name(wal_a, sizeof wal_a, "sa");
+    temp_name(wal_b, sizeof wal_b, "sb");
+    temp_name(copy, sizeof copy, "sc");
+    snprintf(sock_a, sizeof sock_a, "%s.sock", wal_a);
+    snprintf(sock_b, sizeof sock_b, "%s.sock", wal_b);
+    snprintf(log, sizeof log, "%s.log", wal_b);
+    uint32_t origin_a = seed_files(wal_a, 'a', 5);
+    uint32_t origin_b = seed_files(wal_b, 'b', 20);
+    size_t len = read_file(wal_b, bytes, sizeof bytes);
+    assert(len && len < sizeof bytes - 1);
+    write_file(copy, bytes, len, 0600);
+    uint16_t port_a = free_port(), port_b = free_port();
+    while (port_b == port_a)
+        port_b = free_port();
+    pid_t pid_a = spawn_daemon(wal_a, sock_a, port_a, port_b, 901, 902);
+    pid_t pid_b = spawn_daemon(wal_b, sock_b, port_b, port_a, 902, 901);
+    write_named(sock_b, "b0", "later1");
+    write_named(sock_b, "b1", "later2");
+    assert(wait_named(sock_a, "b1", "later2"));
+    assert(wait_named(sock_b, "a4", "a4"));
+    stop_daemon(pid_b);
+    assert(rename(copy, wal_b) == 0);
+    char text[3][16];
+    snprintf(text[0], sizeof text[0], "%u", port_b);
+    snprintf(text[1], sizeof text[1], "127.0.0.1:%u", port_a);
+    snprintf(text[2], sizeof text[2], "%u", 902);
+    char *args[] = {"semfsd", "--wal", wal_b, "--socket", sock_b,
+                    "--sync-port", text[0], "--sync-peer", text[1],
+                    "--sync-session", text[2], "--sync-peer-session", "901",
+                    NULL};
+    pid_b = spawn_args(args, log);
+    close(connect_retry(sock_b));
+    for (unsigned tries = 0;
+         !count_lines(log, "local writes are refused") && tries < 500; tries++)
+        sleep_ms(10);
+    assert(count_lines(log, "local writes are refused") == 1);
+    int fd = connect_retry(sock_b);
+    client_version(fd);
+    client_attach(fd, 1);
+    assert(client_walk(fd, 1, 2, "b2", 0, 2) && client_open(fd, 2, 1, 3));
+    assert(!client_try_write(fd, 2, "reused", 4));
+    close(fd);
+    assert(read_named(sock_a, "b0", "later1", 6));
+    assert(wait_named(sock_b, "a4", "a4")); // still merges other origins
+    stop_daemon(pid_a);
+    stop_daemon(pid_b);
+    const char *wals[2] = {wal_a, wal_b};
+    uint64_t expect[2] = {22, 20};
+    for (unsigned i = 0; i < 2; i++) {
+        SfWal w;
+        static SfIndex idx;
+        assert(sf_wal_open(&w, wals[i], false, false) &&
+               sf_index_load(&idx, &w));
+        assert(sf_index_vv(&idx, origin_b) == expect[i] &&
+               sf_index_vv(&idx, origin_a) == 5);
+        assert(sf_wal_close(&w));
+    }
+    assert(unlink(log) == 0);
+    remove_node(wal_a, false);
+    remove_node(wal_b, false);
+}
+
 int main(int argc, char **argv)
 {
     const char *chrono_path = argc > 1 ? argv[1] : "../chrono/chrono";
@@ -2004,6 +2177,9 @@ int main(int argc, char **argv)
            close(key_fd) == 0);
     test_faults(key_path);
     test_capacity(key_path);
+    test_peer_restart(NULL);
+    test_peer_restart(key_path);
+    test_restore_backup();
     assert(unlink(key_path) == 0);
     puts("daemon tests passed");
     return 0;

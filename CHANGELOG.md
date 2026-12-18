@@ -21,6 +21,7 @@ All notable changes are listed here. Dates are UTC. Format: [Keep a Changelog](h
 - semfs: a rename near the slot limit could stop halfway, leaving a tag on the old name. It is now refused before the first record.
 - semfsd: a SIGTERM right after start could kill the daemon before its signal handlers were set, without an `fsync`.
 - semfsd: a rejected peer record was logged every 20 ms; it is now logged once.
+- semfsd: a peer that restarted under the same `--sync-session` with a different, shorter WAL had its records up to the old position dropped, and its TCP catch-up refused, until the receiver restarted. A receiver now reads a restarted peer's log again from the start (restart seen from the peer's epoch with `--sync-key`, from a run id in the heartbeat without). A node restored from an older copy of its own WAL refuses local writes once a peer shows it holds more of that node's writes, so its new writes no longer reuse dots that peers drop.
 - chrono: a failed write of the event output now exits 1. SIGINT and SIGQUIT are ignored from before `fork`, not after.
 - Docs: macOS benchmark figures are medians of 5 runs on the internal SSD (the table said USB SSD); limits of tail repair, replay, flushing, rename, the replay window and TCP catch-up after restarts are stated.
 

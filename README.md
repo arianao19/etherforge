@@ -285,7 +285,7 @@ sh mesh.sh 30 42                                           # 3-node test (needs 
 | Single writer | Inter-process `fcntl` lock + in-process dev/inode registry. A second writer fails instead of overwriting |
 | Sync consistency | Nodes that have received each other's logs hold the same contents per key and equal version vectors (strong eventual consistency), tested against a random oracle (`test_converge`) |
 | Conflicts | Concurrent writes to the same key: the largest `(lamport, origin)` stamp wins on every node, including against a delete (tombstone). No rebase, no rollback |
-| Duplicate / lost writes | Dedup per `(origin, oseq)` dot. Rejected (fail-closed): a hole in one origin's stream, a node's own dot coming back (backup restore), a foreign node with a stamp below the GC horizon |
+| Duplicate / lost writes | Dedup per `(origin, oseq)` dot. Rejected (fail-closed): a hole in one origin's stream, a node's own dot coming back (backup restore; that node then refuses local writes), a foreign node with a stamp below the GC horizon |
 | Rename | Separate records: write the new name, delete the old one, then move tags and edges. A crash in between leaves both names, or tags still on the old name, never neither name |
 | Sync packets (with `--sync-key`) | ChaCha20 + HMAC-SHA256 (see [Security](#security)). Forged, corrupt, or replayed packets from an old session are dropped like lost packets |
 
