@@ -116,6 +116,8 @@ You need a C99 or newer compiler and `make` (GNU or BSD). The default is `-std=c
 | `make -C semfs semfs_fuse` | Build the FUSE adapter (needs fuse3) |
 | `sh semfs/test_fuse_mount.sh` | Real kernel FUSE mount test (manual, does not change system configuration) |
 | `sh semfs/test_9p_mount.sh` | Linux v9fs mount of `semfsd` (manual, needs `sudo` for `mount`) |
+| `sh semfs/test_crash.sh [CYCLES] [SEED]` | Linux v9fs: a writer creates, rewrites, appends, renames and deletes files while `semfsd` is SIGKILLed at random; after each restart the tree must match a reference built from the operations that returned success (manual, needs `sudo`) |
+| `make -C semfs test_powerloss` | Power-cut check: `write` reports each flushed write, `check` verifies them after the machine's power was cut and it rebooted (manual; see the comment in `test_powerloss.c`) |
 | `make -C wirebus test-probe` | Test `probe` v2 on loopback |
 
 `-Werror` is off by default so new warnings in newer compilers do not break the build.

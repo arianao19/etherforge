@@ -51,6 +51,9 @@ test_gc: test_gc.c index.c wal.c index.h wal.h
 bench: bench.c index.c wal.c index.h wal.h $(WB_DIR)/monotime.h
 	$(CC) $(CFLAGS) -o $@ bench.c index.c wal.c $(LDLIBS)
 
+test_powerloss: test_powerloss.c index.c wal.c index.h wal.h
+	$(CC) $(CFLAGS) -o $@ test_powerloss.c index.c wal.c $(LDLIBS)
+
 test_mount: test_mount.c fallback.c index.c wal.c fallback.h index.h wal.h
 	$(CC) $(CFLAGS) -o $@ test_mount.c fallback.c index.c wal.c $(LDLIBS)
 
@@ -85,5 +88,5 @@ benchmark: bench
 
 .PHONY: clean
 clean:
-	rm -f test_auth test_wal test_index test_p9 test_p9_server test_sync test_daemon test_mount test_gc test_converge test_fuzz bench semfsd semfs_fuse
+	rm -f test_auth test_wal test_index test_p9 test_p9_server test_sync test_daemon test_mount test_gc test_converge test_fuzz test_powerloss bench semfsd semfs_fuse
 	rm -rf *.dSYM
