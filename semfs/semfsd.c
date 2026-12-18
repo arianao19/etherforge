@@ -1344,26 +1344,32 @@ static enum SfSyncResult merge_payload(Daemon *daemon, Link *link,
         &link->rx, &daemon->wal, &daemon->index, bytes, len, &seq);
     if (applied == SF_SYNC_GAP)
         request_resend(link);
-    else if (applied == SF_SYNC_INVALID && seq && seq != link->reread) {
-        // A peer that restarted before we heard its new run id is read on past
-        // its new log's start; the refused record keeps it busy, and it sends
-        // that id only when idle. Read it once more from 1: dots dedup.
-        link->reread = seq;
-        sf_sync_rx_init(&link->rx);
-        request_resend(link);
-    } else if (applied == SF_SYNC_INVALID && seq && seq != link->rejected) {
-        // The stalled link offers the same record again every 20 ms (and
-        // every TCP retry); one line per record, not ~30 a second forever.
-        link->rejected = seq;
-        SfStamp stamp;
-        if (sf_wal_parse_record(link->rx.record, link->rx.total, NULL, NULL,
-                                NULL, NULL, NULL, NULL)) {
+    else if (applied == SF_SYNC_INVALID && seq) {
+        SfStamp stamp = {0};
+        bool parsed = sf_wal_parse_record(link->rx.record, link->rx.total,
+                                          NULL, NULL, NULL, NULL, NULL, NULL);
+        if (parsed)
             sf_wal_record_stamp(link->rx.record, &stamp);
-            check_self(daemon, stamp.origin, stamp.oseq);
+        // A gap in an origin's dots: a peer's log holds each origin in order,
+        // so `agreed` counted another run of it. It restarted before we heard
+        // its new run id, which it sends only when idle, and this refusal
+        // keeps it busy. Read it once more from 1; dots dedup. Other refusals
+        // (capacity, watermark, own origin) are retried from `agreed` as is.
+        if (parsed && seq != link->reread &&
+            stamp.oseq > sf_index_vv(&daemon->index, stamp.origin) + 1) {
+            link->reread = seq;
+            sf_sync_rx_init(&link->rx);
+            request_resend(link);
+        } else if (seq != link->rejected) {
+            // The stalled link offers the same record again every 20 ms (and
+            // every TCP retry); one line per record, not ~30 a second forever.
+            link->rejected = seq;
+            if (parsed)
+                check_self(daemon, stamp.origin, stamp.oseq);
+            fprintf(stderr, "semfsd: rejected record %" PRIu64
+                            " from peer session %" PRIu32 "\n",
+                    seq, link->session);
         }
-        fprintf(stderr, "semfsd: rejected record %" PRIu64
-                        " from peer session %" PRIu32 "\n",
-                seq, link->session);
     }
     // A packed payload may merge records and then stop at a gap.
     if (applied != SF_SYNC_INCOMPLETE)
