@@ -529,6 +529,40 @@ static void test_torn_holds_wal(void)
     assert(unlink(path) == 0);
 }
 
+// A whole record whose length now runs past EOF, followed by a whole copy of
+// an earlier record: the copy is where the damaged record really ends, so it
+// is corruption even though the copy's seq is old. Nothing is cut.
+static void test_damaged_length_before_old_copy(void)
+{
+    char path[] = "/tmp/semfs-walo-XXXXXX";
+    int fd = mkstemp(path);
+    assert(fd >= 0 && close(fd) == 0 && unlink(path) == 0);
+    SfWal wal;
+    assert(sf_wal_open(&wal, path, true, true));
+    uint64_t ends[4];
+    for (unsigned i = 0; i < 4; i++) {
+        assert(sf_wal_append(&wal, SF_WAL_PUT, "pk", 2, "value", 5, NULL));
+        ends[i] = wal.valid_end;
+    }
+    assert(sf_wal_close(&wal));
+    static uint8_t bytes[512], damaged[512];
+    size_t size = read_bytes(path, bytes, sizeof bytes);
+    assert(size == ends[3]);
+    memcpy(bytes + size, bytes + ends[0], (size_t)(ends[1] - ends[0])); // seq 2
+    size += (size_t)(ends[1] - ends[0]);
+    uint32_t to_eof = (uint32_t)(size - ends[2]) - SF_WAL_HEADER - 2;
+    uint32_t lens[] = {to_eof, to_eof + 1, to_eof + 4096};
+    for (unsigned i = 0; i < 3; i++) {
+        memcpy(damaged, bytes, size);
+        put_be32(damaged + ends[2] + 20, lens[i]); // seq 4's value length
+        write_bytes(path, damaged, size);
+        assert(!sf_wal_open(&wal, path, false, true));
+        struct stat st;
+        assert(stat(path, &st) == 0 && (uint64_t)st.st_size == size);
+    }
+    assert(unlink(path) == 0);
+}
+
 // The record CRC is CRC-32 as zlib.crc32 computes it, over the record minus
 // its CRC field: a log must read back on any build. Values from Python's zlib.
 static void test_known_crc(void)
@@ -786,6 +820,7 @@ int main(void)
     test_crash_every_byte();
     test_bit_flips();
     test_torn_holds_wal();
+    test_damaged_length_before_old_copy();
     test_known_crc();
     test_window();
     test_read_window();

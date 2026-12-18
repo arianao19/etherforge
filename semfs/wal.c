@@ -283,12 +283,12 @@ static bool ends_at(const uint8_t *p, size_t end)
 
 // The bad record at p claims len bytes. It is a damaged record, not an append
 // cut short, if it ends exactly where a whole later record starts, or at EOF.
-static bool holds_record(const uint8_t *p, size_t len, uint64_t last_seq)
+// Any seq: a copy of an older record there still marks the damaged one's end.
+static bool holds_record(const uint8_t *p, size_t len)
 {
     for (size_t i = 1; i + SF_WAL_HEADER <= len; i++) {
         Head head;
         if (p[i] != magic[0] || !head_parse(p + i, &head) ||
-            head.seq <= last_seq ||
             (uint64_t)head.header_len + head.key_len + head.value_len > len - i)
             continue;
         const uint8_t *key = p + i + head.header_len;
@@ -344,7 +344,7 @@ static bool scan_fd(int fd, SfWalApply apply, void *ctx, uint64_t *records_out,
             if (!record)
                 return false;
             malformed = true;
-            torn = !holds_record(record, (size_t)(size - offset), last_seq);
+            torn = !holds_record(record, (size_t)(size - offset));
             break;
         }
         record = scan_fetch(fd, win, sizeof win, &win_off, &win_len, size,
@@ -362,7 +362,7 @@ static bool scan_fd(int fd, SfWalApply apply, void *ctx, uint64_t *records_out,
             // is corruption, never a torn write.
             malformed = true;
             torn = crc != get32(record + 24) &&
-                   !holds_record(record, (size_t)total, last_seq) &&
+                   !holds_record(record, (size_t)total) &&
                    (offset + total == size || all_zero(fd, offset + total, size));
             break;
         }
