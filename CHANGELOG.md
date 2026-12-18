@@ -4,18 +4,22 @@ All notable changes are listed here. Dates are UTC. Format: [Keep a Changelog](h
 
 ## Unreleased
 
+### Added
+
+- `semfs/test_crash.sh`: SIGKILL test on a real v9fs mount. `test_powerloss`: power-cut check.
+
 ### Changed
 
 - License is now ISC: the copyright notice must stay with copies. 0.1.0 remains under 0BSD.
 
 ### Fixed
 
-- semfs: tail repair cut every valid record after one with a damaged length field. A header torn at a sector edge made the WAL fail to open.
+- semfs: tail repair cut every valid record after one with a damaged length field, and cut a complete last record whose length was damaged; both now make open fail. A header torn at a sector edge made the WAL fail to open.
 - semfs: a rename near the slot limit could stop halfway, leaving a tag on the old name. It is now refused before the first record.
 - semfsd: a SIGTERM right after start could kill the daemon before its signal handlers were set, without an `fsync`.
 - semfsd: a rejected peer record was logged every 20 ms; it is now logged once.
 - chrono: a failed write of the event output now exits 1. SIGINT and SIGQUIT are ignored from before `fork`, not after.
-- Docs: limits of tail repair, replay, flushing, rename, the replay window and TCP catch-up after restarts are stated.
+- Docs: macOS benchmark figures are medians of 5 runs on the internal SSD (the table said USB SSD); limits of tail repair, replay, flushing, rename, the replay window and TCP catch-up after restarts are stated.
 
 ## [0.1.0] - 2026-12-18
 

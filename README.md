@@ -147,13 +147,13 @@ Test coverage:
 
 The semfs suite has also passed with large capacity (`SF_WAL_VALUE_MAX=1 MiB`, 32 MiB index, 16384 entries).
 
-Benchmark (`make -C semfs benchmark`; 256 B files, every write flushed to media):
+Benchmark (`make -C semfs benchmark`; 256 B files, every write flushed to media). The semfs rows for macOS are medians of 5 runs on the current code; the other figures are from version 0.1.0:
 
-| Operation | macOS arm64, USB SSD | Pi 4 aarch64, USB SSD | FreeBSD amd64, ZFS |
+| Operation | macOS arm64, internal SSD | Pi 4 aarch64, USB SSD | FreeBSD amd64, ZFS |
 |---|---:|---:|---:|
-| create / rewrite | 3.8 / 3.8 ms | 1.1 / 1.2 ms | 0.81 / 0.82 ms |
-| random lookup (includes `snprintf` of the name) | 0.15 µs | 0.67 µs | 0.55 µs |
-| WAL replay at startup | 0.44 µs/record | 1.25 µs/record | 1.21 µs/record |
+| create / rewrite | 3.9 / 3.8 ms | 1.1 / 1.2 ms | 0.81 / 0.82 ms |
+| random lookup (includes `snprintf` of the name) | 0.25 µs | 0.67 µs | 0.55 µs |
+| WAL replay at startup | 0.48 µs/record | 1.25 µs/record | 1.21 µs/record |
 | live sync on `wirebus`, 316-byte records, 2 nodes on localhost | 363 KB/s | - | - |
 | catch-up over TCP, 100,000 records of 316 B (31 MB), localhost | 86 MB/s | 18.5 MB/s | 36.8 MB/s |
 
