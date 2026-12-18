@@ -355,6 +355,30 @@ static void track_late(WbRx *rx, uint64_t now, uint32_t seq)
     rx->resyncs++;
 }
 
+// The mirror of track_late: paced new DATA a whole window ahead means our
+// playout fell behind the sender (a stall, a delay that only grew). Retries
+// still land in the window and keep the stream open, so without a move only
+// they would ever play. Skip to the sender; the layer above asks for the rest.
+static bool track_ahead(WbRx *rx, uint64_t now, uint32_t seq)
+{
+    uint32_t period = rx->cfg.period_us;
+    uint64_t spacing = now - rx->ahead_us;
+    bool paced = spacing >= period / 2 && spacing <= 2 * period;
+    rx->ahead_run = paced && seq == rx->ahead_seq + 1 ? rx->ahead_run + 1 : 1;
+    rx->ahead_seq = seq;
+    rx->ahead_us = now;
+    if (rx->ahead_run < 3)
+        return false;
+    rx->gaps += seq - rx->next;
+    rx->next = seq;
+    rx->due = now + rx->target_us;
+    rx->scheduled_us = rx->target_us;
+    rx->resume_us = 0;
+    rx->ahead_run = 0;
+    rx->resyncs++;
+    return true;
+}
+
 static bool in_window(WbRx *rx, uint32_t seq, uint64_t now, bool original)
 {
     if (included(seq, rx->highest, rx->mask)) {
@@ -365,7 +389,8 @@ static bool in_window(WbRx *rx, uint32_t seq, uint64_t now, bool original)
     }
     if (seq >= rx->next && seq - rx->next >= WB_WINDOW) {
         rx->outside++;
-        return false;
+        if (!original || !track_ahead(rx, now, seq))
+            return false;
     }
     // A late arrival still measures variation, but cannot reclaim its deadline.
     bool fresh = original && seq > rx->highest && seq > rx->sample_seq;

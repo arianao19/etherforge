@@ -844,11 +844,31 @@ static void test_resync(void)
     assert(rx.resyncs == 1 && played == 27);
 }
 
+// The sender runs a whole window ahead of our playout, paced: after three
+// such DATA the receiver skips to them instead of dropping every one.
+static void test_ahead(void)
+{
+    batch(0, 0);
+    assert(wb_send(&tx, 0, "x", 1, data, NULL) && receive(0, 1000));
+    tx.last = 200; // as if 200 slots were sent while we played nothing
+    unsigned played = 0;
+    for (uint32_t i = 1; i <= 40; i++) {
+        uint64_t sent = (uint64_t)i * 2500, now = sent + 1000;
+        assert(wb_send(&tx, sent, "x", 1, data, NULL));
+        receive(0, now);
+        enum WbResult r;
+        while ((r = wb_play(&rx, now, &out)) != WB_WAIT && r != WB_CLOSED)
+            played += r == WB_PLAY;
+    }
+    assert(rx.outside == 3 && rx.resyncs == 1 && played >= 35);
+}
+
 int main(void)
 {
     test_retry_reserve();
     test_jitter_cap();
     test_resync();
+    test_ahead();
     test_exhausted();
     test_config();
     test_overdue_head();

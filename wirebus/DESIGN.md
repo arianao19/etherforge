@@ -215,6 +215,8 @@ P1, resynchronization: three late DATA with consecutive new numbers and arrival 
 
 The receiver keeps the next number and recomputes its deadline from the latest arrival time, number difference × T and buffer target. If the head of the queue is not yet reported, it outputs that gap once first. `rx.resyncs` counts shifts. The 64-slot ring and 128-sample history stay fixed in size.
 
+The other direction: three new DATA with consecutive numbers, spaced 0.5T-2T, each a whole window (64) or more past the next number to play mean the schedule fell behind the sender. Retries still land inside the window and keep the stream open, so otherwise only they would play. RX then skips to the arrival: the skipped numbers count as gaps, the arrival plays after the buffer target, and `rx.resyncs` counts the move. The layer above asks again for what it missed.
+
 P2, room for recovery: when retry is active and DATA advances past unplayed numbers, RX raises the target to at least the initial buffer (Wi-Fi 30 ms, Ethernet 4 ms). On the Wi-Fi profile, two or more consecutive skipped numbers raise the reserve to 75 ms. With XOR on, the same skip reserves (K−1)T plus the current jitter target (floor + p95), because parity for a group's first member arrives (K−1)T after it; this applies without retry too, and the larger reserve wins. Both are capped by the application budget, and only the missing difference is added. If the head of the queue is already due, the target applies to the next schedule. This can temporarily raise playout latency, even when packets are only reordered. Passed deadlines stay passed.
 
 ### SACK and selective retransmission
