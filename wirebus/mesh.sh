@@ -17,7 +17,7 @@ mac=${MAC_IP:?set MAC_IP to this host's LAN address}
 pi=${PI_IP:?set PI_IP}
 bsd=${BSD_IP:?set BSD_IP}
 work=$(mktemp -d /tmp/wb-mesh.XXXXXXXX)
-files="Makefile frame.h monotime.h probe.c test_frame.c transport.h transport.c test_transport.c"
+files="Makefile frame.h monotime.h os.h os_win.c probe.c test_frame.c transport.h transport.c test_transport.c"
 
 host_for() {
     case "$1" in

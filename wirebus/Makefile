@@ -4,17 +4,20 @@ WERROR ?=
 # Old toolchains: make STD=-std=c99 (gcc < 4.7, Xcode 3); glibc < 2.17 also
 # needs LDLIBS=-lrt for clock_gettime.
 STD ?= -std=c11
-LDLIBS ?=
+# Windows (mingw-w64): Winsock and BCrypt; -static so the .exe files need
+# no DLL beyond the system ones. BSD make expands the nested name too.
+LDLIBS_Windows_NT = -static -lws2_32 -lbcrypt
+LDLIBS ?= $(LDLIBS_$(OS))
 CFLAGS = -O2 $(STD) -Wall -Wextra $(WERROR) -pedantic $(CPPFLAGS)
 
-probe: probe.c frame.h monotime.h transport.h transport.c
-	$(CC) $(CFLAGS) -o $@ probe.c transport.c $(LDLIBS)
+probe: probe.c frame.h monotime.h transport.h transport.c os_win.c os.h
+	$(CC) $(CFLAGS) -o $@ probe.c transport.c os_win.c $(LDLIBS)
 
-test_frame: test_frame.c frame.h monotime.h
-	$(CC) $(CFLAGS) -o $@ test_frame.c $(LDLIBS)
+test_frame: test_frame.c frame.h monotime.h os_win.c os.h
+	$(CC) $(CFLAGS) -o $@ test_frame.c os_win.c $(LDLIBS)
 
-test_transport: test_transport.c transport.c transport.h frame.h
-	$(CC) $(CFLAGS) -o $@ test_transport.c transport.c $(LDLIBS)
+test_transport: test_transport.c transport.c transport.h frame.h os_win.c os.h
+	$(CC) $(CFLAGS) -o $@ test_transport.c transport.c os_win.c $(LDLIBS)
 
 .PHONY: test
 test: test_frame test_transport probe
@@ -28,4 +31,5 @@ test-probe: probe
 .PHONY: clean
 clean:
 	rm -f probe test_frame test_transport
+	rm -f *.exe
 	rm -rf *.dSYM

@@ -6,62 +6,65 @@ WERROR ?=
 # Old toolchains: make STD=-std=c99 (gcc < 4.7, Xcode 3); glibc < 2.17 also
 # needs LDLIBS=-lrt for clock_gettime.
 STD ?= -std=c11
-LDLIBS ?=
+# Windows (mingw-w64): Winsock and BCrypt; -static so the .exe files need
+# no DLL beyond the system ones. BSD make expands the nested name too.
+LDLIBS_Windows_NT = -static -lws2_32 -lbcrypt
+LDLIBS ?= $(LDLIBS_$(OS))
 CFLAGS = -O2 $(STD) -Wall -Wextra $(WERROR) -pedantic -D_FILE_OFFSET_BITS=64 $(CPPFLAGS) -I$(WB_DIR)
 
-test_auth: test_auth.c auth.c auth.h
-	$(CC) $(CFLAGS) -o $@ test_auth.c auth.c $(LDLIBS)
+test_auth: test_auth.c auth.c auth.h $(WB_DIR)/os_win.c $(WB_DIR)/os.h
+	$(CC) $(CFLAGS) -o $@ test_auth.c auth.c $(WB_DIR)/os_win.c $(LDLIBS)
 
-test_wal: test_wal.c wal.c wal.h
-	$(CC) $(CFLAGS) -o $@ test_wal.c wal.c $(LDLIBS)
+test_wal: test_wal.c wal.c wal.h $(WB_DIR)/os_win.c $(WB_DIR)/os.h
+	$(CC) $(CFLAGS) -o $@ test_wal.c wal.c $(WB_DIR)/os_win.c $(LDLIBS)
 
-test_index: test_index.c index.c wal.c index.h wal.h
-	$(CC) $(CFLAGS) -o $@ test_index.c index.c wal.c $(LDLIBS)
+test_index: test_index.c index.c wal.c index.h wal.h $(WB_DIR)/os_win.c $(WB_DIR)/os.h
+	$(CC) $(CFLAGS) -o $@ test_index.c index.c wal.c $(WB_DIR)/os_win.c $(LDLIBS)
 
-test_p9: test_p9.c p9.c index.c wal.c p9.h index.h wal.h
-	$(CC) $(CFLAGS) -o $@ test_p9.c p9.c index.c wal.c $(LDLIBS)
+test_p9: test_p9.c p9.c index.c wal.c p9.h index.h wal.h $(WB_DIR)/os_win.c $(WB_DIR)/os.h
+	$(CC) $(CFLAGS) -o $@ test_p9.c p9.c index.c wal.c $(WB_DIR)/os_win.c $(LDLIBS)
 
-test_p9_server: test_p9_server.c p9_server.c p9.c index.c wal.c p9_server.h p9.h index.h wal.h semfsd
-	$(CC) $(CFLAGS) -o $@ test_p9_server.c p9_server.c p9.c index.c wal.c $(LDLIBS)
+test_p9_server: test_p9_server.c p9_server.c p9.c index.c wal.c p9_server.h p9.h index.h wal.h semfsd $(WB_DIR)/os_win.c $(WB_DIR)/os.h
+	$(CC) $(CFLAGS) -o $@ test_p9_server.c p9_server.c p9.c index.c wal.c $(WB_DIR)/os_win.c $(LDLIBS)
 
-test_sync: test_sync.c sync.c wal.c index.c sync.h wal.h index.h $(WB_DIR)/transport.c $(WB_DIR)/transport.h $(WB_DIR)/frame.h
-	$(CC) $(CFLAGS) -o $@ test_sync.c sync.c wal.c index.c $(WB_DIR)/transport.c $(LDLIBS)
+test_sync: test_sync.c sync.c wal.c index.c sync.h wal.h index.h $(WB_DIR)/transport.c $(WB_DIR)/transport.h $(WB_DIR)/frame.h $(WB_DIR)/os_win.c $(WB_DIR)/os.h
+	$(CC) $(CFLAGS) -o $@ test_sync.c sync.c wal.c index.c $(WB_DIR)/transport.c $(WB_DIR)/os_win.c $(LDLIBS)
 
-semfsd: semfsd.c auth.c p9_server.c p9.c nfs.c sync.c index.c wal.c auth.h p9_server.h p9.h nfs.h sync.h index.h wal.h $(WB_DIR)/transport.c $(WB_DIR)/transport.h $(WB_DIR)/frame.h $(WB_DIR)/monotime.h
-	$(CC) $(CFLAGS) -o $@ semfsd.c auth.c p9_server.c p9.c nfs.c sync.c index.c wal.c $(WB_DIR)/transport.c $(LDLIBS)
+semfsd: semfsd.c auth.c p9_server.c p9.c nfs.c sync.c index.c wal.c auth.h p9_server.h p9.h nfs.h sync.h index.h wal.h $(WB_DIR)/transport.c $(WB_DIR)/transport.h $(WB_DIR)/frame.h $(WB_DIR)/monotime.h $(WB_DIR)/os_win.c $(WB_DIR)/os.h
+	$(CC) $(CFLAGS) -o $@ semfsd.c auth.c p9_server.c p9.c nfs.c sync.c index.c wal.c $(WB_DIR)/transport.c $(WB_DIR)/os_win.c $(LDLIBS)
 
 # Always ask chrono's own Makefile: it knows when the binary is stale.
 .PHONY: chrono
 chrono:
 	$(MAKE) -C $(CHRONO_DIR) chrono SEMFS_DIR=../semfs
 
-test_daemon: test_daemon.c semfsd p9.h p9_server.h index.h wal.h $(WB_DIR)/transport.h
-	$(CC) $(CFLAGS) -o $@ test_daemon.c p9.c index.c wal.c $(LDLIBS)
+test_daemon: test_daemon.c semfsd p9.h p9_server.h index.h wal.h $(WB_DIR)/transport.h $(WB_DIR)/os_win.c $(WB_DIR)/os.h
+	$(CC) $(CFLAGS) -o $@ test_daemon.c p9.c index.c wal.c $(WB_DIR)/os_win.c $(LDLIBS)
 
-test_nfs: test_nfs.c nfs.c index.c wal.c nfs.h index.h wal.h
-	$(CC) $(CFLAGS) -o $@ test_nfs.c nfs.c index.c wal.c $(LDLIBS)
+test_nfs: test_nfs.c nfs.c index.c wal.c nfs.h index.h wal.h $(WB_DIR)/os_win.c $(WB_DIR)/os.h
+	$(CC) $(CFLAGS) -o $@ test_nfs.c nfs.c index.c wal.c $(WB_DIR)/os_win.c $(LDLIBS)
 
-test_nfs_daemon: test_nfs_daemon.c semfsd nfs.h p9.h index.h wal.h
-	$(CC) $(CFLAGS) -o $@ test_nfs_daemon.c p9.c index.c wal.c $(LDLIBS)
+test_nfs_daemon: test_nfs_daemon.c semfsd nfs.h p9.h index.h wal.h $(WB_DIR)/os_win.c $(WB_DIR)/os.h
+	$(CC) $(CFLAGS) -o $@ test_nfs_daemon.c p9.c index.c wal.c $(WB_DIR)/os_win.c $(LDLIBS)
 
-test_converge: test_converge.c index.c wal.c index.h wal.h
-	$(CC) $(CFLAGS) -o $@ test_converge.c index.c wal.c $(LDLIBS)
+test_converge: test_converge.c index.c wal.c index.h wal.h $(WB_DIR)/os_win.c $(WB_DIR)/os.h
+	$(CC) $(CFLAGS) -o $@ test_converge.c index.c wal.c $(WB_DIR)/os_win.c $(LDLIBS)
 
-test_fuzz: test_fuzz.c auth.c sync.c p9.c index.c wal.c auth.h sync.h p9.h index.h wal.h $(WB_DIR)/transport.c $(WB_DIR)/transport.h $(WB_DIR)/frame.h
-	$(CC) $(CFLAGS) -o $@ test_fuzz.c auth.c sync.c p9.c index.c wal.c $(WB_DIR)/transport.c $(LDLIBS)
+test_fuzz: test_fuzz.c auth.c sync.c p9.c index.c wal.c auth.h sync.h p9.h index.h wal.h $(WB_DIR)/transport.c $(WB_DIR)/transport.h $(WB_DIR)/frame.h $(WB_DIR)/os_win.c $(WB_DIR)/os.h
+	$(CC) $(CFLAGS) -o $@ test_fuzz.c auth.c sync.c p9.c index.c wal.c $(WB_DIR)/transport.c $(WB_DIR)/os_win.c $(LDLIBS)
 
 # Tiny index so tombstone GC and capacity limits are actually exercised.
-test_gc: test_gc.c index.c wal.c index.h wal.h
-	$(CC) $(CFLAGS) -DSF_INDEX_MAX_ENTRIES=8 -o $@ test_gc.c index.c wal.c $(LDLIBS)
+test_gc: test_gc.c index.c wal.c index.h wal.h $(WB_DIR)/os_win.c $(WB_DIR)/os.h
+	$(CC) $(CFLAGS) -DSF_INDEX_MAX_ENTRIES=8 -o $@ test_gc.c index.c wal.c $(WB_DIR)/os_win.c $(LDLIBS)
 
-bench: bench.c index.c wal.c index.h wal.h $(WB_DIR)/monotime.h
-	$(CC) $(CFLAGS) -o $@ bench.c index.c wal.c $(LDLIBS)
+bench: bench.c index.c wal.c index.h wal.h $(WB_DIR)/monotime.h $(WB_DIR)/os_win.c $(WB_DIR)/os.h
+	$(CC) $(CFLAGS) -o $@ bench.c index.c wal.c $(WB_DIR)/os_win.c $(LDLIBS)
 
-test_powerloss: test_powerloss.c index.c wal.c index.h wal.h
-	$(CC) $(CFLAGS) -o $@ test_powerloss.c index.c wal.c $(LDLIBS)
+test_powerloss: test_powerloss.c index.c wal.c index.h wal.h $(WB_DIR)/os_win.c $(WB_DIR)/os.h
+	$(CC) $(CFLAGS) -o $@ test_powerloss.c index.c wal.c $(WB_DIR)/os_win.c $(LDLIBS)
 
-test_p9_client: test_p9_client.c p9_client.c p9.c index.c wal.c p9_client.h p9.h index.h wal.h semfsd
-	$(CC) $(CFLAGS) -o $@ test_p9_client.c p9_client.c p9.c index.c wal.c $(LDLIBS)
+test_p9_client: test_p9_client.c p9_client.c p9.c index.c wal.c p9_client.h p9.h index.h wal.h semfsd $(WB_DIR)/os_win.c $(WB_DIR)/os.h
+	$(CC) $(CFLAGS) -o $@ test_p9_client.c p9_client.c p9.c index.c wal.c $(WB_DIR)/os_win.c $(LDLIBS)
 
 semfs_fuse: semfs_fuse.c p9_client.c p9_client.h p9.h
 	@if pkg-config --exists fuse3 >/dev/null 2>&1; then \
@@ -97,4 +100,5 @@ benchmark: bench
 .PHONY: clean
 clean:
 	rm -f test_auth test_wal test_index test_p9 test_p9_server test_sync test_daemon test_p9_client test_gc test_converge test_nfs test_nfs_daemon test_fuzz test_powerloss bench semfsd semfs_fuse
+	rm -f *.exe
 	rm -rf *.dSYM
