@@ -1269,7 +1269,7 @@ static void test_fs_info(const Fh *root)
     assert(r32() == SF_NFS_IO_MAX && r32() == SF_NFS_IO_MAX && r32() &&
            r32() == SF_NFS_IO_MAX && r32() == SF_NFS_IO_MAX && r32() &&
            r32());
-    assert(r64() == SF_WAL_VALUE_MAX);
+    assert(r64() == UINT64_C(0x7fffffffffffffff)); // see nfs.c FSINFO
     (void)r64();
     assert(r32() == 0x08);
     done();

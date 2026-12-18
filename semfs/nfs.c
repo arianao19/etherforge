@@ -1034,7 +1034,9 @@ static int nfs_fsinfo(Call *c)
     put32(c->o, SF_NFS_IO_MAX); // wtpref
     put32(c->o, 4096);          // wtmult
     put32(c->o, 32768);         // dtpref
-    put64(c->o, SF_WAL_VALUE_MAX); // maxfilesize
+    // Not SF_WAL_VALUE_MAX: the FreeBSD client fails any read whose offset
+    // plus length passes it (EFBIG), even on a 5-byte file. WRITE enforces it.
+    put64(c->o, UINT64_C(0x7fffffffffffffff)); // maxfilesize
     put32(c->o, 0);             // time_delta: 1 ns
     put32(c->o, 1);
     put32(c->o, 0x08);          // FSF3_HOMOGENEOUS; no links, no set time
