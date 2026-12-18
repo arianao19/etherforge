@@ -4,24 +4,35 @@
 #include "p9.h"
 #include "wal.h"
 
-#include <arpa/inet.h>
 #undef NDEBUG // checks have side effects: never compile them out
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <netinet/in.h>
-#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <inttypes.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#ifdef _WIN32
+#include "os.h"
+// No fork: children are started with os_spawn, the proxy by running this
+// program again. Commands for system() and popen() go through cmd.exe,
+// which reads "./" as a switch.
+#define SEMFSD ".\\semfsd"
+#define popen _popen
+#define pclose _pclose
+#else
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <sys/wait.h>
-#include <time.h>
 #include <unistd.h>
+#define SEMFSD "./semfsd"
+#endif
 
 #include "monotime.h"
 
@@ -327,28 +338,32 @@ static pid_t spawn_daemon(const char *wal, const char *sock,
                           uint16_t port, uint16_t peer_port,
                           uint32_t session, uint32_t peer_session)
 {
+    char port_text[16], peer_text[40], session_text[16];
+    char peer_session_text[16];
+    snprintf(port_text, sizeof port_text, "%u", port);
+    snprintf(peer_text, sizeof peer_text, "%s:%u", peer_host, peer_port);
+    snprintf(session_text, sizeof session_text, "%u", session);
+    snprintf(peer_session_text, sizeof peer_session_text, "%u", peer_session);
+    char *args[] = {"semfsd", "--wal", (char *)wal, "--socket",
+                    (char *)sock, "--sync-port", port_text,
+                    "--sync-peer", peer_text, "--sync-session",
+                    session_text, "--sync-peer-session",
+                    peer_session_text, "--sync-key", (char *)sync_key,
+                    NULL};
+    if (!sync_key)
+        args[13] = NULL;
+#ifdef _WIN32
+    pid_t pid = os_spawn("./semfsd", args, -1, -1, -1);
+    assert(pid >= 0);
+#else
     pid_t pid = fork();
     assert(pid >= 0);
     if (!pid) {
-        char port_text[16], peer_text[40], session_text[16];
-        char peer_session_text[16];
-        snprintf(port_text, sizeof port_text, "%u", port);
-        snprintf(peer_text, sizeof peer_text, "%s:%u", peer_host, peer_port);
-        snprintf(session_text, sizeof session_text, "%u", session);
-        snprintf(peer_session_text, sizeof peer_session_text, "%u",
-                 peer_session);
-        char *args[] = {"semfsd", "--wal", (char *)wal, "--socket",
-                        (char *)sock, "--sync-port", port_text,
-                        "--sync-peer", peer_text, "--sync-session",
-                        session_text, "--sync-peer-session",
-                        peer_session_text, "--sync-key", (char *)sync_key,
-                        NULL};
-        if (!sync_key)
-            args[13] = NULL;
         alarm(300); // survives execv: an aborted test leaves no orphan daemon
         execv("./semfsd", args);
         _exit(127);
     }
+#endif
     return pid;
 }
 
@@ -435,6 +450,12 @@ static void run_chrono_trace(const char *chrono_path, const char *wal_path,
 {
     int pipe_fd[2];
     assert(pipe(pipe_fd) == 0);
+#ifdef _WIN32
+    char *args[] = {"chrono", "run",   "--wal",  (char *)wal_path, "--",
+                    "cmd",    "/c",    "exit 0", NULL};
+    pid_t child = os_spawn(chrono_path, args, -1, pipe_fd[1], -1);
+    assert(child >= 0);
+#else
     pid_t child = fork();
     assert(child >= 0);
     if (!child) {
@@ -445,6 +466,7 @@ static void run_chrono_trace(const char *chrono_path, const char *wal_path,
               "/bin/sh", "-c", "exit 0", (char *)NULL);
         _exit(127);
     }
+#endif
     close(pipe_fd[1]);
     char output[1024];
     size_t total = 0;
@@ -537,6 +559,13 @@ static void test_trace_sync(const char *chrono_path)
     }
     assert(synced);
     // semfsd A holds its WAL; a concurrent chrono writer must fail closed.
+#ifdef _WIN32
+    int null = open("/dev/null", O_WRONLY);
+    char *locked_args[] = {"chrono", "run", "--wal", wal_a, "--",
+                           "cmd",    "/c",  "exit 0", NULL};
+    pid_t locked = os_spawn(chrono_path, locked_args, -1, null, null);
+    assert(null >= 0 && locked >= 0 && close(null) == 0);
+#else
     pid_t locked = fork();
     assert(locked >= 0);
     if (!locked) {
@@ -547,6 +576,7 @@ static void test_trace_sync(const char *chrono_path)
               "/bin/sh", "-c", "exit 0", (char *)NULL);
         _exit(127);
     }
+#endif
     int locked_status = 0;
     assert(waitpid(locked, &locked_status, 0) == locked);
     assert(WIFEXITED(locked_status) && WEXITSTATUS(locked_status) != 0 &&
@@ -729,10 +759,6 @@ static pid_t spawn_peers(const char *wal, const char *sock, uint16_t port,
                          uint32_t session, const uint16_t *ports,
                          const uint32_t *ids, unsigned count)
 {
-    pid_t pid = fork();
-    assert(pid >= 0);
-    if (pid)
-        return pid;
     static char text[16][48];
     char *args[32];
     unsigned n = 0, t = 0;
@@ -756,9 +782,19 @@ static pid_t spawn_peers(const char *wal, const char *sock, uint16_t port,
         args[n++] = text[t++];
     }
     args[n] = NULL;
-    alarm(300); // survives execv: an aborted test leaves no orphan daemon
-    execv("./semfsd", args);
-    _exit(127);
+#ifdef _WIN32
+    pid_t pid = os_spawn("./semfsd", args, -1, -1, -1);
+    assert(pid >= 0);
+#else
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (!pid) {
+        alarm(300); // survives execv: an aborted test leaves no orphan daemon
+        execv("./semfsd", args);
+        _exit(127);
+    }
+#endif
+    return pid;
 }
 
 static bool wait_named(const char *sock, const char *name, const char *text)
@@ -963,10 +999,10 @@ static void test_three_node_chain(void)
     uint32_t c_origin = idx.self;
     assert(sf_wal_close(&w));
     char cmd[160], line[160];
-    snprintf(cmd, sizeof cmd, "./semfsd --wal %s --retire %" PRIu32, wal[1],
+    snprintf(cmd, sizeof cmd, SEMFSD " --wal %s --retire %" PRIu32, wal[1],
              c_origin);
     assert(system(cmd) == 0);
-    snprintf(cmd, sizeof cmd, "./semfsd --wal %s --retire %" PRIu32, wal[1],
+    snprintf(cmd, sizeof cmd, SEMFSD " --wal %s --retire %" PRIu32, wal[1],
              c_origin + 1); // unknown origin: refused
     assert(system(cmd) != 0);
     pid[0] = spawn_peers(wal[0], sock[0], port[0], 501, a_ports, a_ids, 1);
@@ -975,7 +1011,7 @@ static void test_three_node_chain(void)
     assert(wait_named(sock[0], "shared", "R3"));
     for (unsigned i = 0; i < 2; i++)
         stop_daemon(pid[i]);
-    snprintf(cmd, sizeof cmd, "./semfsd --wal %s --members", wal[0]);
+    snprintf(cmd, sizeof cmd, SEMFSD " --wal %s --members", wal[0]);
     FILE *out = popen(cmd, "r");
     bool listed = false;
     assert(out);
@@ -995,6 +1031,11 @@ static void test_three_node_chain(void)
 static int run_status(char **args)
 {
     fflush(NULL); // or the child's freopen writes our buffer a second time
+#ifdef _WIN32
+    int null = open("/dev/null", O_WRONLY);
+    pid_t pid = os_spawn("./semfsd", args, -1, null, null);
+    assert(null >= 0 && pid >= 0 && close(null) == 0);
+#else
     pid_t pid = fork();
     assert(pid >= 0);
     if (!pid) {
@@ -1005,6 +1046,7 @@ static int run_status(char **args)
         execv("./semfsd", args);
         _exit(127);
     }
+#endif
     int status = 0;
     assert(waitpid(pid, &status, 0) == pid);
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
@@ -1014,6 +1056,12 @@ static int run_status(char **args)
 static pid_t spawn_args(char **args, const char *log)
 {
     fflush(NULL);
+#ifdef _WIN32
+    int err = log ? open(log, O_WRONLY | O_CREAT | O_TRUNC, 0644) : -1;
+    assert(!log || err >= 0);
+    pid_t pid = os_spawn("./semfsd", args, -1, -1, err);
+    assert(pid >= 0 && (!log || close(err) == 0));
+#else
     pid_t pid = fork();
     assert(pid >= 0);
     if (!pid) {
@@ -1023,6 +1071,7 @@ static pid_t spawn_args(char **args, const char *log)
         execv("./semfsd", args);
         _exit(127);
     }
+#endif
     return pid;
 }
 
@@ -1043,7 +1092,7 @@ static void write_file(const char *path, const void *data, size_t len,
 
 static size_t read_file(const char *path, char *text, size_t size)
 {
-    FILE *file = fopen(path, "r");
+    FILE *file = fopen(path, "rb"); // Windows text mode stops at a 0x1a byte
     assert(file);
     size_t len = fread(text, 1, size - 1, file);
     text[len] = 0;
@@ -1457,9 +1506,13 @@ static void proxy_run(uint16_t face_a, uint16_t face_b, uint16_t port_a,
                       uint16_t port_b, const int *plan, unsigned plan_count,
                       int report)
 {
+#ifdef _WIN32
+    signal(SIGBREAK, proxy_signal); // kill(SIGTERM) sends CTRL_BREAK
+#else
     signal(SIGPIPE, SIG_IGN);
     signal(SIGTERM, proxy_signal);
     alarm(120);
+#endif
     int udp[2] = {proxy_udp(face_b), proxy_udp(face_a)};
     uint16_t udp_to[2] = {port_b, port_a};
     int listener[2];
@@ -1688,12 +1741,25 @@ static void test_faults(const char *key_path)
     int report[2];
     assert(pipe(report) == 0);
     fflush(NULL);
+#ifdef _WIN32
+    static char numbers[8][16];
+    char *again[11] = {"test_daemon", "--proxy"};
+    const int values[8] = {face_a,  face_b,  port_a,  port_b,
+                           plan[0], plan[1], plan[2], plan[3]};
+    for (unsigned i = 0; i < 8; i++) {
+        snprintf(numbers[i], sizeof numbers[i], "%d", values[i]);
+        again[2 + i] = numbers[i];
+    }
+    pid_t proxy = os_spawn(os_self(), again, -1, report[1], -1);
+    assert(proxy >= 0);
+#else
     pid_t proxy = fork();
     assert(proxy >= 0);
     if (!proxy) {
         close(report[0]);
         proxy_run(face_a, face_b, port_a, port_b, plan, 4, report[1]);
     }
+#endif
     close(report[1]);
     sync_key = key_path;
     pid_t pid_b = spawn_daemon(wal_b, sock_b, port_b, face_a, 602, 601);
@@ -2046,6 +2112,16 @@ static void test_restore_backup(void)
 
 int main(int argc, char **argv)
 {
+#ifdef _WIN32
+    if (argc == 10 && !strcmp(argv[1], "--proxy")) { // started by test_faults
+        int plan[4];
+        for (unsigned i = 0; i < 4; i++)
+            plan[i] = atoi(argv[6 + i]);
+        proxy_run((uint16_t)atoi(argv[2]), (uint16_t)atoi(argv[3]),
+                  (uint16_t)atoi(argv[4]), (uint16_t)atoi(argv[5]), plan, 4,
+                  STDOUT_FILENO);
+    }
+#endif
     const char *chrono_path = argc > 1 ? argv[1] : "../chrono/chrono";
     char wal_a[] = "/tmp/semfsd-a-XXXXXX";
     char wal_b[] = "/tmp/semfsd-b-XXXXXX";

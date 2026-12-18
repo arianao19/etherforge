@@ -10,13 +10,19 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#ifdef _WIN32
+#include "os.h"
+#else
 #include <sys/socket.h>
 #include <sys/wait.h>
-#include <time.h>
 #include <unistd.h>
+#endif
 
 // A forked child serves sf_p9_handle over a socketpair and can break one
 // reply (or request) on purpose; semfsd itself is spawned for the real socket.
+// Windows has neither fork nor socketpair: this program runs again as the
+// child and connects to a socket the parent listens on.
 enum {
     M_NONE,
     M_DIE, // close without a reply
@@ -181,8 +187,10 @@ static char child_path[32];
 
 static void serve(int fd, const Script *s)
 {
+#ifndef _WIN32
     signal(SIGPIPE, SIG_IGN);
     alarm(30); // an aborted test leaves no orphan
+#endif
     assert(sf_wal_open(&child_wal, child_path, true, true));
     assert(unlink(child_path) == 0); // the open fd is all the WAL needs
     assert(sf_index_load(&child_index, &child_wal));
@@ -204,7 +212,11 @@ static void serve(int fd, const Script *s)
             _exit(0);
         if (hit && s->mode == M_HANG)
             for (;;)
+#ifdef _WIN32
+                Sleep(INFINITE);
+#else
                 pause();
+#endif
         if (hit && s->mode == M_HALF_WRITE) {
             uint32_t count = rd32(request + 19), half = count / 2;
             wr32(request + 19, half);
@@ -225,14 +237,61 @@ static void serve(int fd, const Script *s)
     }
 }
 
+#ifdef _WIN32
+static struct sockaddr_un unix_address(const char *path)
+{
+    struct sockaddr_un a;
+    memset(&a, 0, sizeof a);
+    a.sun_family = AF_UNIX;
+    assert(strlen(path) < sizeof a.sun_path);
+    strcpy(a.sun_path, path);
+    return a;
+}
+
+// The child side of start: argv holds the script, the WAL and the socket.
+static void serve_child(char **argv)
+{
+    Script s = {(uint8_t)atoi(argv[2]), atoi(argv[3]), atoi(argv[4]),
+                (uint32_t)strtoul(argv[5], NULL, 10),
+                (unsigned)strtoul(argv[6], NULL, 10)};
+    assert(strlen(argv[7]) < sizeof child_path);
+    strcpy(child_path, argv[7]);
+    struct sockaddr_un a = unix_address(argv[8]);
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    assert(fd >= 0 && connect(fd, (struct sockaddr *)&a, sizeof a) == 0);
+    serve(fd, &s);
+}
+#endif
+
 static pid_t start(Script s, int timeout_ms, int *adopt_rc)
 {
     int sv[2];
-    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
     strcpy(child_path, "/tmp/semfs-client-XXXXXX");
     int tmp = mkstemp(child_path);
     assert(tmp >= 0 && close(tmp) == 0 && unlink(child_path) == 0);
     fflush(NULL);
+#ifdef _WIN32
+    char sock[sizeof child_path + 5], text[5][16];
+    snprintf(sock, sizeof sock, "%s.sock", child_path);
+    struct sockaddr_un a = unix_address(sock);
+    int listener = socket(AF_UNIX, SOCK_STREAM, 0);
+    assert(listener >= 0 && bind(listener, (struct sockaddr *)&a, sizeof a) == 0 &&
+           listen(listener, 1) == 0);
+    snprintf(text[0], sizeof text[0], "%u", s.type);
+    snprintf(text[1], sizeof text[1], "%d", s.nth);
+    snprintf(text[2], sizeof text[2], "%d", s.mode);
+    snprintf(text[3], sizeof text[3], "%u", (unsigned)s.msize);
+    snprintf(text[4], sizeof text[4], "%u", s.seed);
+    char *args[] = {"test_p9_client", "--serve", text[0], text[1], text[2],
+                    text[3], text[4], child_path, sock, NULL};
+    pid_t pid = os_spawn(os_self(), args, -1, -1, -1);
+    assert(pid >= 0);
+    struct pollfd p = {listener, POLLIN, 0};
+    assert(poll(&p, 1, 10000) == 1); // a child that died never connects
+    sv[0] = accept(listener, NULL, NULL);
+    assert(sv[0] >= 0 && close(listener) == 0 && unlink(sock) == 0);
+#else
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
     pid_t pid = fork();
     assert(pid >= 0);
     if (!pid) {
@@ -240,6 +299,7 @@ static pid_t start(Script s, int timeout_ms, int *adopt_rc)
         serve(sv[1], &s);
     }
     close(sv[1]);
+#endif
     sf_p9c_init(&client, NULL, timeout_ms);
     int rc = sf_p9c_adopt(&client, sv[0]);
     if (adopt_rc)
@@ -646,15 +706,20 @@ static void test_fuzz(unsigned rounds)
 static pid_t spawn_semfsd(const char *wal, const char *sock)
 {
     fflush(NULL);
+    char *args[] = {"semfsd", "--wal", (char *)wal, "--socket", (char *)sock,
+                    NULL};
+#ifdef _WIN32
+    pid_t pid = os_spawn("./semfsd", args, -1, -1, -1);
+    assert(pid >= 0);
+#else
     pid_t pid = fork();
     assert(pid >= 0);
     if (!pid) {
-        char *args[] = {"semfsd", "--wal", (char *)wal, "--socket",
-                        (char *)sock, NULL};
         alarm(300); // survives execv: an aborted test leaves no orphan daemon
         execv("./semfsd", args);
         _exit(127);
     }
+#endif
     for (int i = 0; i < 500; i++) {
         if (sf_p9c_connect(&client) == 0)
             return pid;
@@ -704,8 +769,14 @@ static void test_semfsd(void)
     (void)unlink(sock);
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+#ifdef _WIN32
+    if (argc == 9 && !strcmp(argv[1], "--serve"))
+        serve_child(argv);
+#else
+    (void)argc, (void)argv;
+#endif
     test_operations(0);
     test_operations(256);
     test_malformed();

@@ -10,16 +10,20 @@
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#ifdef _WIN32
+#include "os.h"
+#else
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <sys/wait.h>
-#include <time.h>
 #include <unistd.h>
+#endif
 
 static SfIndex index_state;
 static uint8_t request[SF_P9_MAX_MSG];
@@ -515,6 +519,11 @@ int main(void)
     assert(sf_p9_listen(sock_path) < 0);
     assert(unlink(sock_path) == 0);
 
+#ifdef _WIN32
+    char *args[] = {"semfsd", "--wal", wal_path, "--socket", sock_path, NULL};
+    pid_t pid = os_spawn("./semfsd", args, -1, -1, -1);
+    assert(pid >= 0);
+#else
     pid_t pid = fork();
     assert(pid >= 0);
     if (!pid) {
@@ -523,6 +532,7 @@ int main(void)
               (char *)NULL);
         _exit(127);
     }
+#endif
     for (int tries = 0; (client_fd = try_connect(sock_path)) < 0; tries++) {
         assert(tries < 500);
         struct timespec pause = {0, 10000000};

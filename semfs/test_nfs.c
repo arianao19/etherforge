@@ -8,7 +8,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include "os.h"
+#else
 #include <unistd.h>
+#endif
 
 // RPC calls are encoded by hand here, independent of nfs.c's XDR code.
 enum {

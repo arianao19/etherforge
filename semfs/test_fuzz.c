@@ -12,7 +12,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include "os.h"
+#else
 #include <unistd.h>
+#endif
 
 // Fuzzes every parser that takes bytes from a peer or a 9P client, with the
 // standard library only (no libFuzzer on Apple clang or old gcc). Inputs are

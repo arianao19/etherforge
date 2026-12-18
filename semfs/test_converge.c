@@ -15,7 +15,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include "os.h"
+#else
 #include <unistd.h>
+#endif
 
 enum { NODES = 4, KEYS = 24 };
 

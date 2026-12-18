@@ -9,10 +9,14 @@
 #include <stdlib.h>
 #include <signal.h>
 #include <string.h>
+#ifdef _WIN32
+#include "os.h"
+#else
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 static SfIndex index_state;
 
@@ -446,7 +450,9 @@ static void test_disk_full(void)
     fresh(tmp);
     SfWal wal;
     struct rlimit saved;
+#ifdef SIGXFSZ
     void (*old)(int) = signal(SIGXFSZ, SIG_IGN); // EFBIG instead of a kill
+#endif
     assert(sf_wal_open(&wal, tmp, true, true));
     assert(sf_index_load(&index_state, &wal));
     // First write of a fresh WAL: its IDENT record does not fit.
@@ -479,7 +485,9 @@ static void test_disk_full(void)
     limited = limit_file(end + 55 + 20, &saved);
     bool renamed = sf_index_rename(&index_state, &wal, "/r", "/s", NULL, NULL);
     assert(setrlimit(RLIMIT_FSIZE, &saved) == 0);
+#ifdef SIGXFSZ
     signal(SIGXFSZ, old);
+#endif
     assert(limited || renamed);
     assert(sf_wal_close(&wal) && sf_wal_open(&wal, tmp, false, false));
     assert(sf_index_load(&index_state, &wal));
@@ -656,8 +664,17 @@ static void test_compact(void)
     assert(sf_wal_close(&wal) && unlink(tmp) == 0);
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+#ifdef _WIN32
+    // The child below: no fork, so this program runs again for it.
+    if (argc == 3 && !strcmp(argv[1], "--try-open")) {
+        SfWal other;
+        return sf_wal_open(&other, argv[2], false, false) ? 1 : 0;
+    }
+#else
+    (void)argc, (void)argv;
+#endif
     test_compact();
     test_bad_paths();
     test_edges_of_limits();
@@ -802,12 +819,18 @@ int main(void)
                            1, NULL));
 
     // A second process cannot open a WAL that is already held.
+#ifdef _WIN32
+    char *again[] = {"test_index", "--try-open", tmp, NULL};
+    pid_t child = os_spawn(os_self(), again, -1, -1, -1);
+    assert(child >= 0);
+#else
     pid_t child = fork();
     assert(child >= 0);
     if (!child) {
         SfWal other;
         _exit(sf_wal_open(&other, tmp, false, false) ? 1 : 0);
     }
+#endif
     int status = 0;
     assert(waitpid(child, &status, 0) == child);
     assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);

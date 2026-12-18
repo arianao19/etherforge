@@ -5,6 +5,9 @@
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
+#ifdef _WIN32
+#include "os.h" // nanosleep
+#endif
 // Hide CLOCK_MONOTONIC so the fallback that old systems use (Darwin < 10.12:
 // mach_absolute_time; elsewhere the realtime clock) runs on this one.
 #undef CLOCK_MONOTONIC

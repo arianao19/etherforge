@@ -7,6 +7,16 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# A native Windows chrono (mingw-w64, run from an MSYS2 shell) has no POSIX
+# signals to receive or report; those checks are skipped with a note.
+windows=false
+case "$(uname -s)" in
+MINGW* | UCRT* | CLANG*) windows=true ;;
+esac
+skip() {
+    echo "test_cli.sh: skipped on Windows: $*"
+}
+
 out=$(./chrono run -- /bin/sh -c 'echo child-ok')
 printf '%s\n' "$out" | grep -q '^child-ok$'
 printf '%s\n' "$out" | grep -Eq '^seq=1 .* kind=START pid=[0-9]+ code=0 arg0=0 arg1=0$'
@@ -91,6 +101,10 @@ test "$(./chrono run --filter EXIT,EXIT -- true | wc -l)" -eq 1
 rc 3 ./chrono run /bin/sh -c 'exit 3'
 rc 127 ./chrono run -
 
+if $windows; then
+    skip "exit 128 + signal and SIGINT/SIGQUIT while waiting (no POSIX signals;" \
+        "chrono reports the full exit code and ignores Ctrl+C/Ctrl+Break instead)"
+else
 # Killed by signal n: exit 128 + n, also in the EXIT event.
 rc 137 ./chrono run -- /bin/sh -c 'kill -KILL $$'
 set +e
@@ -114,12 +128,19 @@ set +e
 plain=$?
 set -e
 rc "$plain" ./chrono run -- /bin/sh -c 'kill -INT $$'
+fi
 
 # Long argument lists reach the child unchanged (5000 args, ~80 KB with
 # pointers: under ARG_MAX on Linux, macOS and the BSDs).
+args=5000
+if $windows; then
+    args=3000 # ~24 KB: a Windows command line holds 32767 characters
+    skip "5000 arguments (over the command line limit); 3000 instead"
+fi
 n=$(./chrono run -- /bin/sh -c 'echo $#' sh \
-    $(awk 'BEGIN { for (i = 0; i < 5000; i++) print "arg" i }') | head -n 1)
-test "$n" -eq 5000
+    $(awk -v n="$args" 'BEGIN { for (i = 0; i < n; i++) print "arg" i }') |
+    head -n 1)
+test "$n" -eq "$args"
 
 # Output that cannot be written is an error, not a silent success.
 # (Not through rc: its own >/dev/null would replace the redirection.)
@@ -128,7 +149,9 @@ set +e
 code=$?
 set -e
 test "$code" -eq 1
-if test -w /dev/full; then # Linux, FreeBSD: every write fails with ENOSPC
+if $windows; then
+    skip "/dev/full (an MSYS2 device, not a Windows one)"
+elif test -w /dev/full; then # Linux, FreeBSD: every write fails with ENOSPC
     set +e
     ./chrono run -- true >/dev/full 2>/dev/null
     code=$?

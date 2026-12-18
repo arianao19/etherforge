@@ -3,20 +3,24 @@
 #include "nfs.h"
 #include "p9.h"
 
-#include <arpa/inet.h>
 #undef NDEBUG // checks have side effects: never compile them out
 #include <assert.h>
-#include <netinet/in.h>
-#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#ifdef _WIN32
+#include "os.h" // no fork: semfsd is started with os_spawn
+#else
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/wait.h>
-#include <time.h>
 #include <unistd.h>
+#endif
 
 // End to end: a real semfsd with --nfs-port, RPC over TCP (no kernel
 // mount), and the 9P socket of the same daemon on the same state.
@@ -313,7 +317,7 @@ static size_t p9_read(int fd, uint32_t fid, char *out, size_t cap)
     p9_rpc(fd, pos, SF_P9_RREAD);
     size_t n = (size_t)p9[7] | (size_t)p9[8] << 8;
     assert(n <= cap);
-    memcpy(out, p9 + 11, n);
+    memcpy(out, p9 + 11, n <= cap ? n : cap); // mingw: assert may return
     return n;
 }
 
@@ -407,6 +411,12 @@ static pid_t start(const char *wal, const char *sock, uint16_t port)
     char port_text[8];
     snprintf(port_text, sizeof port_text, "%u", port);
     fflush(NULL);
+#ifdef _WIN32
+    char *args[] = {"semfsd", "--wal", (char *)wal, "--socket", (char *)sock,
+                    "--nfs-port", port_text, NULL};
+    pid_t pid = os_spawn("./semfsd", args, -1, -1, -1);
+    assert(pid >= 0);
+#else
     pid_t pid = fork();
     assert(pid >= 0);
     if (!pid) {
@@ -415,6 +425,7 @@ static pid_t start(const char *wal, const char *sock, uint16_t port)
               "--nfs-port", port_text, (char *)NULL);
         _exit(127);
     }
+#endif
     return pid;
 }
 
@@ -543,6 +554,13 @@ int main(void)
     const char *bad[] = {"0", "65536", "x", ""};
     for (unsigned i = 0; i < 4; i++) {
         fflush(NULL);
+#ifdef _WIN32
+        char *args[] = {"semfsd", "--wal", (char *)wal, "--socket",
+                        (char *)sock, "--nfs-port", (char *)bad[i], NULL};
+        int null = open("/dev/null", O_WRONLY);
+        pid_t child = os_spawn("./semfsd", args, -1, -1, null);
+        assert(null >= 0 && child >= 0 && close(null) == 0);
+#else
         pid_t child = fork();
         assert(child >= 0);
         if (!child) {
@@ -552,6 +570,7 @@ int main(void)
                   "--nfs-port", bad[i], (char *)NULL);
             _exit(127);
         }
+#endif
         int status = 0;
         assert(waitpid(child, &status, 0) == child && WIFEXITED(status) &&
                WEXITSTATUS(status) == 2);

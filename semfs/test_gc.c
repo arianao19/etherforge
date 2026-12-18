@@ -11,7 +11,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include "os.h"
+#else
 #include <unistd.h>
+#endif
 
 _Static_assert(SF_INDEX_MAX_ENTRIES == 8, "build with -DSF_INDEX_MAX_ENTRIES=8");
 

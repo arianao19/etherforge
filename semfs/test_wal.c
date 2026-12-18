@@ -9,9 +9,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include "os.h"
+#else
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 typedef struct {
     unsigned count;
@@ -209,7 +213,9 @@ static void test_failed_append(void)
     assert(getrlimit(RLIMIT_FSIZE, &saved) == 0);
     small = saved;
     small.rlim_cur = (rlim_t)wal.valid_end + 100;
+#ifdef SIGXFSZ
     void (*old)(int) = signal(SIGXFSZ, SIG_IGN); // EFBIG instead of a kill
+#endif
     // Cygwin 2.5 refuses the limit (EINVAL), others may not enforce it: then
     // the append simply succeeds.
     bool limited = setrlimit(RLIMIT_FSIZE, &small) == 0;
@@ -218,7 +224,9 @@ static void test_failed_append(void)
     assert(limited || !failed);
     if (limited)
         assert(setrlimit(RLIMIT_FSIZE, &saved) == 0);
+#ifdef SIGXFSZ
     signal(SIGXFSZ, old);
+#endif
     assert(sf_wal_append(&wal, SF_WAL_PUT, "c", 1, "3", 1, NULL));
     assert(sf_wal_close(&wal));
     assert(sf_wal_open(&wal, path, false, false));

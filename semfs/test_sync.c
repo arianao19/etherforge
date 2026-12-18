@@ -9,7 +9,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include "os.h"
+#else
 #include <unistd.h>
+#endif
 
 typedef struct {
     uint8_t bytes[SF_SYNC_HEADER + SF_SYNC_CHUNK];

@@ -10,9 +10,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include "os.h"
+#else
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 static void fresh_file(char *path)
 {
@@ -47,8 +51,23 @@ static bool name_is(const SfIndexEntry *entry, const char *name)
            !memcmp(entry->name, name, entry->name_len);
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+#ifdef _WIN32
+    // The holder below: no fork, so this program runs again for it, with the
+    // pipes as its stdin and stdout.
+    if (argc == 3 && !strcmp(argv[1], "--hold")) {
+        SfWal held_wal;
+        char c = 0;
+        bool held = sf_wal_open(&held_wal, argv[2], false, false);
+        if (write(STDOUT_FILENO, &held, 1) != 1 ||
+            read(STDIN_FILENO, &c, 1) != 1)
+            return 1;
+        return held && sf_wal_close(&held_wal) ? 0 : 1;
+    }
+#else
+    (void)argc, (void)argv;
+#endif
     char path[64];
     fresh_file(path);
     ChronoEvent storage[4];
@@ -91,6 +110,11 @@ int main(void)
     // leaves the WAL as it was; once released, the next run is stored.
     int ready[2], done[2];
     assert(pipe(ready) == 0 && pipe(done) == 0);
+#ifdef _WIN32
+    char *again[] = {"test_chrono_wal", "--hold", path, NULL};
+    pid_t holder = os_spawn(os_self(), again, done[0], ready[1], -1);
+    assert(holder >= 0);
+#else
     pid_t holder = fork();
     assert(holder >= 0);
     if (!holder) {
@@ -100,6 +124,7 @@ int main(void)
             _exit(1);
         _exit(held && sf_wal_close(&wal) ? 0 : 1);
     }
+#endif
     bool held = false;
     assert(read(ready[0], &held, 1) == 1 && held);
     assert(!chrono_wal_write(path, &ring, 9, 1700000000));
