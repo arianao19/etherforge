@@ -269,6 +269,11 @@ static void test_edges_of_limits(void)
                           NULL));
     assert(!sf_index_write(&index_state, &wal, "/max", 1, big, sizeof big,
                            NULL));
+    // An offset past the largest value is refused even with nothing to write.
+    assert(!sf_index_write(&index_state, &wal, "/max", SF_WAL_VALUE_MAX + 1,
+                           NULL, 0, NULL));
+    assert(!sf_index_write(&index_state, &wal, "/max", UINT64_C(1) << 40, NULL,
+                           0, NULL));
     assert(!sf_index_truncate(&index_state, &wal, "/max",
                               SF_WAL_VALUE_MAX + 1, NULL));
     assert(sf_index_truncate(&index_state, &wal, "/max", 2, NULL));
@@ -296,6 +301,67 @@ static void test_edges_of_limits(void)
            count == 1 && key_is(&refs[0], "/max"));
     assert(!sf_index_backlinks(&index_state, "/x1", refs, 0, &count) &&
            count == 0);
+    // The longest valid path is a valid edge query too (it just has none).
+    path[SF_WAL_KEY_MAX - 1] = 0;
+    count = 9;
+    assert(sf_index_edges(&index_state, path, refs, 2, &count) && count == 0);
+    // Missing output or count alone is refused, even when edges match.
+    assert(!sf_index_edges(&index_state, "/max", NULL, 2, &count));
+    assert(!sf_index_edges(&index_state, "/max", refs, 2, NULL));
+    assert(sf_wal_close(&wal) && unlink(tmp) == 0);
+}
+
+// A directory with any child stays: a child in the first slot, or only a
+// subdirectory. A rename whose moved tag key is exactly SF_WAL_KEY_MAX fits.
+static void test_dir_children(void)
+{
+    char tmp[32];
+    fresh(tmp);
+    SfWal wal;
+    assert(sf_wal_open(&wal, tmp, true, true));
+    assert(sf_index_load(&index_state, &wal));
+    assert(sf_index_write(&index_state, &wal, "/d/f", 0, "x", 1, NULL));
+    assert(sf_index_commit(&index_state, &wal, SF_WAL_PUT,
+                           (const uint8_t *)"d/d", 3, NULL, 0, NULL));
+    assert(!sf_index_remove(&index_state, &wal, "/d", NULL));
+    assert(sf_index_create(&index_state, &wal, "/e", true, NULL));
+    assert(sf_index_create(&index_state, &wal, "/e/s", true, NULL));
+    assert(!sf_index_remove(&index_state, &wal, "/e", NULL));
+
+    // 't' + path + NUL + 1-byte tag: path of SF_WAL_KEY_MAX - 3 bytes.
+    static char to[SF_WAL_KEY_MAX];
+    memset(to, 'n', SF_WAL_KEY_MAX - 3);
+    to[0] = '/';
+    to[SF_WAL_KEY_MAX - 3] = 0;
+    assert(sf_index_write(&index_state, &wal, "/a", 0, "v", 1, NULL));
+    assert(sf_index_commit(&index_state, &wal, SF_WAL_PUT,
+                           (const uint8_t *)"t/a\0t", 5, NULL, 0, NULL));
+    assert(sf_index_rename(&index_state, &wal, "/a", to, NULL, NULL));
+    SfIndexRef refs[2];
+    size_t count = 0;
+    assert(sf_index_tags(&index_state, to, refs, 2, &count) && count == 1);
+    assert(sf_wal_close(&wal) && unlink(tmp) == 0);
+}
+
+// The stamp of a path is its newest write, at it or below it; a bad path
+// has none.
+static void test_stamp(void)
+{
+    char tmp[32];
+    fresh(tmp);
+    SfWal wal;
+    assert(sf_wal_open(&wal, tmp, true, true));
+    assert(sf_index_load(&index_state, &wal));
+    assert(sf_index_write(&index_state, &wal, "/s", 0, "1", 1, NULL));
+    uint64_t s = index_state.lamport;
+    assert(sf_index_write(&index_state, &wal, "/t", 0, "2", 1, NULL));
+    assert(sf_index_write(&index_state, &wal, "/d/f", 0, "3", 1, NULL));
+    uint64_t d = index_state.lamport;
+    assert(s && d > s);
+    assert(sf_index_stamp(&index_state, "/s") == s);
+    assert(sf_index_stamp(&index_state, "/d") == d);
+    assert(sf_index_stamp(&index_state, "/") == d);
+    assert(sf_index_stamp(&index_state, "") == 0);
     assert(sf_wal_close(&wal) && unlink(tmp) == 0);
 }
 
@@ -337,6 +403,18 @@ static void test_hash_wrap(void)
         assert(sf_wal_close(&wal) && sf_wal_open(&wal, tmp, false, false) &&
                sf_index_load(&index_state, &wal));
     }
+    // A chain starting one bucket before the end steps to the last bucket.
+    found = 0;
+    for (unsigned i = 0; found < 2; i++) {
+        snprintf(names[found], sizeof names[0], "/x%u", i);
+        if (bucket_of(names[found]) == SF_INDEX_HASH_SLOTS - 2)
+            found++;
+    }
+    for (unsigned i = 0; i < 2; i++)
+        assert(sf_index_write(&index_state, &wal, names[i], 0, names[i] + 1,
+                              strlen(names[i] + 1), NULL));
+    expect_value(names[0], names[0] + 1);
+    expect_value(names[1], names[1] + 1);
     assert(sf_wal_close(&wal) && unlink(tmp) == 0);
 }
 
@@ -679,6 +757,8 @@ int main(int argc, char **argv)
     test_bad_paths();
     test_edges_of_limits();
     test_hash_wrap();
+    test_dir_children();
+    test_stamp();
     test_replay_over_capacity();
     test_replay_rejects();
     test_disk_full();

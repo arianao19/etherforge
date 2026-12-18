@@ -74,6 +74,28 @@ int main(void)
     assert(chrono_ring_at(&ring, 0)->seq == 100000);
     assert(chrono_ring_at(&ring, 0)->code == 100000);
 
+    // Every field is stored, and the reserved flags start at zero.
+    ChronoEvent three[3];
+    memset(three, 0xff, sizeof three);
+    assert(chrono_ring_init(&ring, three, 3));
+    assert(chrono_record(&ring, 1, CHRONO_MARK, 2, 3, 4, 5));
+    const ChronoEvent *got = chrono_ring_at(&ring, 0);
+    assert(got->ts_ns == 1 && got->pid == 2 && got->code == 3 &&
+           got->arg0 == 4 && got->arg1 == 5 && got->flags == 0);
+    // A capacity that is not a power of two: the oldest index wraps right.
+    for (uint64_t i = 2; i <= 5; i++)
+        assert(chrono_record(&ring, i, CHRONO_MARK, 2, i, 0, 0));
+    assert(chrono_ring_at(&ring, 0)->seq == 3 &&
+           chrono_ring_at(&ring, 2)->seq == 5);
+    // A ring missing storage or capacity alone is refused, never written.
+    ChronoRing broken = ring;
+    broken.events = NULL;
+    assert(!chrono_record(&broken, 1, CHRONO_MARK, 1, 0, 0, 0));
+    broken = ring;
+    broken.capacity = 0;
+    assert(!chrono_record(&broken, 1, CHRONO_MARK, 1, 0, 0, 0));
+    assert(!chrono_format_event(got, NULL, sizeof line));
+
     uint64_t first = chrono_now_ns();
     uint64_t second = chrono_now_ns();
     assert(first > 0 && second >= first);

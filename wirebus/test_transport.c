@@ -71,6 +71,13 @@ static void test_sack(void)
     assert(!tx.pending[2].data.seq && tx.rtt.count == 3);
     for (unsigned i = 0; i < 4; i++)
         expect(i, 4500 + i * 2500);
+    // A SACK's seq field is zero in every byte, not only the low ones.
+    batch(0, 1);
+    assert(receive(0, 0) && wb_sack(&rx, 2000, &ack));
+    ack.bytes[4] = 1;
+    assert(!wb_ack(&tx, 2001, ack.bytes, ack.len));
+    ack.bytes[4] = 0;
+    assert(wb_ack(&tx, 2001, ack.bytes, ack.len));
 }
 
 static void test_rto(void)
@@ -89,6 +96,16 @@ static void test_rto(void)
         assert(wb_send(&tx, 0, "x", 1, data, NULL));
     assert(!wb_retry(&tx, 47000, &retry));
     assert(!wb_retry(&tx, 50000, &retry) && !tx.pending[4].data.seq);
+    // Each DATA earns one credit: three sends after a retry are not enough.
+    batch(0, 0);
+    for (unsigned i = 0; i < 4; i++)
+        assert(wb_send(&tx, 0, "x", 1, data, NULL));
+    assert(wb_retry(&tx, 5000, &retry));
+    for (unsigned i = 0; i < 3; i++)
+        assert(wb_send(&tx, 5001, "x", 1, data, NULL));
+    assert(!wb_retry(&tx, 5002, &retry));
+    assert(wb_send(&tx, 5002, "x", 1, data, NULL));
+    assert(wb_retry(&tx, 5003, &retry) && wb_get32(retry.bytes + 4) == 2);
 }
 
 static void test_xor(unsigned group, unsigned lost, bool parity_first)
@@ -237,6 +254,14 @@ static void test_sizes(void)
     assert(wb_receive(&rx, 0, parity.bytes, parity.len));
     assert(wb_play(&rx, rx.due, &out) == WB_PLAY && out.len == WB_BODY - 2);
     assert(!memcmp(out.bytes, body, out.len));
+    // Same repair while the next group already holds DATA.
+    WbPacket next_parity;
+    batch(2, 0);
+    assert(wb_send(&tx, 0, body, WB_BODY - 2, data, &parity));
+    assert(wb_send(&tx, 0, body, 1, data + 1, &parity) && parity.len == WB_MTU);
+    assert(wb_send(&tx, 0, body, 1, data + 2, &next_parity));
+    assert(receive(1, 0) && receive(2, 0));
+    assert(wb_receive(&rx, 0, parity.bytes, parity.len) && rx.recovered == 1);
 }
 
 static void test_bad_parity(void)
@@ -251,6 +276,10 @@ static void test_bad_parity(void)
     assert(!wb_receive(&rx, 0, parity.bytes, parity.len) && rx.invalid == 2);
     parity.bytes[16] = 0;
     assert(wb_receive(&rx, 0, parity.bytes, parity.len) && rx.recovered == 1);
+    // The rejected parity was undone exactly: the repaired DATA is the original.
+    uint64_t due = rx.due;
+    for (unsigned i = 0; i < 4; i++)
+        expect(i, due + i * 2500);
 }
 
 // Corrupt or forged packets that pass the header check: each is counted as
@@ -270,6 +299,17 @@ static void test_corrupt(void)
     WbPacket narrow = parity;
     narrow.len = WB_V2_HEADER + 3;
     assert(!wb_receive(&rx, 0, narrow.bytes, narrow.len) && rx.invalid == 1);
+    // Still refused when the byte it leaves out is zero.
+    WbConfig two = lan;
+    two.group = 2;
+    assert(wb_init(&tx, &rx, two));
+    assert(wb_send(&tx, 0, (const uint8_t[]){5, 0}, 2, &data[0], &parity));
+    assert(wb_send(&tx, 0, (const uint8_t[]){7}, 1, &data[1], &parity));
+    assert(receive(0, 0));
+    narrow = parity;
+    narrow.len = WB_V2_HEADER + 3;
+    assert(!wb_receive(&rx, 0, narrow.bytes, narrow.len) && rx.invalid == 1 &&
+           !rx.recovered);
     // Recovered length shorter than nonzero XOR bytes: rejected, then the
     // genuine parity still repairs the group.
     batch(4, 4);
@@ -285,6 +325,7 @@ static void test_corrupt(void)
     data[1].len = WB_V2_HEADER + 3;
     assert(receive(1, 0) && rx.invalid == 1);
     assert(receive(0, 0) && !rx.recovered);
+    assert(!rx.duplicates); // the closed group made no repair attempt
     uint64_t due = rx.due;
     assert(wb_play(&rx, due, &out) == WB_PLAY && out.seq == 1);
     assert(wb_play(&rx, due + 2500, &out) == WB_PLAY && out.len == 3);
@@ -510,6 +551,21 @@ static void test_reorder(void)
     assert(rx.variation.head == (head + 1) % WB_HISTORY);
     assert(!wb_receive(&rx, clock_us + 2500, m.bytes, m.len));
     assert(rx.variation.head == (head + 2) % WB_HISTORY);
+    // A late DATA that was the newest number is remembered as sampled once a
+    // newer one arrives; its copy is neither sampled nor counted as a late run.
+    WbPacket c, d;
+    assert(wb_send(&tx, clock_us += 2500, "c", 1, &c, NULL));
+    assert(wb_send(&tx, clock_us += 2500, "d", 1, &d, NULL));
+    clock_us += 20000;
+    while (wb_play(&rx, clock_us, &out) != WB_WAIT)
+        ;
+    head = rx.variation.head;
+    assert(!wb_receive(&rx, clock_us, c.bytes, c.len));
+    assert(!wb_receive(&rx, clock_us, d.bytes, d.len));
+    assert(rx.variation.head == (head + 2) % WB_HISTORY);
+    assert(!wb_receive(&rx, clock_us, c.bytes, c.len));
+    assert(rx.variation.head == (head + 2) % WB_HISTORY);
+    assert(rx.late_seq == wb_get32(d.bytes + 4));
 }
 
 static void test_config(void)
@@ -534,6 +590,11 @@ static void test_config(void)
     assert(!wb_send(&tx, 0, "x", 1, data, NULL));
     assert(!wb_send(&tx, 0, "x", 1, data, data));
     assert(tx.last == 0);
+    c = lan;
+    c.period_us = 50000; // the longest period is allowed
+    assert(wb_init(&tx, &rx, c));
+    c.period_us++;
+    assert(!wb_init(&tx, &rx, c));
 }
 
 // Half-millisecond ticks. Separate queues keep simultaneous DATA, XOR and ACK intact.
@@ -690,8 +751,104 @@ static void test_exhausted(void)
     assert(receive(1, 1001001) && rx.next == 1);
 }
 
+// SACK for ack from a receiver that has every seq up to it except lost.
+static void sack_except(uint32_t ack, const uint32_t *lost, unsigned nlost,
+                        uint64_t now)
+{
+    uint64_t mask = 0;
+    for (uint32_t d = 1; d <= 64 && d < ack; d++) {
+        bool missing = false;
+        for (unsigned i = 0; i < nlost; i++)
+            missing |= lost[i] == ack - d;
+        if (!missing)
+            mask |= UINT64_C(1) << (d - 1);
+    }
+    uint8_t p[24] = {'W', 'B', 2, WB_SACK};
+    wb_put32(p + 8, ack);
+    wb_put32(p + 12, tx.cfg.session);
+    wb_put32(p + 16, (uint32_t)(mask >> 32));
+    wb_put32(p + 20, (uint32_t)mask);
+    assert(wb_ack(&tx, now, p, sizeof p));
+}
+
+// Wi-Fi sender: seq 1..n one period apart, each acked 1 ms after it is sent
+// unless it is in lost.
+static void lossy(uint32_t n, const uint32_t *lost, unsigned nlost)
+{
+    WbConfig cfg = {1, 2500, 150000, 0, true, true};
+    assert(wb_init(&tx, &rx, cfg));
+    for (uint32_t seq = 1; seq <= n; seq++) {
+        uint64_t t = (uint64_t)(seq - 1) * 2500;
+        assert(wb_send(&tx, t, "x", 1, data, NULL));
+        bool missing = false;
+        for (unsigned i = 0; i < nlost; i++)
+            missing |= lost[i] == seq;
+        if (!missing)
+            sack_except(seq, lost, nlost, t + 1000);
+    }
+}
+
+// How long a lost DATA stays worth retrying on Wi-Fi.
+static void test_retry_reserve(void)
+{
+    // A hole next to another hole is a burst and gets the 75 ms reserve;
+    // the lower one is retried first.
+    lossy(20, (const uint32_t[]){10, 11}, 2);
+    assert(wb_retry(&tx, 22500 + 40000, &retry) &&
+           wb_get32(retry.bytes + 4) == 10);
+    // A lone hole at seq 1 is not a burst: 30 ms, so not at 45 ms.
+    lossy(20, (const uint32_t[]){1}, 1);
+    assert(!wb_retry(&tx, 45000, &retry));
+    lossy(20, (const uint32_t[]){1, 2}, 2);
+    assert(wb_retry(&tx, 45000, &retry) && wb_get32(retry.bytes + 4) == 1);
+    // Tail loss with a full RTT history: the limit starts at 30 ms and drops
+    // 1 ms per 128 DATA since the last hole (seq 150): 29 ms for seq 401.
+    for (unsigned run = 0; run < 2; run++) {
+        lossy(400, (const uint32_t[]){150}, 1);
+        assert(tx.rtt.count == WB_HISTORY && tx.rtt_us == 1000);
+        assert(wb_send(&tx, 1000000, "x", 1, data, NULL)); // seq 401
+        // age + RTT + 1 ms must stay under 29 ms
+        bool sent = wb_retry(&tx, 1000000 + 26999 + run, &retry);
+        assert(sent == !run);
+    }
+}
+
+// A LAN receiver caps its jitter target at 10 ms however late DATA runs.
+static void test_jitter_cap(void)
+{
+    WbConfig cfg = {1, 2500, 150000, 0, false, false};
+    assert(wb_init(&tx, &rx, cfg));
+    for (unsigned i = 0; i <= 16; i++) {
+        assert(wb_send(&tx, i * 2500, "x", 1, data, NULL));
+        receive(0, i < 16 ? i * 2500 : 161212);
+    }
+    assert(rx.variation.count == 16 && rx.target_us == 10000);
+}
+
+// The path delay steps up by 20 ms: after three paced late DATA the receiver
+// moves its deadline so the following DATA play again.
+static void test_resync(void)
+{
+    batch(0, 0);
+    unsigned played = 0;
+    for (uint32_t seq = 1; seq <= 40; seq++) {
+        uint64_t sent = (uint64_t)(seq - 1) * 2500;
+        uint64_t now = sent + (seq == 1 ? 1000 : 20000);
+        assert(wb_send(&tx, sent, "x", 1, data, NULL));
+        enum WbResult r;
+        while ((r = wb_play(&rx, now, &out)) != WB_WAIT)
+            played += r == WB_PLAY;
+        receive(0, now);
+    }
+    // Without the move every DATA after seq 1 would arrive past its deadline.
+    assert(rx.resyncs == 1 && played == 27);
+}
+
 int main(void)
 {
+    test_retry_reserve();
+    test_jitter_cap();
+    test_resync();
     test_exhausted();
     test_config();
     test_overdue_head();

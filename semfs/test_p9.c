@@ -149,6 +149,11 @@ static void attach_fid(uint32_t fid)
     size_t len = exchange(frame_end(pos), SF_P9_RATTACH, 1);
     assert(len == 7 + 13);
     assert(response[7] == 0x80);
+    // qid version 0 and path = 64-bit FNV-1a of "/" (Python), all 8 bytes:
+    // clients key their inode cache on it.
+    assert(le32_test(response + 8) == 0 &&
+           le32_test(response + 12) == UINT32_C(0x73cd3d44) &&
+           le32_test(response + 16) == UINT32_C(0x44bd54d4));
 }
 
 static void walk(uint32_t fid, uint32_t newfid, const char **names,
@@ -179,6 +184,7 @@ static void open_fid(uint32_t fid, uint8_t mode, bool ok)
     if (ok) {
         size_t len = exchange(frame_end(pos), SF_P9_ROPEN, 2);
         assert(len == 7 + 13 + 4);
+        assert(le32_test(response + 20) == 0); // iounit 0: client picks msize
     } else {
         exchange(frame_end(pos), SF_P9_RERROR, 2);
     }
@@ -323,6 +329,116 @@ static void remove_fid(uint32_t fid, bool ok, uint16_t tag)
     exchange(frame_end(pos), ok ? SF_P9_RREMOVE : SF_P9_RERROR, tag);
 }
 
+static void wstat_mode(uint32_t fid, uint32_t mode, bool ok, uint16_t tag)
+{
+    size_t pos = frame_begin(SF_P9_TWSTAT, tag);
+    w32(&pos, fid);
+    size_t n = pos;
+    w16(&pos, 0);
+    size_t start = pos;
+    w16(&pos, 0);
+    memset(request + pos, 0xff, 19); // type dev qid
+    pos += 19;
+    w32(&pos, mode);
+    memset(request + pos, 0xff, 16); // atime mtime length: don't touch
+    pos += 16;
+    for (int i = 0; i < 4; i++)
+        wstr(&pos, "");
+    put16(request + n, (uint16_t)(pos - start));
+    put16(request + start, (uint16_t)(pos - start - 2));
+    exchange(frame_end(pos), ok ? SF_P9_RWSTAT : SF_P9_RERROR, tag);
+}
+
+static void clunk(uint32_t fid, uint16_t tag)
+{
+    size_t pos = frame_begin(SF_P9_TCLUNK, tag);
+    w32(&pos, fid);
+    exchange(frame_end(pos), SF_P9_RCLUNK, tag);
+}
+
+// Malformed requests, names and sizes at their limits, on an attached fid 1.
+static void test_request_edges(void)
+{
+    size_t out_len = 0, pos = 0;
+    bool is_dir = false;
+    // Bad arguments are refused, not answered.
+    pos = frame_end(frame_begin(SF_P9_TFLUSH, 70) + 2);
+    assert(!sf_p9_handle(NULL, request, pos, response, sizeof response,
+                         &out_len));
+    assert(!sf_p9_handle(&session, request, 6, response, sizeof response,
+                         &out_len));
+    assert(!sf_p9_handle(&session, request, pos, response, 6, &out_len));
+    // aname "/" names the root like the empty aname.
+    pos = frame_begin(SF_P9_TATTACH, 71);
+    w32(&pos, 40);
+    w32(&pos, SF_P9_NOFID);
+    wstr(&pos, "semfs");
+    wstr(&pos, "/");
+    exchange(frame_end(pos), SF_P9_RATTACH, 71);
+    // Topen without its mode byte is malformed.
+    const char *readme_path[] = {"docs", "readme"};
+    walk(1, 41, readme_path, 2, 2, 72);
+    pos = frame_begin(SF_P9_TOPEN, 73);
+    w32(&pos, 41);
+    exchange(frame_end(pos), SF_P9_RERROR, 73);
+    read_error(41, 0, 1, 73); // walked, never opened: no Tread
+    // A reply that does not fit the caller's buffer fails the call.
+    pos = frame_begin(SF_P9_TOPEN, 74);
+    w32(&pos, 41);
+    request[pos++] = 0;
+    assert(!sf_p9_handle(&session, request, frame_end(pos), response,
+                         7 + 13, &out_len));
+    // Tcreate needs a directory fid; a file fid is refused.
+    walk(1, 42, readme_path, 2, 2, 75);
+    create_fid(42, "x", 0644, 1, false, 75);
+    assert(!sf_index_exists(session.index, "/docs/readme/x", &is_dir));
+    // chmod +x on a file is not a type change (mode bit 0 is not DMDIR).
+    wstat_mode(42, 0755, true, 76);
+    wstat_mode(42, UINT32_C(0x80000000) | 0755, false, 76);
+    // A name with a NUL inside is invalid, not cut at the NUL.
+    pos = frame_begin(SF_P9_TWALK, 77);
+    w32(&pos, 1);
+    w32(&pos, 43);
+    w16(&pos, 1);
+    w16(&pos, 6);
+    memcpy(request + pos, "docs\0x", 6);
+    pos += 6;
+    exchange(frame_end(pos), SF_P9_RERROR, 77);
+    // Only "." and ".." are reserved; "a." and ".a" are ordinary names.
+    walk(1, 44, NULL, 0, 0, 78);
+    create_fid(44, "a.", 0644, 1, true, 78);
+    walk(1, 45, NULL, 0, 0, 79);
+    create_fid(45, ".a", 0644, 1, true, 79);
+    assert(sf_index_exists(session.index, "/a.", &is_dir) &&
+           sf_index_exists(session.index, "/.a", &is_dir));
+    // Renaming a fid to a shorter path, then creating under it, must leave a
+    // clean path (no tail of the old, longer name).
+    walk(1, 46, NULL, 0, 0, 80);
+    create_fid(46, "dlongname", UINT32_C(0x80000000) | 0755, 0, true, 80);
+    clunk(46, 80);
+    const char *long_dir[] = {"dlongname"};
+    walk(1, 46, long_dir, 1, 1, 81);
+    wstat_fid(46, "d", UINT64_MAX, true, 81);
+    create_fid(46, "x", 0644, 1, true, 82);
+    write_fid(46, 0, "abc", 3, true, 82);
+    assert(value_is("/d/x", "abc"));
+    // Paths at SF_P9_PATH_MAX - 1 bytes are valid for create, walk and
+    // rename; one byte more is refused.
+    static char name[SF_P9_PATH_MAX];
+    memset(name, 'L', SF_P9_PATH_MAX - 2);
+    walk(1, 47, NULL, 0, 0, 83);
+    create_fid(47, name, 0644, 1, true, 83);
+    const char *long_name[] = {name};
+    walk(1, 48, long_name, 1, 1, 84);
+    name[0] = 'M';
+    wstat_fid(47, name, UINT64_MAX, true, 85);
+    name[SF_P9_PATH_MAX - 2] = 'L';
+    walk(1, 49, long_name, 1, 0, 86);
+    for (uint32_t fid = 40; fid <= 48; fid++)
+        if (fid != 43)
+            clunk(fid, 87);
+}
+
 int main(void)
 {
     char tmp[] = "/tmp/semfs-p9-XXXXXX";
@@ -422,6 +538,7 @@ int main(void)
     // Walk in place (newfid == fid) moves the fid itself.
     walk(1, 30, NULL, 0, 0, 27);
     walk(30, 30, docs_path, 1, 1, 27);
+    stat_fid(30, "docs", true, 0, UINT32_C(0x80000000) | 0755u, 27);
     pos = frame_begin(SF_P9_TCLUNK, 27);
     w32(&pos, 30);
     exchange(frame_end(pos), SF_P9_RCLUNK, 27);
@@ -499,6 +616,17 @@ int main(void)
     assert(sf_index_lookup(&index, "/projects/a", &value, &value_len));
     assert(value_len == 1 && value[0] == 'B');
     assert(index.last_seq == 10);
+    // Directory entries of 64 + name bytes: names of 17+18+18 fill the
+    // 245 data bytes of msize 256 exactly, and all three must be returned.
+    const char *fit[] = {"/dfit/aaaaaaaaaaaaaaaaa", "/dfit/bbbbbbbbbbbbbbbbbb",
+                         "/dfit/cccccccccccccccccc"};
+    for (int i = 0; i < 3; i++)
+        assert(sf_index_write(&index, &wal, fit[i], 0, "", 0, NULL));
+    const char *fit_path[] = {"dfit"};
+    walk(1, 19, fit_path, 1, 1, 43);
+    open_fid(19, 0, true);
+    read_fid(19, 0, 4096, &data, &len, 43);
+    assert(len == 256 - 11);
 
     // Tcreate opens the new file on the fid; Twstat renames and resizes.
     walk(1, 12, NULL, 0, 0, 44);
@@ -580,6 +708,7 @@ int main(void)
     assert(value_is("/rc", "CCCC") && value_is("/back", "A"));
     rename_case("rc", NULL, "/dz/c", 2, NULL); // both in one wstat
     assert(value_is("/dz/c", "CC"));
+    test_request_edges();
     assert(sf_wal_close(&wal));
     assert(unlink(tmp) == 0);
     puts("p9 tests passed");

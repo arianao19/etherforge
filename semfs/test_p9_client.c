@@ -45,7 +45,9 @@ enum {
     M_OVERSIZE, // well-formed Rstat larger than msize
     M_VERSION_LONG, // Rversion "9P2000.u": same prefix, other protocol
     M_ZERO_WRITE, // Rwrite count 0
-    M_FLIP // flip one bit of the reply
+    M_FLIP, // flip one bit of the reply
+    M_STAT_TRAILING, // Rstat entry one byte longer, every size agrees
+    M_QID_TYPE // Rattach root qid of type 0x01, not a directory
 };
 
 typedef struct {
@@ -178,6 +180,16 @@ static void corrupt(const Script *s, size_t *len)
         response[(r >> 3) % size] ^= (uint8_t)(1u << (r & 7));
         break;
     }
+    case M_STAT_TRAILING:
+        response[size] = 0;
+        response[7]++; // nstat and stat size: both small, low bytes suffice
+        response[9]++;
+        wr32(response, size + 1);
+        *len = size + 1;
+        break;
+    case M_QID_TYPE:
+        response[7] = 0x01;
+        break;
     }
 }
 
@@ -195,7 +207,7 @@ static void serve(int fd, const Script *s)
     assert(unlink(child_path) == 0); // the open fd is all the WAL needs
     assert(sf_index_load(&child_index, &child_wal));
     assert(sf_p9_init(&child_session, &child_wal, &child_index));
-    int seen = 0;
+    int seen = 0, last_tag = -1;
     for (;;) {
         if (!io_all(fd, request, 4, false))
             _exit(0);
@@ -203,6 +215,20 @@ static void serve(int fd, const Script *s)
         if (size < 7 || size > sizeof request ||
             !io_all(fd, request + 4, size - 4, false))
             _exit(1);
+        // Tversion carries NOTAG (version(5)); other tags change per request
+        // so a late reply cannot pass for the next one.
+        uint16_t tag = (uint16_t)(request[5] | request[6] << 8);
+        if (request[4] == SF_P9_TVERSION) {
+            assert(tag == SF_P9_NOTAG);
+        } else {
+            assert(tag != SF_P9_NOTAG && tag != last_tag);
+            last_tag = tag;
+        }
+        // Twstat: n[2] counts the stat, whose own size[2] excludes itself.
+        if (request[4] == SF_P9_TWSTAT)
+            assert(size >= 15 &&
+                   (request[11] | request[12] << 8) == (int)size - 13 &&
+                   (request[13] | request[14] << 8) == (int)size - 15);
         if (request[4] == SF_P9_TVERSION && s->msize &&
             rd32(request + 7) > s->msize)
             wr32(request + 7, s->msize);
@@ -312,6 +338,7 @@ static pid_t start(Script s, int timeout_ms, int *adopt_rc)
 static void stop(pid_t pid)
 {
     sf_p9c_close(&client);
+    assert(client.fd < 0);
     kill(pid, SIGKILL); // a hung child would never see EOF
     assert(waitpid(pid, NULL, 0) == pid);
     assert(unlink(child_path) == 0 || errno == ENOENT);
@@ -365,6 +392,10 @@ static void test_operations(uint32_t msize)
     s.msize = msize;
     pid_t pid = start(s, 5000, NULL);
     assert(client.msize == (msize ? msize : SF_P9_MAX_MSG));
+#ifndef _WIN32
+    // The socket must not leak into programs the caller execs.
+    assert(fcntl(client.fd, F_GETFD) & FD_CLOEXEC);
+#endif
     bool is_dir = false;
     uint64_t size = 1;
     assert(sf_p9c_getattr(&client, "/", &is_dir, &size) == 0 && is_dir &&
@@ -475,6 +506,8 @@ static void test_operations(uint32_t msize)
     assert(file_is("/d/c", "A", 1));
     assert(sf_p9c_rename(&client, "/d/c", "/d/c", false) == 0);
     assert(sf_p9c_rename(&client, "/d/c", "/d/b", true) == -EEXIST);
+    assert(sf_p9c_rename(&client, "/d/c", "/d/fresh", true) == 0);
+    assert(sf_p9c_rename(&client, "/d/fresh", "/d/c", false) == 0);
     assert(file_is("/d/b", "B", 1));
     assert(sf_p9c_rename(&client, "/d/c", "/d/b", false) == 0);
     assert(file_is("/d/b", "A", 1));
@@ -512,6 +545,8 @@ static void test_operations(uint32_t msize)
     assert(sf_p9c_getattr(&client, "/d//f", &is_dir, &size) == -EINVAL);
     assert(sf_p9c_getattr(&client, "/d/../d", &is_dir, &size) == -EINVAL);
     assert(sf_p9c_getattr(&client, "/d/", &is_dir, &size) == -EINVAL);
+    // Only "." and ".." are reserved: "x." is a name the server judges.
+    assert(sf_p9c_getattr(&client, "/d/x.", &is_dir, &size) == -ENOENT);
     memset(deep, 'a', 300);
     deep[0] = '/';
     deep[300] = 0;
@@ -614,6 +649,7 @@ static void test_malformed(void)
     expect_broken(at(SF_P9_TREAD, 0, M_NAME_SLASH), op_list);
     expect_broken(at(SF_P9_TREAD, 0, M_STAT_SIZE), op_list);
     expect_broken(at(SF_P9_TSTAT, 0, M_STAT_SIZE), op_stat);
+    expect_broken(at(SF_P9_TSTAT, 0, M_STAT_TRAILING), op_stat);
     // The write is on disk, but without its Rclunk it is not reported done.
     expect_broken(at(SF_P9_TCLUNK, 4, M_CLUNK_ERROR), op_write);
 
@@ -623,7 +659,7 @@ static void test_malformed(void)
     expect_broken(oversize, op_stat);
 
     const int handshake[] = {M_VERSION, M_VERSION_LONG, M_MSIZE, M_DIE,
-                             M_TAG, M_SIZE_BIG};
+                             M_TAG, M_SIZE_BIG, M_TRAILING, M_QID_TYPE};
     for (size_t i = 0; i < sizeof handshake / sizeof handshake[0]; i++) {
         int rc = 0;
         pid_t pid = start(at(SF_P9_TVERSION, 0, handshake[i]), 2000, &rc);
@@ -646,6 +682,32 @@ static void test_malformed(void)
     assert(waited >= 0.25 && waited < 5);
     assert(client.fd < 0);
     stop(pid);
+}
+
+// A server that closes mid-call fails it at once, not after the timeout;
+// a client socket that is fd 0 is used and closed like any other.
+static void test_peer_close(void)
+{
+    pid_t pid = start(at(SF_P9_TREAD, 0, M_DIE), 5000, NULL);
+    assert(sf_p9c_create(&client, "/f", false) == 0);
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    assert(op_read() == -EIO && client.fd < 0);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    double waited = (double)(t1.tv_sec - t0.tv_sec) +
+                    (double)(t1.tv_nsec - t0.tv_nsec) / 1e9;
+    assert(waited < 2.5); // the timeout is 5 s
+    stop(pid);
+#ifndef _WIN32 // POSIX fd numbering: the lowest free one
+    int saved = dup(0);
+    assert(saved > 0 && close(0) == 0);
+    pid = start(at(SF_P9_TCLUNK, 0, M_CLUNK_ERROR), 2000, NULL);
+    assert(client.fd == 0);
+    assert(sf_p9c_create(&client, "/f", false) == -EIO && client.fd < 0);
+    assert(fcntl(0, F_GETFD) < 0 && errno == EBADF);
+    stop(pid);
+    assert(dup2(saved, 0) == 0 && close(saved) == 0);
+#endif
 }
 
 // A short Rwrite is legal 9P: the client must send the rest.
@@ -750,10 +812,19 @@ static void test_semfsd(void)
     assert(sf_p9c_getattr(&client, "/notes/a", &is_dir, &size) == -ENOTCONN);
     pid = spawn_semfsd(wal, sock);
     sf_p9c_close(&client); // reconnect from a call, not from spawn_semfsd
+#ifndef _WIN32
+    int saved = dup(0); // the reconnect's socket() then returns fd 0
+    assert(saved > 0 && close(0) == 0);
+    assert(file_is("/notes/a", "kept", 4) && client.fd == 0);
+#else
     assert(file_is("/notes/a", "kept", 4));
+#endif
     put_file("/notes/b", "second");
     assert(kill(pid, SIGTERM) == 0 && waitpid(pid, NULL, 0) == pid);
     sf_p9c_close(&client);
+#ifndef _WIN32
+    assert(dup2(saved, 0) == 0 && close(saved) == 0);
+#endif
 
     // Every acknowledged change is in the WAL semfsd wrote.
     static SfWal wal_check;
@@ -781,6 +852,7 @@ int main(int argc, char **argv)
     test_operations(256);
     test_malformed();
     test_short_write();
+    test_peer_close();
     test_fuzz(132); // every type, at several positions and both msizes
     test_semfsd();
     puts("p9 client tests passed");

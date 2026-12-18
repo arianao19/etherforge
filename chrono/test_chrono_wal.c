@@ -158,6 +158,27 @@ int main(int argc, char **argv)
     assert(chrono_wal_write(path, &wide, 9, 1700000001));
 
     assert(unlink(path) == 0);
+
+    // A pid reused 1000 times in one second: names .1 to .999 are used,
+    // then the run is refused rather than written over an older one.
+    fresh_file(path);
+    assert(sf_wal_open(&wal, path, true, true) && sf_index_load(&index, &wal));
+    char key[64];
+    for (unsigned n = 0; n < 999; n++) {
+        int len = n ? snprintf(key, sizeof key, "p/chrono/5-1.%u", n)
+                    : snprintf(key, sizeof key, "p/chrono/5-1");
+        assert(sf_index_commit(&index, &wal, SF_WAL_PUT, (const uint8_t *)key,
+                               (size_t)len, (const uint8_t *)"x", 1, NULL));
+    }
+    assert(sf_wal_close(&wal));
+    assert(chrono_wal_write(path, &ring, 1, 5)); // the last free name, .999
+    assert(!chrono_wal_write(path, &ring, 1, 5));
+    assert(sf_wal_open(&wal, path, false, false) && sf_index_load(&index, &wal));
+    check_run(&index, &ring, "/chrono/5-1.999");
+    assert(sf_index_lookup(&index, "/chrono/5-1.998", &value, &value_len) &&
+           value_len == 1);
+    assert(sf_wal_close(&wal));
+    assert(unlink(path) == 0);
     puts("chrono WAL tests passed");
     return 0;
 }

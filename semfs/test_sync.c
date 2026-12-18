@@ -366,6 +366,132 @@ static void test_retire(void)
         drop_node(&nodes[i]);
 }
 
+static Fragment edited(const Fragment *frame, size_t at, uint8_t byte)
+{
+    Fragment copy = *frame;
+    copy.bytes[at] = byte;
+    return copy;
+}
+
+// Header fields, argument checks and fragment order of the sync wire format.
+static void test_frame_checks(void)
+{
+    // Resend carries seq big-endian: check every byte, a round trip alone
+    // would hide a byte-order slip made the same way on both sides.
+    uint8_t control[SF_SYNC_RESEND_LEN];
+    const uint8_t want[SF_SYNC_RESEND_LEN] = {'S', 'R', 1, 1, 2, 3, 4, 5, 6, 7, 8};
+    size_t control_len = 0;
+    uint64_t requested = 0;
+    assert(sf_sync_encode_resend(UINT64_C(0x0102030405060708), control,
+                                 sizeof control, &control_len) &&
+           !memcmp(control, want, sizeof want));
+    assert(sf_sync_decode_resend(want, sizeof want, &requested) &&
+           requested == UINT64_C(0x0102030405060708));
+    assert(!sf_sync_encode_resend(7, NULL, sizeof control, &control_len));
+    assert(!sf_sync_encode_resend(7, control, sizeof control, NULL));
+
+    Node *a = make_node(0, 301), *b = make_node(1, 302);
+    // Nothing to send still reports how far the peer is covered.
+    uint64_t through = 99;
+    assert(sf_sync_send_wal(&a->wal, a->wal.next_seq, collect, &second_inbox,
+                            &through) &&
+           through == a->wal.next_seq - 1);
+    static uint8_t big[2500];
+    for (size_t i = 0; i < sizeof big; i++)
+        big[i] = (uint8_t)(i * 29u + 3u);
+    assert(sf_index_write(&a->index, &a->wal, "/f/big", 0, big, sizeof big,
+                          NULL)); // seq 2, three fragments
+    const char *paths[] = {"/f/1", "/f/2", "/f/3", "/f/4", "/f/5"};
+    for (unsigned i = 0; i < 5; i++)
+        put(a, paths[i], "v"); // seq 3..7
+    SfSyncRx rx;
+    sf_sync_rx_init(&rx);
+    enum SfSyncResult r = deliver(&a->wal, 1, &rx, &b->wal, &b->index);
+    assert(r == SF_SYNC_OK || r == SF_SYNC_DUPLICATE);
+    static Inbox split, small;
+    static uint8_t record[SF_WAL_RECORD_MAX];
+    size_t len = 0;
+    assert(sf_wal_read(&a->wal, 2, record, sizeof record, &len) &&
+           sf_sync_send_record(2, record, len, collect, &split) &&
+           split.count == 3);
+    for (uint64_t seq = 3; seq <= 7; seq++)
+        assert(sf_wal_read(&a->wal, seq, record, sizeof record, &len) &&
+               sf_sync_send_record(seq, record, len, collect, &small));
+    const Fragment *s = split.items, *one = &small.items[0];
+    uint64_t seq = 0;
+#define APPLY(frame) \
+    sf_sync_rx_apply(&rx, &b->wal, &b->index, (frame).bytes, (frame).len, &seq)
+    // Each missing store alone is refused before it touches the reassembly.
+    assert(sf_sync_rx_apply(&rx, NULL, &b->index, s[0].bytes, s[0].len,
+                            &seq) == SF_SYNC_INVALID);
+    assert(sf_sync_rx_apply(&rx, &b->wal, NULL, s[0].bytes, s[0].len,
+                            &seq) == SF_SYNC_INVALID);
+    assert(APPLY(s[0]) == SF_SYNC_INCOMPLETE);
+    assert(APPLY(s[2]) == SF_SYNC_INVALID); // fragment 1 skipped
+    assert(APPLY(edited(&s[1], 19, 4)) == SF_SYNC_INVALID); // count changed
+    // Malformed single frames between fragments must not reset the record
+    // being reassembled: each is refused at the header.
+    Fragment bad = *one;
+    memset(bad.bytes + 4, 0, 8); // seq 0
+    assert(APPLY(bad) == SF_SYNC_INVALID);
+    bad = edited(one, 15, 10); // total 10: shorter than a WAL header
+    memset(bad.bytes + 12, 0, 3);
+    bad.len = SF_SYNC_HEADER + 10;
+    assert(APPLY(bad) == SF_SYNC_INVALID);
+    assert(APPLY(edited(one, 16, 0x80)) == SF_SYNC_INVALID); // index 0x8000
+    assert(APPLY(edited(one, 18, 0x80)) == SF_SYNC_INVALID); // count 0x8001
+    assert(APPLY(edited(one, 1, 'R')) == SF_SYNC_INVALID);
+    assert(APPLY(edited(one, 2, 2)) == SF_SYNC_INVALID); // version
+    assert(APPLY(s[1]) == SF_SYNC_INCOMPLETE);
+    assert(APPLY(s[2]) == SF_SYNC_OK && seq == 2);
+    assert(APPLY(small.items[0]) == SF_SYNC_OK && seq == 3);
+    // Three whole records in one payload: frame offsets past the first two.
+    Fragment three = {.len = 0};
+    for (unsigned i = 1; i <= 3; i++) {
+        memcpy(three.bytes + three.len, small.items[i].bytes,
+               small.items[i].len);
+        three.len += small.items[i].len;
+    }
+    assert(APPLY(three) == SF_SYNC_OK && seq == 6 && rx.agreed == 6);
+    assert(has(b, "/f/4", "v") && !has(b, "/f/5", "v"));
+#undef APPLY
+
+    // A record of exactly SF_WAL_RECORD_MAX bytes is accepted, and one of
+    // exactly SF_SYNC_CHUNK bytes is a single fragment.
+    char tmp_path[64];
+    SfWal tmp;
+    fresh_file(tmp_path);
+    assert(sf_wal_open(&tmp, tmp_path, true, true));
+    static uint8_t key[SF_WAL_KEY_MAX], value[SF_WAL_VALUE_MAX];
+    memset(key, 'k', sizeof key);
+    key[0] = 'p';
+    SfStamp stamp = {9, 1, 1};
+    assert(sf_wal_append_stamped(&tmp, &stamp, SF_WAL_PUT, key, sizeof key,
+                                 value, sizeof value, NULL));
+    assert(sf_wal_read(&tmp, 1, record, sizeof record, &len) &&
+           len == SF_WAL_RECORD_MAX);
+    Fragment frame;
+    assert(sf_sync_pack_fragment(1, record, len, 0, frame.bytes,
+                                 sizeof frame.bytes, &frame.len));
+    SfSyncRx fresh;
+    sf_sync_rx_init(&fresh);
+    assert(sf_sync_rx_apply(&fresh, &b->wal, &b->index, frame.bytes, frame.len,
+                            &seq) == SF_SYNC_INCOMPLETE);
+    stamp.oseq = stamp.lamport = 2;
+    assert(sf_wal_append_stamped(&tmp, &stamp, SF_WAL_PUT, "p/k", 3, value,
+                                 SF_SYNC_CHUNK - SF_WAL_HEADER_V2 - 3, NULL));
+    assert(sf_wal_read(&tmp, 2, record, sizeof record, &len) &&
+           len == SF_SYNC_CHUNK);
+    assert(sf_sync_pack_fragment(2, record, len, 0, frame.bytes,
+                                 sizeof frame.bytes, &frame.len) &&
+           frame.bytes[18] == 0 && frame.bytes[19] == 1);
+    assert(!sf_sync_pack_fragment(2, record, len, 1, frame.bytes,
+                                  sizeof frame.bytes, &frame.len));
+    assert(sf_wal_close(&tmp) && unlink(tmp_path) == 0);
+    drop_node(a);
+    drop_node(b);
+}
+
 int main(void)
 {
     char source_path[64], dest_path[64];
@@ -652,6 +778,7 @@ int main(void)
     assert(unlink(dest_path) == 0);
     test_multi_node_merge();
     test_retire();
+    test_frame_checks();
     puts("sync tests passed");
     return 0;
 }

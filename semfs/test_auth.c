@@ -131,6 +131,11 @@ int main(void)
                          &plain_len, &advanced)); // repeated
     assert(!sf_auth_open(&b, burst[3], burst_len[3], plain, sizeof plain,
                          &plain_len, &advanced)); // older than 64 packets
+    // The window edge: 63 behind the newest still opens, 64 behind does not.
+    assert(sf_auth_open(&b, burst[6], burst_len[6], plain, sizeof plain,
+                        &plain_len, &advanced));
+    assert(!sf_auth_open(&b, burst[5], burst_len[5], plain, sizeof plain,
+                         &plain_len, &advanced));
     // One node, two links, same PSK and epoch: keys and nonces must differ,
     // and a packet sealed for peer 2 must not open at peer 3.
     SfAuth to2, to3, at3;
@@ -193,6 +198,33 @@ int main(void)
     tx.counter = UINT64_MAX;
     assert(!sf_auth_seal(&tx, (const uint8_t *)"t", 1, taped, sizeof taped,
                          &taped_len));
+    // The header carries the counter as two big-endian words; a counter
+    // past 2^32 must not lose or shift its high bits.
+    tx.counter = UINT64_C(0x123456789);
+    assert(sf_auth_seal(&tx, (const uint8_t *)"t", 1, taped, sizeof taped,
+                        &taped_len));
+    assert(!memcmp(taped + 4, "\x00\x00\x00\x01\x23\x45\x67\x89", 8));
+    // Output room is checked to the byte.
+    assert(!sf_auth_seal(&tx, (const uint8_t *)"t", 1, taped,
+                         1 + SF_AUTH_OVERHEAD - 1, &taped_len));
+    assert(sf_auth_seal(&tx, (const uint8_t *)"t", 1, taped,
+                        1 + SF_AUTH_OVERHEAD, &taped_len));
+    // Each invalid init argument is refused on its own.
+    assert(!sf_auth_init(&a, NULL, sizeof psk, 1, 2, 1, 0));
+    assert(!sf_auth_init(&a, psk, sizeof psk, 1, 2, 0, 0)); // epoch 0
+    // HMAC key lengths at the block edge (64 is used as is, not hashed) and
+    // the empty key; expected values from Python's hmac module.
+    uint8_t block_key[64];
+    for (int i = 0; i < 64; i++)
+        block_key[i] = (uint8_t)i;
+    const char *one_block = "exactly one block of key";
+    sf_hmac_sha256(block_key, sizeof block_key, one_block, strlen(one_block),
+                   digest);
+    expect_digest(digest, "aed89a53f83495834369f6c764db660e"
+                          "0e41d224347eb2b6f2054241399e36e2");
+    sf_hmac_sha256(block_key, 0, "", 0, digest);
+    expect_digest(digest, "b613679a0814d9ec772f95d778c35fc5"
+                          "ff1697c493715653c6c712144292c5ad");
     puts("auth tests passed");
     return 0;
 }

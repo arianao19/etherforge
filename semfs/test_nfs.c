@@ -501,7 +501,7 @@ static uint32_t readdir_page(const Fh *dir, uint64_t cookie, uint32_t count,
         (void)r64();
         size_t len = 0;
         const uint8_t *name = ropaque(&len);
-        assert(len < 32);
+        assert(len < 32 && !memchr(name, 0, len)); // "." is 1 byte, not 2
         memcpy(page->names[page->count], name, len);
         page->names[page->count][len] = 0;
         page->cookies[page->count] = r64();
@@ -603,6 +603,25 @@ static void test_rpc(void)
                r32() == 1); // AUTH_ERROR AUTH_BADCRED
         done();
     }
+    // 16 gids is the AUTH_SYS maximum (RFC 5531), so it must be accepted.
+    call_len = 0;
+    w32(++xid);
+    w32(0);
+    w32(2);
+    w32(NFS);
+    w32(3);
+    w32(0);
+    w32(1);
+    w32(21 * 4); // stamp, empty name, uid, gid, 16 gids
+    for (unsigned i = 0; i < 4; i++)
+        w32(0);
+    w32(16);
+    for (unsigned i = 0; i < 16; i++)
+        w32(i);
+    w32(0);
+    w32(0);
+    send_ok();
+    done();
     // Credential body over 400 bytes.
     begin(NFS, 3, 0);
     call_len = 28;
@@ -642,6 +661,10 @@ static void test_mount_portmap(void)
     Fh again = mount_path("///", 0);
     assert(same_fh(&again, &root));
     mount_path("/missing", 2);
+    // A trailing slash after a real name is dropped, not only after "/".
+    assert(sf_index_write(&index_store, &wal, "/mnt/f", 0, "m", 1, NULL));
+    Fh mnt = mount_path("/mnt", 0), slashed = mount_path("/mnt//", 0);
+    assert(same_fh(&mnt, &slashed));
     mount_path("relative", 2);
     static char longpath[1100];
     memset(longpath, 'a', sizeof longpath - 1);
@@ -830,6 +853,16 @@ static void test_names(const Fh *root)
     }
     assert(make(&d, "name-that-passes-1023-bytes", 1, 0, -1, NULL) == NAMETOOLONG);
     assert(make(&d, "ok", 1, 0, -1, NULL) == OK);
+    // Exactly at the limit: d is 1004 bytes, so "/" + 18 is 1023, + 19 is 1024.
+    memset(long_name, 'q', 19);
+    long_name[19] = 0;
+    assert(make(&d, long_name, 1, 0, -1, NULL) == NAMETOOLONG);
+    long_name[18] = 0;
+    assert(make(&d, long_name, 1, 0, -1, NULL) == OK);
+    // A dot inside a name is an ordinary name, not "..".
+    Fh dotted, found;
+    assert(make(root, "x.y", 1, 0, -1, &dotted) == OK);
+    assert(lookup(root, "x.y", 3, &found) == OK && same_fh(&found, &dotted));
 }
 
 static void test_create_modes(const Fh *root)
@@ -1079,6 +1112,9 @@ static void test_remove_rename(const Fh *root)
     assert(write_at(&fh, 0, "data", 4, 2).status == OK);
     assert(rename_name(&sub, "f", &dir, "g") == OK);
     assert(getattr(&fh, NULL) == STALE); // the handle named the old path
+    // Error replies still carry the status and both wcc blocks.
+    assert(setattr_size(&fh, 1, false, 0) == STALE);
+    assert(rename_name(&fh, "x", &dir, "y") == STALE);
     Fh g, h;
     assert(lookup(&dir, "g", 1, &g) == OK);
     expect_content(&g, "data");
@@ -1273,8 +1309,8 @@ static void test_fs_info(const Fh *root)
     send_ok();
     assert(r32() == OK && rpost(NULL));
     assert(r32() == SF_NFS_IO_MAX && r32() == SF_NFS_IO_MAX && r32() &&
-           r32() == SF_NFS_IO_MAX && r32() == SF_NFS_IO_MAX && r32() &&
-           r32());
+           r32() == SF_NFS_IO_MAX && r32() == SF_NFS_IO_MAX &&
+           r32() == 4096 && r32()); // wtmult: the client aligns writes to it
     assert(r64() == UINT64_C(0x7fffffffffffffff)); // see nfs.c FSINFO
     (void)r64();
     assert(r32() == 0x08);
@@ -1506,6 +1542,31 @@ static void test_fuzz(const Fh *root, unsigned rounds)
     wal.fd = saved;
 }
 
+// A change stamp past 10^9 (a peer's lamport clock can get there) spills into
+// the seconds of mtime/ctime; the guard of SETATTR must use the same split.
+static void test_big_stamp(const Fh *root)
+{
+    char tmp[] = "/tmp/semfs-nfs-stamp-XXXXXX";
+    int fd = mkstemp(tmp);
+    assert(fd >= 0 && close(fd) == 0 && unlink(tmp) == 0);
+    SfWal peer;
+    assert(sf_wal_open(&peer, tmp, true, true));
+    SfStamp stamp = {77, 1, UINT64_C(2000000007)};
+    assert(sf_wal_append_stamped(&peer, &stamp, SF_WAL_PUT, "p/stamped", 9,
+                                 "s", 1, NULL));
+    static uint8_t record[SF_WAL_RECORD_MAX];
+    size_t len = 0;
+    assert(sf_wal_read(&peer, 1, record, sizeof record, &len));
+    assert(sf_index_commit_remote(&index_store, &wal, record, len) ==
+           SF_INDEX_REMOTE_APPLIED);
+    assert(sf_wal_close(&peer) && unlink(tmp) == 0);
+    Fh fh;
+    Fattr a;
+    assert(lookup(root, "stamped", 7, &fh) == OK && getattr(&fh, &a) == OK);
+    assert(a.mtime == (UINT64_C(2) << 32 | 7));
+    assert(setattr_size(&fh, 0, true, a.mtime) == OK);
+}
+
 int main(int argc, char **argv)
 {
     unsigned rounds = argc > 1 ? (unsigned)strtoul(argv[1], NULL, 10) : 500000;
@@ -1542,6 +1603,7 @@ int main(int argc, char **argv)
 
     test_commit(&root);
     test_fuzz(&root, rounds);
+    test_big_stamp(&root);
     assert(sf_wal_close(&wal));
     assert(unlink(tmp) == 0);
     puts("test_nfs: ok");

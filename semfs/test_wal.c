@@ -4,6 +4,7 @@
 
 #undef NDEBUG // checks have side effects: never compile them out
 #include <assert.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
@@ -510,7 +511,51 @@ static void test_torn_holds_wal(void)
         struct stat st;
         assert(stat(path, &st) == 0 && (uint64_t)st.st_size == full);
     }
+    // Same for a value longer than any key may be: the value length bound,
+    // not the key one, decides whether the damaged length could be real.
+    static uint8_t big[1500];
+    memset(big, 'b', sizeof big);
+    write_bytes(path, bytes, (size_t)good);
+    assert(sf_wal_open(&wal, path, false, true));
+    assert(sf_wal_append(&wal, SF_WAL_PUT, "pf", 2, big, sizeof big, NULL));
+    full = wal.valid_end;
+    assert(sf_wal_close(&wal));
+    assert(read_bytes(path, bytes, sizeof bytes) == full);
+    put_be32(bytes + good + 20, (uint32_t)sizeof big ^ 1);
+    write_bytes(path, bytes, (size_t)full);
+    assert(!sf_wal_open(&wal, path, false, true));
+    struct stat st;
+    assert(stat(path, &st) == 0 && (uint64_t)st.st_size == full);
     assert(unlink(path) == 0);
+}
+
+// The record CRC is CRC-32 as zlib.crc32 computes it, over the record minus
+// its CRC field: a log must read back on any build. Values from Python's zlib.
+static void test_known_crc(void)
+{
+    char path[] = "/tmp/semfs-walk-XXXXXX";
+    int fd = mkstemp(path);
+    assert(fd >= 0 && close(fd) == 0 && unlink(path) == 0);
+    static uint8_t value[2048], rec[4096];
+    for (size_t i = 0; i < sizeof value; i++)
+        value[i] = (uint8_t)(i / 8); // each byte value at each slice position
+    SfWal wal;
+    size_t len = 0;
+    assert(sf_wal_open(&wal, path, true, true));
+    assert(sf_wal_append(&wal, SF_WAL_PUT, "pk", 2, value, sizeof value, NULL));
+    SfStamp stamp = {7, 1, 1};
+    assert(sf_wal_append_stamped(&wal, &stamp, SF_WAL_PUT, "pk", 2, "v2", 2,
+                                 NULL));
+    assert(sf_wal_read(&wal, 1, rec, sizeof rec, &len) && len == 2078);
+    assert(!memcmp(rec + 24, "\x6e\xa3\x89\xfc", 4));
+    assert(sf_wal_read(&wal, 2, rec, sizeof rec, &len) && len == 52);
+    assert(!memcmp(rec + 24, "\x56\x72\xb0\xbc", 4));
+    assert(sf_wal_parse_record(rec, len, NULL, NULL, NULL, NULL, NULL, NULL));
+    // An unknown version is refused even when its CRC matches.
+    rec[4] = 3;
+    put_be32(rec + 24, UINT32_C(0x7c5a88de));
+    assert(!sf_wal_parse_record(rec, len, NULL, NULL, NULL, NULL, NULL, NULL));
+    assert(sf_wal_close(&wal) && unlink(path) == 0);
 }
 
 // The file changed under an open WAL (another tool, bit rot): reads fail
@@ -551,6 +596,36 @@ static void test_changed_under_us(void)
     assert(!sf_wal_open(&wal, path, false, true));
     struct stat st;
     assert(stat(path, &st) == 0 && st.st_size == 96 && unlink(path) == 0);
+    // A header that rots after open stops a truncate: it must not cut the
+    // log at an offset it never found.
+    assert(sf_wal_open(&wal, path, true, true));
+    for (unsigned i = 0; i < 3; i++)
+        assert(sf_wal_append(&wal, SF_WAL_PUT, "k", 1, "abc", 3, NULL));
+    assert(sf_wal_close(&wal) && sf_wal_open(&wal, path, false, false));
+    raw = open(path, O_RDWR);
+    assert(raw >= 0 && pwrite(raw, &byte, 1, 0) == 1 && close(raw) == 0);
+    assert(!sf_wal_truncate(&wal, 2));
+    assert(sf_wal_close(&wal));
+    assert(stat(path, &st) == 0 && st.st_size == 96 && unlink(path) == 0);
+}
+
+// Read positions remembered before a truncate do not survive it: records
+// appended after it sit at other offsets.
+static void test_truncate_then_read(void)
+{
+    char path[] = "/tmp/semfs-walr-XXXXXX";
+    int fd = mkstemp(path);
+    assert(fd >= 0 && close(fd) == 0 && unlink(path) == 0);
+    SfWal wal;
+    assert(sf_wal_open(&wal, path, true, true));
+    for (unsigned i = 0; i < 6; i++)
+        assert(sf_wal_append(&wal, SF_WAL_PUT, "k", 1, "abc", 3, NULL));
+    expect_value(&wal, 5, "abc"); // a read position at seq 5, offset 128
+    assert(sf_wal_truncate(&wal, 3) && wal.valid_end == 64);
+    for (unsigned i = 0; i < 6; i++)
+        assert(sf_wal_append(&wal, SF_WAL_PUT, "k", 1, "abcdefgh", 8, NULL));
+    expect_value(&wal, 6, "abcdefgh");
+    assert(sf_wal_close(&wal) && unlink(path) == 0);
 }
 
 // A process holds at most 16 WALs; the same file never twice (one close
@@ -594,6 +669,15 @@ static void test_held_limit(void)
     assert(sf_wal_close(&again) && !sf_wal_close(NULL));
 }
 
+#ifndef _WIN32
+static int lowest_free_fd(void)
+{
+    int fd = open("/dev/null", O_RDONLY);
+    assert(fd >= 0 && close(fd) == 0);
+    return fd;
+}
+#endif
+
 static void test_sync_dir(void)
 {
     assert(sf_wal_sync_dir("/tmp/semfs-no-such-file")); // /tmp exists
@@ -605,6 +689,91 @@ static void test_sync_dir(void)
     deep[0] = '/';
     deep[sizeof deep - 3] = '/';
     assert(!sf_wal_sync_dir(deep)); // directory name over 4095 bytes
+    deep[sizeof deep - 3] = 'd';
+    deep[4096] = '/';
+    assert(!sf_wal_sync_dir(deep)); // exactly 4096 bytes: no room for the NUL
+#ifndef _WIN32
+    // The directory fd is closed again, also when it is fd 0 (stdin closed).
+    int free_fd = lowest_free_fd();
+    assert(sf_wal_sync_dir("/tmp/x") && lowest_free_fd() == free_fd);
+    int saved = dup(0);
+    if (saved >= 0)
+        assert(close(0) == 0);
+    assert(sf_wal_sync_dir("/tmp/x"));
+    assert(fcntl(0, F_GETFD) < 0 && errno == EBADF);
+    if (saved >= 0)
+        assert(dup2(saved, 0) == 0 && close(saved) == 0);
+    // A new WAL whose directory cannot be opened for the sync is refused,
+    // and its fd is not left open (root ignores the mode: skip).
+    char dir[] = "/tmp/semfs-wald-XXXXXX", file[64];
+    int tmp_fd = mkstemp(dir);
+    assert(tmp_fd >= 0 && close(tmp_fd) == 0 && unlink(dir) == 0);
+    assert(mkdir(dir, 0300) == 0);
+    snprintf(file, sizeof file, "%s/w", dir);
+    SfWal wal;
+    if (geteuid()) {
+        assert(!sf_wal_open(&wal, file, true, true));
+        assert(lowest_free_fd() == free_fd);
+    }
+    (void)unlink(file);
+    assert(chmod(dir, 0700) == 0 && rmdir(dir) == 0);
+#endif
+}
+
+static bool keep_all(void *ctx, unsigned op, const SfStamp *stamp,
+                     const uint8_t *key, size_t key_len)
+{
+    (void)ctx;
+    (void)op;
+    (void)stamp;
+    (void)key;
+    (void)key_len;
+    return true;
+}
+
+// Compaction needs a keep callback, reports a copy it could not finish (and
+// removes it), and only an open copy can replace the log.
+static void test_compact_edges(void)
+{
+    char path[] = "/tmp/semfs-walp-XXXXXX";
+    int fd = mkstemp(path);
+    assert(fd >= 0 && close(fd) == 0 && unlink(path) == 0);
+    char side[64];
+    snprintf(side, sizeof side, "%s.new", path);
+    SfWal wal, out;
+    assert(sf_wal_open(&wal, path, true, true));
+    static uint8_t big[4096];
+    for (uint64_t i = 1; i <= 4; i++) {
+        SfStamp stamp = {7, i, i};
+        assert(sf_wal_append_stamped(&wal, &stamp, SF_WAL_PUT, "pk", 2, big,
+                                     sizeof big, NULL));
+    }
+    struct stat st;
+    assert(!sf_wal_compact_to(&wal, side, NULL, NULL, &out));
+    assert(lstat(side, &st) != 0);
+    struct rlimit saved, small;
+    assert(getrlimit(RLIMIT_FSIZE, &saved) == 0);
+    small = saved;
+    small.rlim_cur = 6000; // the copy (4 x 4146 bytes) cannot finish
+#ifdef SIGXFSZ
+    void (*old)(int) = signal(SIGXFSZ, SIG_IGN);
+#endif
+    bool limited = setrlimit(RLIMIT_FSIZE, &small) == 0;
+    bool copied = sf_wal_compact_to(&wal, side, keep_all, NULL, &out);
+    if (limited)
+        assert(setrlimit(RLIMIT_FSIZE, &saved) == 0);
+#ifdef SIGXFSZ
+    signal(SIGXFSZ, old);
+#endif
+    assert(copied == !limited);
+    if (copied)
+        assert(sf_wal_close(&out) && unlink(side) == 0);
+    assert(lstat(side, &st) != 0);
+    assert(sf_wal_compact_to(&wal, side, keep_all, NULL, &out));
+    assert(sf_wal_close(&out));
+    assert(!sf_wal_replace(&wal, &out, side, path));
+    assert(stat(side, &st) == 0 && unlink(side) == 0);
+    assert(sf_wal_close(&wal) && unlink(path) == 0);
 }
 
 int main(void)
@@ -612,9 +781,12 @@ int main(void)
     test_changed_under_us();
     test_held_limit();
     test_sync_dir();
+    test_truncate_then_read();
+    test_compact_edges();
     test_crash_every_byte();
     test_bit_flips();
     test_torn_holds_wal();
+    test_known_crc();
     test_window();
     test_read_window();
     test_failed_append();
