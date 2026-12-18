@@ -14,6 +14,8 @@ All notable changes are listed here. Dates are UTC. Format: [Keep a Changelog](h
 
 ### Fixed
 
+- wirebus: a reordered DATA never entered the jitter history, so the LAN target fell to 2 ms and sustained reordering arrived late. Every original arrival is now sampled once against the highest number seen.
+- wirebus: with XOR on, a skipped number now reserves (K−1)T plus the jitter target, so parity for a group's first member can still arrive in time; before, LAN with XOR4 recovered 35 of 121 single losses in the fault test without reordering.
 - semfs: tail repair cut every valid record after one with a damaged length field, and cut a complete last record whose length was damaged; both now make open fail. A header torn at a sector edge made the WAL fail to open.
 - semfs: a rename near the slot limit could stop halfway, leaving a tag on the old name. It is now refused before the first record.
 - semfsd: a SIGTERM right after start could kill the daemon before its signal handlers were set, without an `fsync`.

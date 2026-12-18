@@ -116,10 +116,11 @@ static void test_parity(void)
     assert(parity.len == sizeof expected && !memcmp(parity.bytes, expected, sizeof expected));
     assert(receive(0, 0) && receive(3, 0));
     assert(wb_receive(&rx, 0, parity.bytes, parity.len) && !rx.recovered);
-    expect(0, 4000);
-    assert(wb_play(&rx, 6500, &out) == WB_GAP);
-    assert(wb_play(&rx, 9000, &out) == WB_GAP && rx.gaps == 2);
-    expect(3, 11500);
+    // Seq 4 came 3T early (7.5 ms variation); the skip adds 3T for parity on top.
+    expect(0, 17000);
+    assert(wb_play(&rx, 19500, &out) == WB_GAP);
+    assert(wb_play(&rx, 22000, &out) == WB_GAP && rx.gaps == 2);
+    expect(3, 24500);
     for (unsigned k = 2; k <= 8; k++)
         for (unsigned lost = 0; lost < k; lost++) {
             test_xor(k, lost, true);
@@ -354,9 +355,9 @@ static void test_stall(void)
 
 // Network faults from a fixed LCG with XOR4 on: ~3% DATA lost, ~4%
 // duplicated, and a quarter of ticks held back one period so they arrive
-// after the next tick's packets (reordered, 2.5 ms late, inside the 4 ms
-// target). Output stays in order, every played payload is the one sent, and
-// exactly the groups with two or more losses leave gaps.
+// after the next tick's packets (reordered, 2.5 ms late or more, which the
+// LAN target must learn). Output stays in order, every played payload is the
+// one sent, and exactly the groups with two or more losses leave gaps.
 static void test_shuffle(bool wifi)
 {
     enum { N = 4000 };
@@ -420,14 +421,91 @@ static void test_shuffle(bool wifi)
            (unsigned)rx.recovered, (unsigned)rx.gaps,
            (unsigned)rx.duplicates, (unsigned)rx.late, (unsigned)rx.target_us);
     assert(last == N && played + rx.gaps == N && !rx.invalid);
-    if (wifi) {
-        assert(!rx.late && rx.gaps == unrecoverable && rx.recovered >= single);
-        return;
+    assert(!rx.late && rx.gaps == unrecoverable && rx.recovered >= single);
+}
+
+static uint64_t clock_us;
+static WbPacket line[4][4];
+static unsigned queued[4];
+
+static void begin(WbConfig cfg)
+{
+    assert(wb_init(&tx, &rx, cfg));
+    clock_us = 0;
+    memset(queued, 0, sizeof queued);
+}
+
+// n DATA one period apart. Every reorder-th (0: none) is held one period and
+// arrives after the next one; with dup each DATA arrives again two periods on.
+static unsigned stream(unsigned n, unsigned reorder, bool dup)
+{
+    unsigned gaps = rx.gaps;
+    for (unsigned i = 0; i < n; i++) {
+        uint64_t now = clock_us += 2500;
+        unsigned t = (unsigned)(now / 2500), s = t % 4;
+        WbPacket p, q;
+        assert(wb_send(&tx, now, "x", 1, &p, &q));
+        unsigned to = (t + (reorder && i % reorder == 0)) % 4;
+        line[to][queued[to]++] = p;
+        if (q.len)
+            line[s][queued[s]++] = q;
+        if (dup)
+            line[(t + 2) % 4][queued[(t + 2) % 4]++] = p;
+        // Newest first: this tick's DATA, then the held one, then the copy.
+        while (queued[s]--)
+            wb_receive(&rx, now, line[s][queued[s]].bytes, line[s][queued[s]].len);
+        queued[s] = 0;
+        enum WbResult r;
+        while (rx.next <= tx.last && (r = wb_play(&rx, now, &out)) != WB_WAIT)
+            assert(r == WB_PLAY || r == WB_GAP);
     }
-    // Known limit: a reordered DATA does not advance the highest number, so
-    // its delay never enters the jitter history. The LAN target decays to
-    // its 2 ms floor and 2.5 ms reordering then arrives late (gaps).
-    assert(rx.target_us == 2000 && rx.late && rx.gaps > unrecoverable);
+    return rx.gaps - gaps;
+}
+
+static void test_clean(bool wifi, unsigned group)
+{
+    WbConfig cfg = lan;
+    cfg.wifi = wifi;
+    cfg.group = group;
+    cfg.retry = false;
+    begin(cfg);
+    assert(!stream(4000, 0, false) && !rx.late);
+    printf("clean %s xor%u: target_us=%u\n", wifi ? "wifi" : "lan", group,
+           (unsigned)rx.target_us);
+    assert(rx.target_us == (wifi ? 10000u : 2000u));
+}
+
+// Reordering raises the LAN target only while it lasts; copies add nothing.
+static void test_reorder(void)
+{
+    WbConfig cfg = lan;
+    cfg.retry = false;
+    begin(cfg);
+    assert(!stream(1000, 0, false) && rx.target_us == 2000);
+    // One reorder on a 2 ms target is late once; one sample stays under the p95.
+    assert(stream(2, 2, false) == 1 && rx.late == 1);
+    assert(!stream(1000, 0, false) && rx.target_us == 2000 && rx.late == 1);
+    stream(64, 4, false); // the first held DATA arrive before the history knows
+    uint32_t late = rx.late;
+    assert(!stream(1000, 4, false) && rx.late == late && rx.target_us == 4500);
+    printf("reorder lan: late=%u while adapting, target_us=%u\n",
+           (unsigned)late, (unsigned)rx.target_us);
+    // Two copies are still queued at the end.
+    assert(!stream(1000, 4, true) && rx.target_us == 4500 && rx.duplicates == 998);
+    assert(!stream(1000, 0, true) && rx.target_us == 2000);
+    // A late DATA sampled once: its copy is late too but measures nothing new.
+    WbPacket a, b;
+    assert(wb_send(&tx, clock_us += 2500, "a", 1, &a, NULL));
+    assert(wb_send(&tx, clock_us += 2500, "b", 1, &b, NULL));
+    assert(wb_receive(&rx, clock_us, b.bytes, b.len));
+    clock_us += 5000;
+    while (wb_play(&rx, clock_us, &out) != WB_WAIT)
+        ;
+    unsigned head = rx.variation.head;
+    assert(!wb_receive(&rx, clock_us, a.bytes, a.len));
+    assert(rx.variation.head == (head + 1) % WB_HISTORY);
+    assert(!wb_receive(&rx, clock_us + 2500, a.bytes, a.len));
+    assert(rx.variation.head == (head + 1) % WB_HISTORY);
 }
 
 static void test_config(void)
@@ -632,6 +710,10 @@ int main(void)
     test_stall();
     test_shuffle(true);
     test_shuffle(false);
+    test_clean(false, 0);
+    test_clean(true, 0);
+    test_clean(false, 4);
+    test_reorder();
     test_playout();
     puts("transport tests passed");
 }

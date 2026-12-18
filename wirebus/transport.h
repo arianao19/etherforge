@@ -60,7 +60,7 @@ typedef struct {
     WbData slots[WB_WINDOW];
     WbGroup blocks[WB_WINDOW / 2 + 1];
     WbHistory variation;
-    uint64_t mask, due, last_us, ack_due, sample_us;
+    uint64_t mask, due, last_us, ack_due, sample_us, sampled;
     uint64_t resync_after, late_us, resume_us;
     uint32_t late_seq, resyncs;
     unsigned late_run;

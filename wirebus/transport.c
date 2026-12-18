@@ -244,29 +244,48 @@ bool wb_retry(WbTx *tx, uint64_t now, WbPacket *packet)
     return true;
 }
 
+static uint32_t jitter_target(const WbRx *rx)
+{
+    const WbHistory *h = &rx->variation;
+    uint32_t floor = rx->cfg.wifi ? 10000 : 2000;
+    uint32_t cap = min32(rx->cfg.budget_us, rx->cfg.wifi ? 130000 : 10000);
+    return floor + (h->count ? min32(p95(h), cap - floor) : 0);
+}
+
 static void adjust_target(WbRx *rx)
 {
     WbHistory *h = &rx->variation;
-    uint32_t floor = rx->cfg.wifi ? 10000 : 2000;
-    uint32_t cap = min32(rx->cfg.budget_us, rx->cfg.wifi ? 130000 : 10000);
-    uint32_t target = floor + min32(p95(h), cap - floor);
+    uint32_t target = jitter_target(rx);
     if (target > rx->target_us || !h->head)
         rx->target_us = target + 1000 < rx->target_us ? rx->target_us - 1000 : target;
 }
 
 static void adapt(WbRx *rx, uint64_t now, uint32_t seq)
 {
-    if (seq <= rx->sample_seq)
-        return;
-    uint64_t dt = now - rx->sample_us;
-    uint64_t expected = (uint64_t)(seq - rx->sample_seq) * rx->cfg.period_us;
-    bool first = !rx->sample_seq;
-    rx->sample_seq = seq;
-    rx->sample_us = now;
-    if (first)
-        return;
+    uint64_t dt = now - rx->sample_us, variation;
+    if (seq <= rx->sample_seq) {
+        // As in RFC 3550 6.4.1, out-of-sequence arrivals count: a reordered
+        // DATA is late by its distance behind the newest number, once per number.
+        uint32_t d = rx->sample_seq - seq;
+        uint64_t bit = d && d <= 64 ? UINT64_C(1) << (d - 1) : 0;
+        if (!bit || (rx->sampled & bit))
+            return;
+        rx->sampled |= bit;
+        variation = dt + (uint64_t)d * rx->cfg.period_us;
+    } else {
+        uint32_t d = seq - rx->sample_seq;
+        uint64_t expected = (uint64_t)d * rx->cfg.period_us;
+        bool first = !rx->sample_seq;
+        rx->sampled = (d < 64 ? rx->sampled << d : 0) |
+                      (d <= 64 ? UINT64_C(1) << (d - 1) : 0);
+        rx->sample_seq = seq;
+        rx->sample_us = now;
+        if (first)
+            return;
+        variation = dt > expected ? dt - expected : expected - dt;
+    }
     WbHistory *h = &rx->variation;
-    sample(h, dt > expected ? dt - expected : expected - dt);
+    sample(h, variation);
     if (h->head % 16 == 0)
         adjust_target(rx);
 }
@@ -350,7 +369,7 @@ static bool in_window(WbRx *rx, uint32_t seq, uint64_t now, bool original)
     }
     // A late arrival still measures variation, but cannot reclaim its deadline.
     bool fresh = original && seq > rx->highest && seq > rx->sample_seq;
-    if (fresh)
+    if (original)
         adapt(rx, now, seq);
     if (seq < rx->next || now > rx->due + (uint64_t)(seq - rx->next) * rx->cfg.period_us) {
         if (fresh)
@@ -449,11 +468,16 @@ static void start(WbRx *rx, uint32_t seq, uint64_t now)
 
 static void reserve_retry(WbRx *rx, uint32_t seq, uint64_t now)
 {
-    // Leave room for feedback and one retry, without moving an expired head.
-    if (!rx->cfg.retry || !rx->highest || seq <= rx->highest ||
+    // Leave room for feedback and one retry or parity, without moving an expired head.
+    if (!rx->highest || seq <= rx->highest ||
         seq - rx->highest < 2 || rx->next >= seq)
         return;
-    uint32_t reserve = retry_reserve(rx->cfg, seq - rx->highest >= 3);
+    uint32_t reserve = rx->cfg.retry ? retry_reserve(rx->cfg, seq - rx->highest >= 3) : 0;
+    // Parity for a group's first member comes (K-1)T later, with its own jitter.
+    uint32_t parity = rx->cfg.group ? min32(rx->cfg.budget_us,
+        (rx->cfg.group - 1) * rx->cfg.period_us + jitter_target(rx)) : 0;
+    if (reserve < parity)
+        reserve = parity;
     if (rx->target_us < reserve)
         rx->target_us = reserve;
     if (now < rx->due && rx->scheduled_us < reserve) {
