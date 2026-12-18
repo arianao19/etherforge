@@ -187,6 +187,16 @@ int main(void)
     assert(present("/u0") && present("/u1") && present("/u2") &&
            !present("/t0") && !present("/t5"));
 
+    // Compaction turns the dropped keys' history into NOOPs, so its replay
+    // never fills the slot table; the watermark must come back regardless.
+    assert(sf_index_compact(&index_state, &wal, path));
+    assert(sf_wal_close(&wal) && sf_wal_open(&wal, path, false, true));
+    assert(sf_index_load(&index_state, &wal));
+    assert(index_state.gc_watermark == live.gc_watermark &&
+           index_state.gc_horizon == live.gc_horizon);
+    assert(present("/u0") && present("/u1") && present("/u2") &&
+           !present("/t0") && !present("/t5"));
+
     // An unknown writer stamped under the dropped tombstones could resurrect
     // them: refused. One stamped above the watermark merges normally.
     static uint8_t record[SF_WAL_RECORD_MAX];

@@ -265,6 +265,15 @@ static bool droppable(const SfIndexSlot *slot, uint64_t horizon)
     return !slot->live && slot->lamport <= horizon;
 }
 
+// The watermark is the highest tombstone that may go, dropped or not: it
+// then follows from the records and the horizon alone, not from when the
+// slot table filled, so a compacted log rebuilds it.
+static void raise_watermark(SfIndex *index, uint64_t lamport)
+{
+    if (lamport <= index->gc_horizon && lamport > index->gc_watermark)
+        index->gc_watermark = lamport;
+}
+
 // Drop dead slots and their key bytes; key_off grows with slot order.
 static void compact_slots(SfIndex *index)
 {
@@ -326,7 +335,10 @@ static bool store_new(SfIndex *index, unsigned op, const uint8_t *key,
 {
     bool live = op == SF_WAL_PUT;
     // Deleting an unknown key leaves a tombstone only while it can still win.
+    // Skipped, it counts as dropped: replay of a compacted log, which lacks
+    // the key's earlier writes, comes here for a tombstone the log dropped.
     if (!live && stamp->lamport <= index->gc_horizon) {
+        raise_watermark(index, stamp->lamport);
         index->last_seq = seq;
         return true;
     }
@@ -376,6 +388,7 @@ static bool apply_data(SfIndex *index, unsigned op, uint64_t seq,
     if (op == SF_WAL_DELETE) {
         slot->live = false;
         slot->val_len = 0;
+        raise_watermark(index, stamp->lamport);
         index->last_seq = seq;
         return true;
     }
@@ -415,8 +428,12 @@ bool sf_index_apply(void *ctx, unsigned op, uint64_t seq,
         return true;
     }
     if (op == SF_WAL_HORIZON) {
-        if (stamp->lamport > index->gc_horizon)
+        if (stamp->lamport > index->gc_horizon) {
             index->gc_horizon = stamp->lamport;
+            for (uint32_t i = 0; i < index->entry_count; i++)
+                if (!index->slots[i].live)
+                    raise_watermark(index, index->slots[i].lamport);
+        }
         index->last_seq = seq;
         return true;
     }
@@ -470,12 +487,23 @@ static bool still_shows(void *ctx, unsigned op, const SfStamp *stamp,
            slot->lamport == stamp->lamport;
 }
 
+// Slots GC must keep. When droppable tombstones go depends on when the
+// slot table filled, which a compacted log does not repeat.
+static uint32_t kept_slots(const SfIndex *index)
+{
+    uint32_t kept = 0;
+    for (uint32_t i = 0; i < index->entry_count; i++)
+        kept += !droppable(&index->slots[i], index->gc_horizon);
+    return kept;
+}
+
 static bool same_index(const SfIndex *a, const SfIndex *b)
 {
-    if (a->entry_count != b->entry_count || a->value_bytes != b->value_bytes ||
+    if (kept_slots(a) != kept_slots(b) || a->gc_watermark != b->gc_watermark ||
+        a->value_bytes != b->value_bytes ||
         a->last_seq != b->last_seq || a->self != b->self ||
         a->lamport != b->lamport || a->origin_count != b->origin_count ||
-        a->gc_horizon != b->gc_horizon || a->gc_watermark != b->gc_watermark)
+        a->gc_horizon != b->gc_horizon)
         return false;
     for (uint32_t i = 0; i < a->origin_count; i++)
         if (a->origins[i] != b->origins[i] || a->vv[i] != b->vv[i] ||
@@ -483,6 +511,8 @@ static bool same_index(const SfIndex *a, const SfIndex *b)
             return false;
     for (uint32_t i = 0; i < a->entry_count; i++) {
         const SfIndexSlot *x = &a->slots[i];
+        if (droppable(x, a->gc_horizon))
+            continue;
         const SfIndexSlot *y =
             find_slot((SfIndex *)b, slot_key(a, x), x->key_len);
         if (!y || y->live != x->live || y->origin != x->origin ||
