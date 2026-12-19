@@ -333,9 +333,9 @@ static bool invalid(WbRx *rx)
     return false;
 }
 
-// Arrivals less than T/2 apart are one batch: a queued backlog, or a sender
-// or receiver that a 100 Hz kernel wakes once per 10-20 ms tick. A batch
-// counts once. Batches are paced if 0.5T-2T apart per number advanced.
+// Arrivals each less than T/2 after the one before are one batch: a queued
+// backlog, or a sender or receiver that a 100 Hz kernel wakes once per 10-20
+// ms tick, which a slow host spreads over more than T/2. A batch counts once. Batches are paced if 0.5T-2T apart per number advanced.
 static int pace(uint32_t period, uint64_t spacing, uint32_t numbers)
 {
     uint64_t span = (uint64_t)numbers * period;
@@ -344,11 +344,11 @@ static int pace(uint32_t period, uint64_t spacing, uint32_t numbers)
     return spacing >= span / 2 && spacing <= 2 * span ? 1 : -1;
 }
 
-static void track_late(WbRx *rx, uint64_t now, uint32_t seq)
+static void track_late(WbRx *rx, uint64_t now, uint32_t seq, bool batched)
 {
     uint32_t period = rx->cfg.period_us;
     int paced = pace(period, now - rx->late_us, seq - rx->late_seq);
-    if (!paced && rx->late_run)
+    if ((!paced || batched) && rx->late_run)
         return;
     rx->late_run = paced > 0 ? rx->late_run + 1 : 1;
     rx->late_seq = seq;
@@ -373,11 +373,11 @@ static void track_late(WbRx *rx, uint64_t now, uint32_t seq)
 // playout fell behind the sender (a stall, a delay that only grew). Retries
 // still land in the window and keep the stream open, so without a move only
 // they would ever play. Skip to the sender; the layer above asks for the rest.
-static bool track_ahead(WbRx *rx, uint64_t now, uint32_t seq)
+static bool track_ahead(WbRx *rx, uint64_t now, uint32_t seq, bool batched)
 {
     uint32_t period = rx->cfg.period_us;
     int paced = pace(period, now - rx->ahead_us, seq - rx->ahead_seq);
-    if (!paced && rx->ahead_run)
+    if ((!paced || batched) && rx->ahead_run)
         return false;
     rx->ahead_run = paced > 0 ? rx->ahead_run + 1 : 1;
     rx->ahead_seq = seq;
@@ -396,6 +396,7 @@ static bool track_ahead(WbRx *rx, uint64_t now, uint32_t seq)
 
 static bool in_window(WbRx *rx, uint32_t seq, uint64_t now, bool original)
 {
+    bool batched = rx->batched;
     if (included(seq, rx->highest, rx->mask)) {
         rx->duplicates++;
         rx->pending = 1;
@@ -404,7 +405,7 @@ static bool in_window(WbRx *rx, uint32_t seq, uint64_t now, bool original)
     }
     if (seq >= rx->next && seq - rx->next >= WB_WINDOW) {
         rx->outside++;
-        if (!original || !track_ahead(rx, now, seq))
+        if (!original || !track_ahead(rx, now, seq, batched))
             return false;
     }
     // A late arrival still measures variation, but cannot reclaim its deadline.
@@ -413,12 +414,12 @@ static bool in_window(WbRx *rx, uint32_t seq, uint64_t now, bool original)
         adapt(rx, now, seq);
     if (seq < rx->next || now > rx->due + (uint64_t)(seq - rx->next) * rx->cfg.period_us) {
         if (fresh)
-            track_late(rx, now, seq);
+            track_late(rx, now, seq, batched);
         rx->late++;
         return false;
     }
     // On time in the batch that brought late DATA does not end their run.
-    if (fresh && now - rx->late_us >= rx->cfg.period_us / 2)
+    if (fresh && !batched)
         rx->late_run = 0;
     return true;
 }
@@ -560,6 +561,8 @@ bool wb_receive(WbRx *rx, uint64_t now, const void *wire, size_t len)
         !wb_get32(p + 4) || wb_get32(p + 8))
         return invalid(rx);
     uint32_t seq = wb_get32(p + 4);
+    rx->batched = now - rx->batch_us < rx->cfg.period_us / 2; // XOR too
+    rx->batch_us = now;
     if (p[3] == WB_DATA)
         return data_in(rx, now, seq, p + WB_V2_HEADER, len - WB_V2_HEADER);
     if (p[3] == WB_XOR)
