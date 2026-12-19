@@ -55,6 +55,14 @@ typedef struct stat SemfsAttr;
 typedef fuse_fill_dir_t SemfsFillDir;
 #endif
 
+#ifdef __OpenBSD__
+// Base libfuse has only the FUSE 2.6 API: a four-argument filler, no
+// fuse_file_info or flags on several calls, no fuse_config (wrappers below).
+#define FILL(filler, buf, name, st) (filler)(buf, name, st, 0)
+#else
+#define FILL(filler, buf, name, st) (filler)(buf, name, st, 0, 0)
+#endif
+
 static void set_attr(SemfsAttr *st, bool is_dir, uint64_t size)
 {
     memset(st, 0, sizeof *st);
@@ -100,18 +108,13 @@ static int fill_one(void *arg, const char *name, bool is_dir, uint64_t size)
     FillArg *fill = arg;
     SemfsAttr st;
     set_attr(&st, is_dir, size);
-    return fill->filler(fill->buf, name, &st, 0, 0);
+    return FILL(fill->filler, fill->buf, name, &st);
 }
 
-static int semfs_readdir(const char *path, void *buf, SemfsFillDir filler,
-                         off_t offset, struct fuse_file_info *fi,
-                         enum fuse_readdir_flags flags)
+static int list_dir(const char *path, void *buf, SemfsFillDir filler)
 {
-    (void)offset;
-    (void)fi;
-    (void)flags;
     // Offset 0 to filler: kernel gets the whole listing in one call, no resume.
-    if (filler(buf, ".", NULL, 0, 0) || filler(buf, "..", NULL, 0, 0))
+    if (FILL(filler, buf, ".", NULL) || FILL(filler, buf, "..", NULL))
         return 0;
     FillArg fill = {buf, filler};
     return sf_p9c_readdir(&client, fuse_path(path), fill_one, &fill);
@@ -244,6 +247,81 @@ static int semfs_rename(const char *from, const char *to, unsigned int flags)
                          flags != 0);
 }
 
+#ifdef __OpenBSD__
+static int getattr26(const char *path, struct stat *st)
+{
+    return semfs_getattr(path, st, NULL);
+}
+
+static int readdir26(const char *path, void *buf, fuse_fill_dir_t filler,
+                     off_t offset, struct fuse_file_info *fi)
+{
+    (void)offset;
+    (void)fi;
+    return list_dir(path, buf, filler);
+}
+
+static int truncate26(const char *path, off_t size)
+{
+    return semfs_truncate(path, size, NULL);
+}
+
+static int utimens26(const char *path, const struct timespec tv[2])
+{
+    return semfs_utimens(path, tv, NULL);
+}
+
+static int chmod26(const char *path, mode_t mode)
+{
+    return semfs_chmod(path, mode, NULL);
+}
+
+static int chown26(const char *path, uid_t uid, gid_t gid)
+{
+    return semfs_chown(path, uid, gid, NULL);
+}
+
+// OpenBSD's fusefs creates files through mknod; there is no create call.
+static int mknod26(const char *path, mode_t mode, dev_t dev)
+{
+    (void)dev;
+    return S_ISREG(mode) ? sf_p9c_create(&client, fuse_path(path), false)
+                         : -EPERM;
+}
+
+static int rename26(const char *from, const char *to)
+{
+    return semfs_rename(from, to, 0);
+}
+
+static const struct fuse_operations semfs_ops = {
+    .getattr = getattr26,
+    .readdir = readdir26,
+    .open = semfs_open,
+    .read = semfs_read,
+    .write = semfs_write,
+    .truncate = truncate26,
+    .utimens = utimens26,
+    .create = semfs_create,
+    .mknod = mknod26,
+    .mkdir = semfs_mkdir,
+    .unlink = semfs_unlink,
+    .rmdir = semfs_rmdir,
+    .rename = rename26,
+    .chmod = chmod26,
+    .chown = chown26,
+};
+#else
+static int semfs_readdir(const char *path, void *buf, SemfsFillDir filler,
+                         off_t offset, struct fuse_file_info *fi,
+                         enum fuse_readdir_flags flags)
+{
+    (void)offset;
+    (void)fi;
+    (void)flags;
+    return list_dir(path, buf, filler);
+}
+
 // No kernel caching: another node's change must show on the next call, and
 // a write is acknowledged only after its Rwrite, as with v9fs cache=none.
 static void *semfs_init(struct fuse_conn_info *conn, struct fuse_config *cfg)
@@ -280,6 +358,7 @@ static const struct fuse_operations semfs_ops = {
     .chflags = semfs_chflags,
 #endif
 };
+#endif
 
 #ifdef _WIN32
 __typeof__(fsp_fuse3_main_real_ptr) fsp_fuse3_main_real_ptr;

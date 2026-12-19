@@ -78,6 +78,10 @@ semfs_fuse: semfs_fuse.c p9_client.c p9_client.h p9.h
 		$(CC) $(CFLAGS) -isystem "$(WINFSP)/inc/fuse3" -o $@ semfs_fuse.c p9_client.c $(WB_DIR)/os_win.c $(LDLIBS); \
 	elif pkg-config --exists fuse3 >/dev/null 2>&1; then \
 		$(CC) $(CFLAGS) $$(pkg-config --cflags fuse3) -o $@ semfs_fuse.c p9_client.c $$(pkg-config --libs fuse3); \
+	elif test "$$(uname)" = OpenBSD; then \
+		$(CC) $(CFLAGS) $$(pkg-config --cflags fuse) -o $@ semfs_fuse.c p9_client.c $$(pkg-config --libs fuse); \
+	elif test "$$(uname)" = NetBSD; then \
+		$(CC) $(CFLAGS) -o $@ semfs_fuse.c p9_client.c -lrefuse; \
 	else \
 		echo "fuse3 development files not found (skip semfs_fuse)"; exit 1; \
 	fi

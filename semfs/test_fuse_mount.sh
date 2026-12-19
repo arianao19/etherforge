@@ -1,5 +1,6 @@
 #!/bin/sh
-# Manual kernel mount check; needs FUSE (macFUSE on macOS, fuse3 on Linux/FreeBSD).
+# Manual kernel mount check; needs FUSE (macFUSE on macOS, fuse3 on Linux/FreeBSD,
+# base libfuse on OpenBSD, base librefuse on NetBSD).
 # Not part of `make test`: mounting depends on host setup. Changes no system config.
 # Two semfsd nodes sync over localhost; A and B are each mounted through
 # their 9P socket. A write on A's mount must show up on B's.
