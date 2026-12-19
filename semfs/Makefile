@@ -86,10 +86,6 @@ semfs_fuse: semfs_fuse.c p9_client.c p9_client.h p9.h
 		echo "fuse3 development files not found (skip semfs_fuse)"; exit 1; \
 	fi
 
-# Live multi-node sync over UDP. The OpenBSD and NetBSD CI jobs set it to
-# ":" (built, not run): their sync stalls there, see README Known limits.
-DAEMON_TEST ?= ./test_daemon $(CHRONO_DIR)/chrono
-
 .PHONY: test stress benchmark
 test: test_auth test_wal test_index test_gc test_converge test_p9 test_p9_server test_sync test_daemon test_nfs test_nfs_daemon test_p9_client test_fuzz chrono
 	./test_auth
@@ -100,7 +96,7 @@ test: test_auth test_wal test_index test_gc test_converge test_p9 test_p9_server
 	./test_p9
 	./test_p9_server
 	./test_sync
-	$(DAEMON_TEST)
+	./test_daemon $(CHRONO_DIR)/chrono
 	./test_nfs
 	./test_nfs_daemon
 	./test_p9_client

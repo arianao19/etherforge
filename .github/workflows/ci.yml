@@ -38,8 +38,6 @@ jobs:
             make clean
             make test WERROR=-Werror STD=-std=c99
 
-  # On these 100 Hz kernels live sync over wirebus stalls in the CI VMs, so
-  # test_daemon is built but not run (README Known limits).
   openbsd:
     runs-on: ubuntu-latest
     steps:
@@ -50,12 +48,13 @@ jobs:
           usesh: true
           run: |
             uname -a
-            make test WERROR=-Werror DAEMON_TEST=:
+            make test WERROR=-Werror
             make clean
-            make test WERROR=-Werror STD=-std=c99 DAEMON_TEST=:
+            make test WERROR=-Werror STD=-std=c99
             # fuse(4) and libfuse are in base; the VM runs as root.
             (cd semfs && make semfs_fuse WERROR=-Werror)
             sh semfs/test_fuse_mount.sh
+            sh semfs/test_nfs_mount.sh
 
   netbsd:
     runs-on: ubuntu-latest
@@ -67,9 +66,9 @@ jobs:
           usesh: true
           run: |
             uname -a
-            make test WERROR=-Werror DAEMON_TEST=:
+            make test WERROR=-Werror
             make clean
-            make test WERROR=-Werror STD=-std=c99 DAEMON_TEST=:
+            make test WERROR=-Werror STD=-std=c99
             # Built against base librefuse; not mounted (README Known limits).
             (cd semfs && make semfs_fuse WERROR=-Werror)
 

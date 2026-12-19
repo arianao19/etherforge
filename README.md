@@ -49,7 +49,7 @@ Dependencies: `semfs` uses `wirebus` (transport, `monotime.h`, and on Windows `o
 
 The code uses C11 + POSIX.1-2008, with a C99 + POSIX.1-2001 fallback for old systems. Byte order is serialized explicitly, so nothing depends on endianness, and `-D_FILE_OFFSET_BITS=64` forces 64-bit `off_t`. Only the optional FUSE adapter is outside POSIX. On Windows, `wirebus/os.h` maps the POSIX calls to Win32 and Winsock; see [Windows](#windows).
 
-Tested platforms. The `make test` columns of the first six rows ran on the current code on 18 December 2026, the two CI VM rows after them on 19 December 2026 (every test but `test_daemon`, see [Known limits](#known-limits)). So did these Real FUSE cells: macOS (`semfs_fuse` through `semfsd`'s socket: `test_fuse_mount.sh` and 30 cycles of `test_crash.sh`), FreeBSD 15.1 fusefs (40 cycles of `test_crash.sh`), OpenBSD 8.0 fuse(4) (`test_fuse_mount.sh` in CI) and the Raspberry Pi v9fs mount (60 cycles of `test_crash.sh`). On Windows 11 the CI-built programs ran on a real PC: every test program of `make test` except `test_cli.sh` (no POSIX shell installed there), and sync with a macOS node over a LAN. The other rows, and the other Real FUSE cells, ran on version 0.1.0 (when `semfs_fuse` still opened the WAL itself) and have not been repeated since:
+Tested platforms. The `make test` columns of the first six rows ran on the current code on 18 December 2026, the two CI VM rows after them on 19 December 2026. So did these Real FUSE cells: macOS (`semfs_fuse` through `semfsd`'s socket: `test_fuse_mount.sh` and 30 cycles of `test_crash.sh`), FreeBSD 15.1 fusefs (40 cycles of `test_crash.sh`), OpenBSD 8.0 fuse(4) (`test_fuse_mount.sh` in CI) and the Raspberry Pi v9fs mount (60 cycles of `test_crash.sh`). On Windows 11 the CI-built programs ran on a real PC: every test program of `make test` except `test_cli.sh` (no POSIX shell installed there), and sync with a macOS node over a LAN. The other rows, and the other Real FUSE cells, ran on version 0.1.0 (when `semfs_fuse` still opened the WAL itself) and have not been repeated since:
 
 | OS | Architecture | Compiler / libc | `make test` C11 | C99 (`STD=-std=c99`) | ASan + UBSan | Real FUSE |
 |---|---|---|---|---|---|---|
@@ -59,8 +59,8 @@ Tested platforms. The `make test` columns of the first six rows ran on the curre
 | FreeBSD 15.1 (lib32) | i386 | clang 19.1 `-m32` | ✅ | - | - | - |
 | Windows Server 2025 (GitHub Actions `windows-latest`), native | x86_64 | gcc 16.2 (MSYS2 UCRT64), UCRT | ✅ | ✅ | - | - (no mount) |
 | Windows 11 build 26300 (PC), native | x86_64 | the C11 CI build above | ✅ (no `test_cli.sh`) | - | - | - (no mount) |
-| OpenBSD 8.0 (GitHub Actions VM) | amd64 | clang 22.1.6 | ✅ (no `test_daemon`) | ✅ (no `test_daemon`) | - | ✅ fuse(4), base libfuse |
-| NetBSD 11.1 (GitHub Actions VM) | amd64 | gcc 12.5.0 | ✅ (no `test_daemon`) | ✅ (no `test_daemon`) | - | - (librefuse, see Known limits) |
+| OpenBSD 8.0 (GitHub Actions VM) | amd64 | clang 22.1.6 | ✅ | ✅ | - | ✅ fuse(4), base libfuse |
+| NetBSD 11.1 (GitHub Actions VM) | amd64 | gcc 12.5.0 | ✅ | ✅ | - | - (librefuse, see Known limits) |
 | FreeBSD 13.0 (UTM VM) | arm64 | clang 11.0.1 | ✅ | ✅ | - | - |
 | OpenBSD 8.0 (UTM VM) | arm64 | clang 22.1.6 | ✅ | ✅ | - (no ASan on this target) | - |
 | Mac OS X 10.6.8 Snow Leopard (UTM VM) | x86_64 | clang with the 10.6 SDK, built on macOS 27 | ✅ | ✅ | - | - |
@@ -344,8 +344,7 @@ sh mesh.sh 30 42                                           # 3-node test (needs 
 | Rename | A non-empty folder cannot be renamed in one step: `EXDEV`, so `mv` copies and deletes. Linux v9fs (plain 9P2000) also returns `EXDEV` across directories; `semfs_fuse` renames across directories in one step | Each entry is its own record, so moving a tree cannot be atomic. The kernel 9P client sends only the last name |
 | Metadata | Mode, owner, and timestamps are not stored | The semantic graph is deliberately separate from file contents. Tags and edges move or are deleted with their path |
 | Concurrency | One thread per process; `semfs_fuse` is forced to `-s` and has one request in flight | Deliberate: the write path is bound by flushing to media (see Benchmark) and lookup takes under 1 µs, so locks would add cost without adding throughput |
-| OpenBSD, NetBSD sync | In the CI VMs (100 Hz kernels) `test_daemon` fails: OpenBSD in every run, NetBSD in about half. The `wirebus` stream to a new peer loses most DATA for its first 2-4 s, then closes and reopens. A two-node NFS mount on OpenBSD never saw the other node's write. FreeBSD (1000 Hz) and macOS pass | Not found yet. CI builds `test_daemon` there but does not run it (`DAEMON_TEST=:`) |
-| NetBSD FUSE | Through base librefuse, a file renamed onto an existing one reads back cut to the old size, and the test's cleanup then hung | librefuse caps each read at the size it cached for the node (`pn_va.va_size`) |
+| NetBSD FUSE | Through base librefuse, a file renamed onto an existing one reads back cut to the old size, and the test's cleanup then hung | A librefuse bug that `semfs_fuse` cannot work around: `puffs_fuse_node_read` caps each read at the node's cached `pn_va.va_size`, and only write and truncate update it. `puffs_fuse_node_lookup` reuses the node still named by the path (the replaced file) without copying in the attributes it just fetched, and getattr fills only the kernel's copy. A file grown by a sync from another node reads cut the same way |
 | Upgrade from WAL v1 | Nodes syncing on the old version must be in sync with each other before upgrading | v1 records have no stamp, so they are treated as one shared history |
 | chrono | Own child processes only; no syscall tracing or PMU | See [chrono/DESIGN.md](chrono/DESIGN.md) |
 
