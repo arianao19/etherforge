@@ -8,7 +8,8 @@ All notable changes are listed here. Dates are UTC. Format: [Keep a Changelog](h
 
 - Native Windows build (mingw-w64, Windows 10 1803 or later) of `semfsd`, `chrono`, `probe` and every test in `make test`, through a small portability layer (`wirebus/os.h`, `wirebus/os_win.c`). CI builds and tests it on `windows-latest` in C11 and C99. The programs are single `.exe` files that need only Windows system DLLs.
 - semfsd: `--nfs-port PORT` serves NFSv3 (with MOUNT v3 and portmap v2) on `127.0.0.1`, so the NFS client built into macOS, Linux, the BSDs and Windows Pro/Enterprise can mount the tree without a third-party driver. Same index and WAL as 9P; every write is on disk before the reply. Tests: `test_nfs`, `test_nfs_daemon`, and the manual `semfs/test_nfs_mount.sh`.
-- `semfs/test_crash.sh`: SIGKILL test on a real v9fs or FUSE mount (`MOUNT=v9fs|fuse`). `test_powerloss`: power-cut check.
+- semfs_fuse on Windows through WinFsp's FUSE3 layer (WinFsp installed by the user; the DLL is found through the registry). `semfs/test_win_mount.sh` mounts with it, and with the Windows Client for NFS, in CI on `windows-latest`; `bench_mount` times file operations on a mount, a local folder and 9P.
+- `semfs/test_crash.sh`: SIGKILL test on a real v9fs or FUSE mount (`MOUNT=v9fs|fuse|winfsp`). `test_powerloss`: power-cut check.
 - `semfsd --compact`: rewrites overwritten writes as 48-byte `NOOP` headers with the same seq and stamp, checks the copy replays to the same index, then renames it into place.
 - `semfs/p9_client.[ch]`: blocking 9P2000 client with a reply timeout and strict reply checks; `test_p9_client` runs it against `semfsd`.
 

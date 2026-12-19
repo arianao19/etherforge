@@ -177,7 +177,7 @@ Clients by platform:
 - 9P: `semfsd` serves `sf_p9_handle` on a local `AF_UNIX` socket. Linux v9fs mounts it (`trans=unix`); `sh test_9p_mount.sh` is the manual mount test and passes on Raspberry Pi OS (kernel 6.12). plan9port `9p` should work but is not tested. Kernel clients that need TCP (for example macOS `mount_9p`) are not supported.
 - FUSE: `semfs_fuse` on macOS (macFUSE), FreeBSD (`fusefs.ko`) and Linux (`libfuse3`), through `semfsd`'s socket. Tested on the current code on macOS only; FreeBSD and Linux FUSE passed on 0.1.0, when the adapter still opened the WAL.
 - NFS: `semfsd --nfs-port` serves NFSv3 on `127.0.0.1` for the NFS clients built into macOS, Linux, the BSDs and Windows Pro/Enterprise (see [NFSv3 loopback server](#nfsv3-loopback-server)). `sh test_nfs_mount.sh` mounts two synced nodes with the OS client and passes on macOS 27; the other clients are not tested.
-- Windows: `semfsd` runs natively and serves 9P on an `AF_UNIX` socket (Windows 10 1803 or later) and NFSv3 with `--nfs-port`. Windows Pro/Enterprise can mount it with its own NFS client; that mount is not tested yet. The Windows kernel has no 9P or FUSE client. Mobile is not supported.
+- Windows: `semfsd` runs natively and serves 9P on an `AF_UNIX` socket (Windows 10 1803 or later) and NFSv3 with `--nfs-port`. The Windows kernel has no 9P or FUSE client: `semfs_fuse` mounts through WinFsp (installed by the user), and Windows Pro/Enterprise can mount the NFS server with its own Client for NFS. CI tests both on `windows-latest` with `test_win_mount.sh`. Mobile is not supported.
 
 ## WAL sync over `wirebus`
 
@@ -332,7 +332,7 @@ The same sources build as native Win32 programs with mingw-w64 (`wirebus/os.h`, 
 - Signals: Ctrl+C, Ctrl+Break, closing the console, logoff and shutdown stop the daemon as `SIGINT`/`SIGTERM` do.
 - Random: `BCryptGenRandom` replaces `/dev/urandom` for the origin id and the run id.
 - NFS: Windows has no uid, so files are reported as owned by uid and gid 4294967294 (-2), the default anonymous identity of the Windows NFS client. The NFS write verifier uses `GetSystemTimePreciseAsFileTime`.
-- `semfs_fuse` is not built for Windows.
+- `semfs_fuse` builds against WinFsp's FUSE3 headers and loads `winfsp-x64.dll` from the install folder recorded in the registry (`HKLM\Software\WinFsp`, 32-bit view), so the program needs no DLL on `PATH`. WinFsp ignores `fuse_config` from `init`, so `open` and `create` set `direct_io` themselves and `main` adds `-o ThreadCount=1,FileInfoTimeout=0,uid=-1,gid=-1`: one dispatcher thread (with `-s` alone WinFsp still starts its default number of dispatcher threads), no attribute cache, the mounting user as owner. `readdir` passes each entry's attributes (`FUSE_CAP_READDIRPLUS`), or WinFsp would send a `getattr` per entry. The volume is case-sensitive.
 
 ## Prototype file layout
 
@@ -343,7 +343,8 @@ The same sources build as native Win32 programs with mingw-w64 (`wirebus/os.h`, 
 - `p9_server.h`, `p9_server.c`: `sf_p9_listen`, the owner-only `AF_UNIX` listening socket.
 - `nfs.h`, `nfs.c`: NFSv3, MOUNT v3 and portmap v2 call handler (ONC RPC, XDR) on top of WAL + index.
 - `p9_client.h`, `p9_client.c`: blocking 9P2000 client of a `semfsd` socket.
-- `semfs_fuse.c`: high-level FUSE3 mount on top of `p9_client` (build uses `pkg-config fuse3`).
+- `semfs_fuse.c`: high-level FUSE3 mount on top of `p9_client` (build uses `pkg-config fuse3`; on Windows, WinFsp's headers).
+- `bench_mount.c`: timings of file operations in a folder or straight over 9P, and the 9P reads the mount tests check with.
 - `sync.h`, `sync.c`: WAL record fragmentation and reassembly in the `wirebus` v2 payload, plus the duplicate/gap guard.
 - `semfsd.c`: daemon and CLI for WAL + index + AF_UNIX 9P + loopback NFS + wirebus sync.
 - `auth.c` / `auth.h`: SHA-256, HMAC-SHA256, ChaCha20, and sync packet seal/open.
