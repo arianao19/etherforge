@@ -307,12 +307,16 @@ static bool attr_get(const SfNfs *nfs, const char *path, Attr *attr)
 }
 
 // No times are stored. The stamp of the last change stands in for mtime and
-// ctime: the seconds stay at the epoch like the 9P view, and the nanoseconds
-// move on every change so client caches see it.
+// ctime, as whole seconds: OpenBSD's client keeps a cached name, or a cached
+// miss, while the directory's seconds are unchanged.
+static uint64_t nfs_time(uint64_t stamp)
+{
+    return (uint64_t)(uint32_t)stamp << 32;
+}
+
 static void put_time(Xout *o, uint64_t stamp)
 {
-    put32(o, (uint32_t)(stamp / 1000000000u));
-    put32(o, (uint32_t)(stamp % 1000000000u));
+    put64(o, nfs_time(stamp));
 }
 
 static void put_fattr(Xout *o, const SfNfs *nfs, const Attr *a)
@@ -504,8 +508,7 @@ static int nfs_setattr(Call *c)
     }
     Attr pre;
     attr_get(c->nfs, obj.path, &pre);
-    uint64_t ctime = (pre.stamp / 1000000000u) << 32 | pre.stamp % 1000000000u;
-    if (guard && guard_time != ctime)
+    if (guard && guard_time != nfs_time(pre.stamp))
         status = NFS3ERR_NOT_SYNC;
     else if (sattr.set_size && pre.is_dir)
         status = NFS3ERR_INVAL;
@@ -1037,8 +1040,8 @@ static int nfs_fsinfo(Call *c)
     // Not SF_WAL_VALUE_MAX: the FreeBSD client fails any read whose offset
     // plus length passes it (EFBIG), even on a 5-byte file. WRITE enforces it.
     put64(c->o, UINT64_C(0x7fffffffffffffff)); // maxfilesize
-    put32(c->o, 0);             // time_delta: 1 ns
-    put32(c->o, 1);
+    put32(c->o, 1);             // time_delta: 1 s
+    put32(c->o, 0);
     put32(c->o, 0x08);          // FSF3_HOMOGENEOUS; no links, no set time
     return ACCEPT_SUCCESS;
 }

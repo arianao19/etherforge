@@ -24,6 +24,7 @@ All notable changes are listed here. Dates are UTC. Format: [Keep a Changelog](h
 ### Fixed
 
 - wirebus: on a 100 Hz kernel (OpenBSD, NetBSD) `poll(1 ms)` sleeps 20 ms, so DATA left and arrived eight at a time. Resynchronization required arrivals 0.5T-2T apart, which batches never are: a receiver a window behind dropped every DATA and closed after 1 s, and one whose first DATA left mid-tick lost the first of each batch for good. Arrivals under T/2 apart now count as one batch, paced when 0.5T-2T apart per number advanced. `test_daemon` passes on the OpenBSD and NetBSD CI VMs and runs there again.
+- semfsd NFS: mtime and ctime moved only in their nanoseconds. OpenBSD's client trusts a cached name, or a cached miss, while a directory's seconds stay the same, so a file synced from another node never appeared. The change stamp is now whole seconds.
 - Test scripts on OpenBSD: `test_nfs_mount.sh` used `head -c` and `test_probe.sh` used `unlink(1)`, neither of which OpenBSD has.
 - wirebus: a receiver whose playout fell a whole window behind the sender dropped every new DATA as outside the window and could stay so until the sender went idle (seen once in about 50 UDP-only catch-ups on a Raspberry Pi, 2 min instead of 3 s). Three paced new DATA past the window now move the playout forward; the skipped numbers count as gaps.
 - semfs: replay truncated a record with a damaged length that ended where an older copy of a record started, as if it were a torn tail. It is now refused as corruption, as DESIGN.md says.

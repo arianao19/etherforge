@@ -1090,8 +1090,8 @@ static void test_mtime(const Fh *root)
     assert(getattr(&dir, &d0) == OK && d0.mtime != d1.mtime);
     assert(unlink_name(&dir, "f", false) == OK);
     assert(getattr(&dir, &d1) == OK && d1.mtime != d0.mtime);
-    // Seconds stay at the epoch, like the 9P view.
-    assert(d1.mtime >> 32 == 0);
+    // Whole seconds: OpenBSD compares only those.
+    assert(!(d1.mtime & 0xffffffffu) && d1.mtime >> 32 != d0.mtime >> 32);
 }
 
 static void test_remove_rename(const Fh *root)
@@ -1542,8 +1542,8 @@ static void test_fuzz(const Fh *root, unsigned rounds)
     wal.fd = saved;
 }
 
-// A change stamp past 10^9 (a peer's lamport clock can get there) spills into
-// the seconds of mtime/ctime; the guard of SETATTR must use the same split.
+// A change stamp past 2^32 (a peer's lamport clock can get there) keeps its
+// low 32 bits as the seconds of mtime/ctime; the guard of SETATTR must match.
 static void test_big_stamp(const Fh *root)
 {
     char tmp[] = "/tmp/semfs-nfs-stamp-XXXXXX";
@@ -1551,7 +1551,7 @@ static void test_big_stamp(const Fh *root)
     assert(fd >= 0 && close(fd) == 0 && unlink(tmp) == 0);
     SfWal peer;
     assert(sf_wal_open(&peer, tmp, true, true));
-    SfStamp stamp = {77, 1, UINT64_C(2000000007)};
+    SfStamp stamp = {77, 1, (UINT64_C(1) << 32) + 7};
     assert(sf_wal_append_stamped(&peer, &stamp, SF_WAL_PUT, "p/stamped", 9,
                                  "s", 1, NULL));
     static uint8_t record[SF_WAL_RECORD_MAX];
@@ -1563,7 +1563,7 @@ static void test_big_stamp(const Fh *root)
     Fh fh;
     Fattr a;
     assert(lookup(root, "stamped", 7, &fh) == OK && getattr(&fh, &a) == OK);
-    assert(a.mtime == (UINT64_C(2) << 32 | 7));
+    assert(a.mtime == UINT64_C(7) << 32);
     assert(setattr_size(&fh, 0, true, a.mtime) == OK);
 }
 
