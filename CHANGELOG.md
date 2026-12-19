@@ -23,6 +23,8 @@ All notable changes are listed here. Dates are UTC. Format: [Keep a Changelog](h
 
 ### Fixed
 
+- wirebus: a batch read over more than T/2 (a slow host, or an XOR between DATA) counted as several. Its on-time tail ended the late run of its head, so the schedule never moved and about a third of each batch stayed late: without `--sync-key`, catch-up of 2200 records on NetBSD took up to 21 s instead of 0.6 s. A batch is now arrivals each under T/2 after the one before.
+- semfsd: a sync port that cannot be bound is logged with its error; the TCP catch-up warning gives the error too.
 - wirebus: on a 100 Hz kernel (OpenBSD, NetBSD) `poll(1 ms)` sleeps 20 ms, so DATA left and arrived eight at a time. Resynchronization required arrivals 0.5T-2T apart, which batches never are: a receiver a window behind dropped every DATA and closed after 1 s, and one whose first DATA left mid-tick lost the first of each batch for good. Arrivals under T/2 apart now count as one batch, paced when 0.5T-2T apart per number advanced. `test_daemon` passes on the OpenBSD and NetBSD CI VMs and runs there again.
 - semfsd NFS: mtime and ctime moved only in their nanoseconds. OpenBSD's client trusts a cached name, or a cached miss, while a directory's seconds stay the same, so a file synced from another node never appeared. The change stamp is now whole seconds.
 - Test scripts on OpenBSD: `test_nfs_mount.sh` used `head -c` and `test_probe.sh` used `unlink(1)`, neither of which OpenBSD has.

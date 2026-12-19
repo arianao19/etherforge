@@ -290,24 +290,35 @@ static int bind_tcp(uint16_t port)
     return fd;
 }
 
-// Free for UDP sync and for TCP catch-up, which uses the same number.
+// Free for UDP sync and for TCP catch-up, which uses the same number. Taken
+// from below the range the OS hands to bind(0) and outgoing connects: a
+// daemon restarts on its old port, and meanwhile any connect could get it as
+// its local port (Windows then refuses the listener: no SO_REUSEADDR there).
+// OpenBSD hands out 1024-49151, FreeBSD 10000 and up, the rest higher. Each
+// port goes out once per run, so no test meets an earlier one's sockets.
 static uint16_t free_port(void)
 {
+#ifdef __OpenBSD__
+    enum { FIRST = 49152, COUNT = 16000 };
+#else
+    enum { FIRST = 2000, COUNT = 8000 };
+#endif
+    static unsigned next;
+    if (!next) // apart from another test run on the same host
+        next = (unsigned)getpid() * 2654435761u ^ (unsigned)time(NULL);
     for (;;) {
+        uint16_t port = (uint16_t)(FIRST + next++ % COUNT);
         int fd = socket(AF_INET, SOCK_DGRAM, 0);
         assert(fd >= 0);
         struct sockaddr_in address;
         memset(&address, 0, sizeof address);
         address.sin_family = AF_INET;
-        address.sin_addr.s_addr = htonl(UINT32_C(0x7f000001));
-        address.sin_port = 0;
-        assert(bind(fd, (const struct sockaddr *)&address,
-                    sizeof address) == 0);
-        socklen_t len = sizeof address;
-        assert(getsockname(fd, (struct sockaddr *)&address, &len) == 0);
-        uint16_t port = ntohs(address.sin_port);
-        int tcp = bind_tcp(port);
+        address.sin_addr.s_addr = htonl(INADDR_ANY); // as semfsd binds it
+        address.sin_port = htons(port);
+        bool udp = bind(fd, (const struct sockaddr *)&address,
+                        sizeof address) == 0;
         close(fd);
+        int tcp = udp ? bind_tcp(port) : -1;
         if (tcp >= 0) {
             close(tcp);
             return port;

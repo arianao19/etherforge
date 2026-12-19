@@ -595,6 +595,8 @@ static bool open_sync(Daemon *daemon, const Options *options)
     }
     if (bind(fd, (const struct sockaddr *)&local, local_len) < 0 ||
         !set_nonblocking(fd)) {
+        fprintf(stderr, "semfsd: sync port %d: %s\n", options->sync_port,
+                strerror(errno));
         close(fd);
         return false;
     }
@@ -626,12 +628,14 @@ static bool open_sync(Daemon *daemon, const Options *options)
         (setsockopt(tcp, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one) != 0 ||
          bind(tcp, (const struct sockaddr *)&local, local_len) != 0 ||
          listen(tcp, 4) != 0 || !set_nonblocking(tcp))) {
+        int error = errno;
         close(tcp);
         tcp = -1;
+        errno = error;
     }
     if (daemon->auth_on && tcp < 0)
-        fprintf(stderr, "semfsd: warning: no TCP catch-up on port %d; "
-                        "UDP sync only\n", options->sync_port);
+        fprintf(stderr, "semfsd: warning: no TCP catch-up on port %d (%s); "
+                        "UDP sync only\n", options->sync_port, strerror(errno));
     daemon->bulk_listen = tcp;
     return true;
 }
