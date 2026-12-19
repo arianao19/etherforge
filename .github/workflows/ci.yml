@@ -55,7 +55,7 @@ jobs:
         with:
           msystem: UCRT64
           update: true
-          install: make mingw-w64-ucrt-x86_64-gcc
+          install: make diffutils mingw-w64-ucrt-x86_64-gcc
       - name: test
         run: |
           # The tests use /tmp, which a Windows program reads as \tmp on the
@@ -65,6 +65,39 @@ jobs:
             c11) make test CC=gcc WERROR=-Werror ;;
             c99) make test CC=gcc WERROR=-Werror STD=-std=c99 ;;
           esac
+      # WinFsp, pinned and checked against its SHA-256, on the runner only:
+      # semfs_fuse needs it to mount.
+      - name: install WinFsp
+        if: matrix.mode == 'c11'
+        shell: pwsh
+        run: |
+          $msi = 'winfsp-2.2.26323.msi'
+          Invoke-WebRequest "https://github.com/winfsp/winfsp/releases/download/v2.2/$msi" -OutFile $msi
+          $sha = (Get-FileHash $msi -Algorithm SHA256).Hash
+          if ($sha -ne '36CE01F9EEDBBE6842B7FB4BEDC79D7D4F71983E8ACEB6877B46A07B331C7E19') { throw "WinFsp MSI SHA-256 $sha" }
+          $p = Start-Process msiexec -ArgumentList '/i', $msi, '/qn', 'INSTALLLEVEL=1000' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "msiexec exit code $($p.ExitCode)" }
+      - name: WinFsp mount
+        if: matrix.mode == 'c11'
+        run: |
+          make -C semfs semfs_fuse bench_mount CC=gcc WERROR=-Werror
+          sh semfs/test_win_mount.sh
+      - name: WinFsp crash
+        if: matrix.mode == 'c11'
+        run: MOUNT=winfsp sh semfs/test_crash.sh 10
+      - name: Client for NFS
+        if: matrix.mode == 'c11'
+        shell: pwsh
+        run: Install-WindowsFeature NFS-Client
+      - name: NFS mount
+        if: matrix.mode == 'c11'
+        run: MOUNT=nfs sh semfs/test_win_mount.sh
+      - name: benchmark (informational)
+        if: matrix.mode == 'c11'
+        continue-on-error: true
+        run: |
+          BENCH=1 sh semfs/test_win_mount.sh
+          MOUNT=nfs BENCH=1 sh semfs/test_win_mount.sh
       - name: system DLLs only
         run: |
           objdump -p */*.exe | sed -n 's/^\tDLL Name: //p' | sort -u | tee dlls.txt

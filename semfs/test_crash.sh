@@ -6,27 +6,41 @@
 # flight at the kill may be missing, done, or cut short (a prefix of its new
 # content; for a rename, both names).
 # v9fs needs sudo for mount(8); the FUSE mount stays up across restarts and
-# reconnects. Not part of `make test`.
-# Usage: [MOUNT=v9fs|fuse] sh test_crash.sh [CYCLES] [SEED]
-# MOUNT defaults to v9fs on Linux, fuse elsewhere.
+# reconnects. winfsp is semfs_fuse on native Windows (MSYS2 shell, WinFsp).
+# Not part of `make test`.
+# Usage: [MOUNT=v9fs|fuse|winfsp] sh test_crash.sh [CYCLES] [SEED]
+# MOUNT defaults to v9fs on Linux, winfsp on Windows, fuse elsewhere.
 set -eu
 cd "$(dirname "$0")"
 cycles=${1:-30}
 seed=${2:-1}
-if test "$(uname -s)" = Linux; then method=${MOUNT:-v9fs}; else method=${MOUNT:-fuse}; fi
+case $(uname -s) in
+Linux) method=${MOUNT:-v9fs} ;;
+MINGW* | MSYS*) method=${MOUNT:-winfsp} ;;
+*) method=${MOUNT:-fuse} ;;
+esac
 case $method in
 v9fs) make semfsd >/dev/null ;;
-fuse) make semfsd semfs_fuse >/dev/null ;;
-*) echo "MOUNT must be v9fs or fuse" >&2; exit 2 ;;
+fuse | winfsp) make semfsd semfs_fuse >/dev/null ;;
+*) echo "MOUNT must be v9fs, fuse or winfsp" >&2; exit 2 ;;
 esac
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/semfs-crash.XXXXXX")
 mnt=$tmp/mnt ref=$tmp/ref
-mkdir "$mnt" "$ref"
+mkdir "$ref"
+mnt_arg=$mnt
+if test "$method" = winfsp; then
+    mnt_arg=$(cygpath -w "$mnt") # WinFsp creates the folder
+else
+    mkdir "$mnt"
+fi
 pid= writer= keep= fuse=
 cleanup() {
     set +e
     test -n "$writer" && kill "$writer" 2>/dev/null
-    if test -n "$fuse"; then
+    if test -n "$fuse" && test "$method" = winfsp; then
+        kill "$fuse" 2>/dev/null
+        wait "$fuse"
+    elif test -n "$fuse"; then
         fusermount3 -u "$mnt" 2>/dev/null || umount "$mnt" 2>/dev/null
         wait "$fuse"
     fi
@@ -41,7 +55,8 @@ start() {
     ./semfsd --wal "$tmp/wal" --socket "$tmp/sock" 2>>"$tmp/semfsd.log" &
     pid=$!
     n=0
-    until test -S "$tmp/sock"; do
+    # MSYS2 does not see a Windows AF_UNIX socket as one.
+    until test -S "$tmp/sock" || { test "$method" = winfsp && test -e "$tmp/sock"; }; do
         n=$((n + 1))
         test "$n" -lt 200 || { cat "$tmp/semfsd.log" >&2; exit 1; }
         sleep 0.05
@@ -50,10 +65,11 @@ start() {
         sudo mount -t 9p -o "trans=unix,version=9p2000,dfltuid=$(id -u),dfltgid=$(id -g)" \
             "$tmp/sock" "$mnt"
     elif test -z "$fuse"; then
-        ./semfs_fuse --socket "$tmp/sock" "$mnt" -f 2>>"$tmp/fuse.log" &
+        ./semfs_fuse --socket "$tmp/sock" "$mnt_arg" -f 2>>"$tmp/fuse.log" &
         fuse=$!
         n=0
-        until mount | grep -F "${tmp##*/}/mnt" | grep -q fuse; do
+        until if test "$method" = winfsp; then test -d "$mnt"
+              else mount | grep -F "${tmp##*/}/mnt" | grep -q fuse; fi; do
             n=$((n + 1))
             test "$n" -lt 200 || { cat "$tmp/fuse.log" >&2; exit 1; }
             sleep 0.05

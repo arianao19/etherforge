@@ -1,6 +1,17 @@
 #define _XOPEN_SOURCE 700 // S_IFREG/S_IFDIR are XSI; glibc hides them otherwise
 #define _DARWIN_C_SOURCE  // macFUSE headers need non-POSIX Darwin types
 #define FUSE_USE_VERSION 31
+#ifdef _WIN32
+// WinFsp's FUSE3 layer (-I WinFsp/inc/fuse3). Its DLL is not on PATH, so the
+// header's hooks turn each entry point into a pointer that main loads.
+#define FSP_FUSE_API extern
+#define FSP_FUSE_API_NAME(n) (*n##_ptr)
+#define FSP_FUSE_API_CALL(n) (*n##_ptr)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 #include "p9_client.h"
 
 #include <errno.h>
@@ -10,6 +21,23 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+#ifdef _WIN32
+// WinFsp's types, not the CRT's. The owner is the mounting user (uid=-1).
+#define stat fuse_stat
+#define off_t fuse_off_t
+#define mode_t fuse_mode_t
+#define nlink_t fuse_nlink_t
+#define uid_t fuse_uid_t
+#define gid_t fuse_gid_t
+#define timespec fuse_timespec
+#define getuid() 0
+#define getgid() 0
+#undef S_IFDIR
+#undef S_IFREG
+#define S_IFDIR 0040000
+#define S_IFREG 0100000
+#endif
 
 // semfsd is the only writer of its WAL; this mount is one of its 9P clients.
 static SfP9Client client;
@@ -68,10 +96,11 @@ typedef struct {
 
 static int fill_one(void *arg, const char *name, bool is_dir, uint64_t size)
 {
-    (void)is_dir;
-    (void)size;
+    // Attributes with the name: WinFsp asks getattr for each entry otherwise.
     FillArg *fill = arg;
-    return fill->filler(fill->buf, name, NULL, 0, 0);
+    SemfsAttr st;
+    set_attr(&st, is_dir, size);
+    return fill->filler(fill->buf, name, &st, 0, 0);
 }
 
 static int semfs_readdir(const char *path, void *buf, SemfsFillDir filler,
@@ -90,6 +119,7 @@ static int semfs_readdir(const char *path, void *buf, SemfsFillDir filler,
 
 static int semfs_open(const char *path, struct fuse_file_info *fi)
 {
+    fi->direct_io = 1; // WinFsp ignores fuse_config's
     return sf_p9c_open(&client, fuse_path(path), fi->flags);
 }
 
@@ -180,7 +210,7 @@ static int semfs_create(const char *path, mode_t mode,
                         struct fuse_file_info *fi)
 {
     (void)mode;
-    (void)fi;
+    fi->direct_io = 1;
     return sf_p9c_create(&client, fuse_path(path), false);
 }
 
@@ -218,7 +248,11 @@ static int semfs_rename(const char *from, const char *to, unsigned int flags)
 // a write is acknowledged only after its Rwrite, as with v9fs cache=none.
 static void *semfs_init(struct fuse_conn_info *conn, struct fuse_config *cfg)
 {
+#ifdef _WIN32
+    conn->want |= FUSE_CAP_READDIRPLUS; // take fill_one's attributes
+#else
     (void)conn;
+#endif
     cfg->entry_timeout = 0;
     cfg->negative_timeout = 0;
     cfg->attr_timeout = 0;
@@ -247,6 +281,44 @@ static const struct fuse_operations semfs_ops = {
 #endif
 };
 
+#ifdef _WIN32
+__typeof__(fsp_fuse3_main_real_ptr) fsp_fuse3_main_real_ptr;
+
+// The DLL in the install directory WinFsp's installer records, as FspLoad
+// in winfsp.h finds it.
+static bool load_winfsp(void)
+{
+#if defined(__aarch64__)
+    static const wchar_t dll[] = L"bin\\winfsp-a64.dll";
+#elif defined(_WIN64)
+    static const wchar_t dll[] = L"bin\\winfsp-x64.dll";
+#else
+    static const wchar_t dll[] = L"bin\\winfsp-x86.dll";
+#endif
+    wchar_t path[MAX_PATH];
+    DWORD type = 0, size = sizeof path - sizeof dll;
+    HKEY key;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"Software\\WinFsp", 0,
+                      KEY_READ | KEY_WOW64_32KEY, &key) != ERROR_SUCCESS)
+        return false;
+    LONG rc = RegQueryValueExW(key, L"InstallDir", NULL, &type,
+                               (BYTE *)path, &size);
+    RegCloseKey(key);
+    if (rc != ERROR_SUCCESS || type != REG_SZ || size < sizeof(wchar_t))
+        return false;
+    size_t len = size / sizeof(wchar_t);
+    if (path[len - 1] == L'\0')
+        len--;
+    memcpy(path + len, dll, sizeof dll);
+    HMODULE lib = LoadLibraryW(path);
+    if (!lib)
+        return false;
+    fsp_fuse3_main_real_ptr = (__typeof__(fsp_fuse3_main_real_ptr))(
+        void (*)(void))GetProcAddress(lib, "fsp_fuse3_main_real");
+    return fsp_fuse3_main_real_ptr != NULL;
+}
+#endif
+
 static void usage(const char *program)
 {
     fprintf(stderr, "usage: %s --socket PATH MOUNTPOINT [fuse options]\n",
@@ -262,6 +334,13 @@ int main(int argc, char **argv)
         fuse_argv[fuse_argc++] = argv[0];
     // One connection, one request in flight: force single-threaded FUSE loop.
     fuse_argv[fuse_argc++] = "-s";
+#ifdef _WIN32
+    // -s is not enough: WinFsp still starts several dispatcher threads.
+    // FileInfoTimeout=0: no attribute cache, as the timeouts below.
+    fuse_argv[fuse_argc++] = "-o";
+    fuse_argv[fuse_argc++] = "ThreadCount=1,FileInfoTimeout=0,uid=-1,gid=-1";
+#endif
+    const int fixed = fuse_argc;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--help")) {
             usage(argv[0]);
@@ -281,11 +360,17 @@ int main(int argc, char **argv)
         }
         fuse_argv[fuse_argc++] = argv[i];
     }
-    if (!socket_path || fuse_argc < 3) {
+    if (!socket_path || fuse_argc <= fixed) {
         usage(argv[0]);
         return 2;
     }
     // Below macFUSE's default 60 s daemon timeout: a hung semfsd fails calls.
+#ifdef _WIN32
+    if (!load_winfsp()) {
+        fprintf(stderr, "semfs_fuse: WinFsp is not installed\n");
+        return 1;
+    }
+#endif
     sf_p9c_init(&client, socket_path, 30000);
     int rc = sf_p9c_connect(&client);
     if (rc) {

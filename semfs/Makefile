@@ -66,8 +66,17 @@ test_powerloss: test_powerloss.c index.c wal.c index.h wal.h $(WB_DIR)/os_win.c 
 test_p9_client: test_p9_client.c p9_client.c p9.c index.c wal.c p9_client.h p9.h index.h wal.h semfsd $(WB_DIR)/os_win.c $(WB_DIR)/os.h
 	$(CC) $(CFLAGS) -o $@ test_p9_client.c p9_client.c p9.c index.c wal.c $(WB_DIR)/os_win.c $(LDLIBS)
 
+# Mount timings and 9P checks for the mount tests; not part of `make test`.
+bench_mount: bench_mount.c p9_client.c p9_client.h p9.h $(WB_DIR)/monotime.h $(WB_DIR)/os_win.c $(WB_DIR)/os.h
+	$(CC) $(CFLAGS) -o $@ bench_mount.c p9_client.c $(WB_DIR)/os_win.c $(LDLIBS)
+
+# Windows: WinFsp's FUSE3 headers; semfs_fuse loads its DLL at run time.
+WINFSP ?= C:/Program Files (x86)/WinFsp
 semfs_fuse: semfs_fuse.c p9_client.c p9_client.h p9.h
-	@if pkg-config --exists fuse3 >/dev/null 2>&1; then \
+	@if test "$(OS)" = Windows_NT; then \
+		test -f "$(WINFSP)/inc/fuse3/fuse.h" || { echo "WinFsp not found in $(WINFSP) (skip semfs_fuse)"; exit 1; }; \
+		$(CC) $(CFLAGS) -isystem "$(WINFSP)/inc/fuse3" -o $@ semfs_fuse.c p9_client.c $(WB_DIR)/os_win.c $(LDLIBS); \
+	elif pkg-config --exists fuse3 >/dev/null 2>&1; then \
 		$(CC) $(CFLAGS) $$(pkg-config --cflags fuse3) -o $@ semfs_fuse.c p9_client.c $$(pkg-config --libs fuse3); \
 	else \
 		echo "fuse3 development files not found (skip semfs_fuse)"; exit 1; \
@@ -99,6 +108,6 @@ benchmark: bench
 
 .PHONY: clean
 clean:
-	rm -f test_auth test_wal test_index test_p9 test_p9_server test_sync test_daemon test_p9_client test_gc test_converge test_nfs test_nfs_daemon test_fuzz test_powerloss bench semfsd semfs_fuse
+	rm -f test_auth test_wal test_index test_p9 test_p9_server test_sync test_daemon test_p9_client test_gc test_converge test_nfs test_nfs_daemon test_fuzz test_powerloss bench bench_mount semfsd semfs_fuse
 	rm -f *.exe
 	rm -rf *.dSYM
