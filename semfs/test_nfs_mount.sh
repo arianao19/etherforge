@@ -1,9 +1,10 @@
 #!/bin/sh
 # Manual kernel mount check through semfsd's NFSv3 server and the OS's own
-# NFS client (macOS mount_nfs, Linux mount -t nfs, FreeBSD mount_nfs).
+# NFS client (macOS mount_nfs, Linux mount -t nfs, FreeBSD, OpenBSD and
+# NetBSD mount_nfs).
 # Two synced nodes, each mounted; a write on one must show on the other.
-# Not part of `make test`: mounting depends on host setup (Linux and FreeBSD
-# need root). Changes no system config.
+# Not part of `make test`: mounting depends on host setup (Linux and the BSDs
+# need root; OpenBSD and NetBSD also port 111). Changes no system config.
 set -eu
 cd "$(dirname "$0")"
 make semfsd chrono >/dev/null
@@ -30,7 +31,13 @@ nfs_a=$base
 nfs_b=$((base + 1))
 sync_a=$((base + 2))
 sync_b=$((base + 3))
-head -c 32 /dev/urandom > "$tmp/key"
+case $(uname) in
+# These clients ask the portmapper on port 111 for the MOUNT port, so node A
+# serves there. B is mounted with A's MOUNT reply and port=: every node gives
+# the same handle for a path, so A's root handle is valid on B.
+OpenBSD|NetBSD) nfs_a=111 ;;
+esac
+dd if=/dev/urandom of="$tmp/key" bs=32 count=1 2>/dev/null # OpenBSD head has no -c
 chmod 600 "$tmp/key"
 
 # Node A has history; node B starts empty and catches up from A.
@@ -54,6 +61,7 @@ mount_node() { # port dir
                     127.0.0.1:/ "$2" ;;
         FreeBSD) mount_nfs -o nfsv3,tcp,port="$1",mountport="$1",nolockd,actimeo=0 \
                     127.0.0.1:/ "$2" ;;
+        OpenBSD|NetBSD) mount_nfs -3 -T -o port="$1",noac 127.0.0.1:/ "$2" ;;
         *) echo "no mount command for $(uname)" >&2; exit 1 ;;
         esac
     do

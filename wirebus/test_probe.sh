@@ -2,7 +2,8 @@
 set -eu
 cd "$(dirname "$0")"
 dir=$(mktemp -d)
-trap 'if test -f "$dir/rx"; then unlink "$dir/rx"; fi; rmdir "$dir"' EXIT
+# rm -f, not unlink(1): OpenBSD has no unlink command.
+trap 'rm -f "$dir/rx"; rmdir "$dir"' EXIT
 
 check_pair() {
     ./probe "$@" serve 127.0.0.1 127.0.0.1 $options > "$dir/rx" &
