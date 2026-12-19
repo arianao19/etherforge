@@ -18,6 +18,7 @@
 #include <fuse.h>
 #include <limits.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -41,6 +42,8 @@
 
 // semfsd is the only writer of its WAL; this mount is one of its 9P clients.
 static SfP9Client client;
+// --cache-timeout: seconds the kernel may keep names and attributes.
+static double cache_timeout;
 
 static const char *fuse_path(const char *path)
 {
@@ -322,8 +325,10 @@ static int semfs_readdir(const char *path, void *buf, SemfsFillDir filler,
     return list_dir(path, buf, filler);
 }
 
-// No kernel caching: another node's change must show on the next call, and
-// a write is acknowledged only after its Rwrite, as with v9fs cache=none.
+// No data cache: a write is acknowledged only after its Rwrite, as with v9fs
+// cache=none. Names and attributes are kept for --cache-timeout (default 0:
+// another node's change shows on the next call); the kernel updates them
+// for this mount's own changes. A missing name is never cached.
 static void *semfs_init(struct fuse_conn_info *conn, struct fuse_config *cfg)
 {
 #ifdef _WIN32
@@ -331,9 +336,9 @@ static void *semfs_init(struct fuse_conn_info *conn, struct fuse_config *cfg)
 #else
     (void)conn;
 #endif
-    cfg->entry_timeout = 0;
+    cfg->entry_timeout = cache_timeout;
     cfg->negative_timeout = 0;
-    cfg->attr_timeout = 0;
+    cfg->attr_timeout = cache_timeout;
     cfg->direct_io = 1;
     return NULL;
 }
@@ -400,7 +405,9 @@ static bool load_winfsp(void)
 
 static void usage(const char *program)
 {
-    fprintf(stderr, "usage: %s --socket PATH MOUNTPOINT [fuse options]\n",
+    fprintf(stderr,
+            "usage: %s --socket PATH [--cache-timeout SECONDS] MOUNTPOINT "
+            "[fuse options]\n",
             program);
 }
 
@@ -415,9 +422,10 @@ int main(int argc, char **argv)
     fuse_argv[fuse_argc++] = "-s";
 #ifdef _WIN32
     // -s is not enough: WinFsp still starts several dispatcher threads.
-    // FileInfoTimeout=0: no attribute cache, as the timeouts below.
+    // FileInfoTimeout: the attribute cache, as semfs_init's timeouts.
+    static char win_opts[96];
     fuse_argv[fuse_argc++] = "-o";
-    fuse_argv[fuse_argc++] = "ThreadCount=1,FileInfoTimeout=0,uid=-1,gid=-1";
+    fuse_argv[fuse_argc++] = win_opts;
 #endif
     const int fixed = fuse_argc;
     for (int i = 1; i < argc; i++) {
@@ -433,6 +441,17 @@ int main(int argc, char **argv)
             socket_path = argv[++i];
             continue;
         }
+        if (!strcmp(argv[i], "--cache-timeout")) {
+            char *end = NULL;
+            if (i + 1 < argc)
+                cache_timeout = strtod(argv[++i], &end);
+            if (!end || end == argv[i] || *end || !(cache_timeout >= 0) ||
+                cache_timeout > 3600) {
+                usage(argv[0]);
+                return 2;
+            }
+            continue;
+        }
         if (fuse_argc >= (int)(sizeof fuse_argv / sizeof fuse_argv[0])) {
             usage(argv[0]);
             return 2;
@@ -445,6 +464,9 @@ int main(int argc, char **argv)
     }
     // Below macFUSE's default 60 s daemon timeout: a hung semfsd fails calls.
 #ifdef _WIN32
+    snprintf(win_opts, sizeof win_opts,
+             "ThreadCount=1,FileInfoTimeout=%u,uid=-1,gid=-1",
+             (unsigned)(cache_timeout * 1000));
     if (!load_winfsp()) {
         fprintf(stderr, "semfs_fuse: WinFsp is not installed\n");
         return 1;

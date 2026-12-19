@@ -10,6 +10,7 @@
 # Not part of `make test`.
 # Usage: [MOUNT=v9fs|fuse|winfsp] sh test_crash.sh [CYCLES] [SEED]
 # MOUNT defaults to v9fs on Linux, winfsp on Windows, fuse elsewhere.
+# CACHE=SECONDS passes --cache-timeout to semfs_fuse (fuse, winfsp).
 set -eu
 cd "$(dirname "$0")"
 cycles=${1:-30}
@@ -65,7 +66,8 @@ start() {
         sudo mount -t 9p -o "trans=unix,version=9p2000,dfltuid=$(id -u),dfltgid=$(id -g)" \
             "$tmp/sock" "$mnt"
     elif test -z "$fuse"; then
-        ./semfs_fuse --socket "$tmp/sock" "$mnt_arg" -f 2>>"$tmp/fuse.log" &
+        ./semfs_fuse --socket "$tmp/sock" ${CACHE:+--cache-timeout "$CACHE"} \
+            "$mnt_arg" -f 2>>"$tmp/fuse.log" &
         fuse=$!
         n=0
         until if test "$method" = winfsp; then test -d "$mnt"

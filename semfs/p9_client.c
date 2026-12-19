@@ -17,6 +17,7 @@
 #endif
 
 enum { ROOT_FID = 0, WORK_FID = 1, MAX_WELEM = 16, NAME_LEN_MAX = 255 };
+enum { NO_REPLY = 0 }; // a reply type no request expects
 #define DMDIR UINT32_C(0x80000000)
 
 typedef struct {
@@ -76,6 +77,7 @@ static void drop(SfP9Client *c)
     if (c->fd >= 0)
         close(c->fd);
     c->fd = -1;
+    c->inflight = 0;
 }
 
 static int broken(SfP9Client *c)
@@ -222,26 +224,45 @@ static int error_code(const uint8_t *text, size_t len)
     return -EIO;
 }
 
-// Sends tx[0..len) and reads the reply into rx. 0: a reply of type want,
-// body at rx + 7. Rerror: its errno, connection kept. Anything else drops
-// the connection: after a lost or malformed reply the session state is
-// unknown.
-static int rpc(SfP9Client *c, size_t len, uint8_t want, Body *body)
+// Sends tx[0..len) without waiting for its reply, which reply() reads.
+// version(5) lets a client have several requests outstanding; semfsd, like
+// any single-threaded server, answers them in the order sent.
+static int send_req(SfP9Client *c, size_t len)
 {
     if (c->fd < 0)
         return -ENOTCONN;
+    if (c->inflight == (int)(sizeof c->sent / sizeof c->sent[0]))
+        return broken(c);
     c->tx[0] = (uint8_t)len;
     c->tx[1] = (uint8_t)(len >> 8);
     c->tx[2] = (uint8_t)(len >> 16);
     c->tx[3] = (uint8_t)(len >> 24);
+    c->sent[c->inflight++] = le16(c->tx + 5);
+    if (!send_all(c, c->tx, len, now_ms() + c->timeout_ms))
+        return broken(c);
+    return 0;
+}
+
+// Reads the reply to the oldest request sent into rx. 0: a reply of type
+// want, body at rx + 7. Rerror: its errno, connection kept. Anything else
+// drops the connection: after a lost or malformed reply the session state
+// is unknown.
+static int reply(SfP9Client *c, uint8_t want, Body *body)
+{
+    if (c->fd < 0)
+        return -ENOTCONN;
+    if (!c->inflight)
+        return broken(c);
+    uint16_t tag = c->sent[0];
+    c->inflight--;
+    memmove(c->sent, c->sent + 1, (size_t)c->inflight * sizeof tag);
     int64_t deadline = now_ms() + c->timeout_ms;
-    if (!send_all(c, c->tx, len, deadline) ||
-        !recv_all(c, c->rx, 4, deadline))
+    if (!recv_all(c, c->rx, 4, deadline))
         return broken(c);
     uint32_t size = le32(c->rx);
     if (size < 7 || size > c->msize ||
         !recv_all(c, c->rx + 4, size - 4, deadline) ||
-        le16(c->rx + 5) != le16(c->tx + 5))
+        le16(c->rx + 5) != tag)
         return broken(c);
     Body b = {c->rx + 7, size - 7, 0, true};
     *body = b;
@@ -255,12 +276,24 @@ static int rpc(SfP9Client *c, size_t len, uint8_t want, Body *body)
     return error_code(text, text_len);
 }
 
+static int rpc(SfP9Client *c, size_t len, uint8_t want, Body *body)
+{
+    int rc = send_req(c, len);
+    return rc ? rc : reply(c, want, body);
+}
+
 // Replies with no body (Rclunk, Rremove, Rwstat).
-static int rpc_empty(SfP9Client *c, size_t len, uint8_t want)
+static int reply_empty(SfP9Client *c, uint8_t want)
 {
     Body b;
-    int rc = rpc(c, len, want, &b);
+    int rc = reply(c, want, &b);
     return rc || body_done(&b) ? rc : broken(c);
+}
+
+static int rpc_empty(SfP9Client *c, size_t len, uint8_t want)
+{
+    int rc = send_req(c, len);
+    return rc ? rc : reply_empty(c, want);
 }
 
 static int handshake(SfP9Client *c)
@@ -297,6 +330,7 @@ void sf_p9c_init(SfP9Client *c, const char *socket_path, int timeout_ms)
     c->timeout_ms = timeout_ms > 0 ? timeout_ms : 1;
     c->msize = SF_P9_MAX_MSG;
     c->tag = 0;
+    c->inflight = 0;
 }
 
 int sf_p9c_adopt(SfP9Client *c, int fd)
@@ -386,16 +420,31 @@ static int check_path(const char *path)
     }
 }
 
+// The send_* calls queue one request on WORK_FID. One that cannot be built
+// drops the connection, as requests sent before it await replies.
+static int send_clunk(SfP9Client *c)
+{
+    size_t pos = begin(c, SF_P9_TCLUNK);
+    return put32(c, &pos, WORK_FID) ? send_req(c, pos) : broken(c);
+}
+
+// Reads the Rclunk of send_clunk; rc is the call's result so far.
+static int clunk_end(SfP9Client *c, int rc)
+{
+    if (c->fd < 0)
+        return rc ? rc : -EIO;
+    int done = reply_empty(c, SF_P9_RCLUNK);
+    if (done && c->fd >= 0)
+        done = broken(c); // a refused clunk leaves the fid table unknown
+    return rc ? rc : done;
+}
+
 static int clunk(SfP9Client *c, int rc)
 {
     if (c->fd < 0)
         return rc ? rc : -EIO;
-    size_t pos = begin(c, SF_P9_TCLUNK);
-    int done = put32(c, &pos, WORK_FID) ? rpc_empty(c, pos, SF_P9_RCLUNK)
-                                        : -EIO;
-    if (done && c->fd >= 0)
-        done = broken(c); // a refused clunk leaves the fid table unknown
-    return rc ? rc : done;
+    int sent = send_clunk(c);
+    return sent ? (rc ? rc : sent) : clunk_end(c, rc);
 }
 
 // Points WORK_FID at path; live only on success. *path is checked already.
@@ -443,33 +492,118 @@ static int walk(SfP9Client *c, const char *path, bool *is_dir)
     return 0;
 }
 
-static int open_work(SfP9Client *c, uint8_t mode)
+typedef struct {
+    uint16_t count; // names in the Twalk in flight
+    bool sent; // a Twalk is in flight: walk_end reads its reply
+    bool is_dir;
+} Walk;
+
+// Starts pointing WORK_FID at path, checked already. Up to MAX_WELEM names
+// go in one Twalk whose reply walk_end reads, so requests on WORK_FID can
+// follow it before it is answered; a longer path is walked here.
+static int walk_begin(SfP9Client *c, const char *path, Walk *w)
+{
+    w->sent = false;
+    w->count = 0;
+    w->is_dir = true;
+    uint16_t names = 0;
+    for (const char *s = path + 1; *s; s++)
+        if (s == path + 1 || *s == '/')
+            names++;
+    if (names > MAX_WELEM)
+        return walk(c, path, &w->is_dir);
+    int rc = ready(c);
+    if (rc)
+        return rc;
+    size_t pos = begin(c, SF_P9_TWALK);
+    bool fits = put32(c, &pos, ROOT_FID) && put32(c, &pos, WORK_FID) &&
+                put16(c, &pos, names);
+    for (const char *s = path + 1; fits && *s;) {
+        const char *slash = strchr(s, '/');
+        size_t n = slash ? (size_t)(slash - s) : strlen(s);
+        fits = put_str(c, &pos, s, n);
+        s += slash ? n + 1 : n;
+    }
+    if (!fits)
+        return -ENAMETOOLONG;
+    if ((rc = send_req(c, pos)))
+        return rc;
+    w->sent = true;
+    w->count = names;
+    return 0;
+}
+
+// 0: WORK_FID names the path. Otherwise WORK_FID was never made, so each of
+// the after requests sent behind the Twalk failed: their Rerrors are read
+// and dropped, and any other reply drops the connection.
+static int walk_end(SfP9Client *c, Walk *w, int after)
+{
+    if (!w->sent)
+        return 0;
+    w->sent = false;
+    Body b;
+    int rc = reply(c, SF_P9_RWALK, &b);
+    if (!rc) {
+        const uint8_t *p = take(&b, 2);
+        uint16_t walked = p ? le16(p) : 0;
+        const uint8_t *qids = take(&b, (size_t)walked * 13);
+        if (!body_done(&b) || walked > w->count)
+            return broken(c);
+        if (walked == w->count) {
+            if (walked)
+                w->is_dir = qids[(size_t)(walked - 1) * 13] & 0x80;
+            return 0;
+        }
+        rc = -ENOENT; // walk(5): a short walk makes no newfid
+    }
+    while (after-- > 0 && c->fd >= 0)
+        (void)reply(c, NO_REPLY, &b);
+    return rc;
+}
+
+static int send_open(SfP9Client *c, uint8_t mode)
 {
     size_t pos = begin(c, SF_P9_TOPEN);
+    return put32(c, &pos, WORK_FID) && put8(c, &pos, mode) ? send_req(c, pos)
+                                                           : broken(c);
+}
+
+static int open_end(SfP9Client *c)
+{
     Body b;
-    if (!put32(c, &pos, WORK_FID) || !put8(c, &pos, mode))
-        return -EIO;
-    int rc = rpc(c, pos, SF_P9_ROPEN, &b);
+    int rc = reply(c, SF_P9_ROPEN, &b);
     if (rc)
         return rc;
     (void)take(&b, 17); // qid, iounit
     return body_done(&b) ? 0 : broken(c);
 }
 
-static int read_work(SfP9Client *c, uint64_t offset, uint32_t count,
-                     const uint8_t **data, uint32_t *got)
+static int send_read(SfP9Client *c, uint64_t offset, uint32_t count)
 {
     size_t pos = begin(c, SF_P9_TREAD);
+    return put32(c, &pos, WORK_FID) && put64(c, &pos, offset) &&
+                   put32(c, &pos, count)
+               ? send_req(c, pos)
+               : broken(c);
+}
+
+static int read_end(SfP9Client *c, uint32_t count, const uint8_t **data,
+                    uint32_t *got)
+{
     Body b;
-    if (!put32(c, &pos, WORK_FID) || !put64(c, &pos, offset) ||
-        !put32(c, &pos, count))
-        return -EIO;
-    int rc = rpc(c, pos, SF_P9_RREAD, &b);
+    int rc = reply(c, SF_P9_RREAD, &b);
     if (rc)
         return rc;
     *got = get32(&b);
     *data = take(&b, *got);
     return body_done(&b) && *got <= count ? 0 : broken(c);
+}
+
+// The first error of a call's replies, read in order, wins; a dropped
+// connection makes every later one -ENOTCONN, which never replaces it.
+static int first(int rc, int next)
+{
+    return rc ? rc : next;
 }
 
 // Parses one stat(5) entry and moves past it.
@@ -497,45 +631,49 @@ static bool get_stat(Body *b, const uint8_t **name, size_t *name_len,
 int sf_p9c_getattr(SfP9Client *c, const char *path, bool *is_dir,
                    uint64_t *size)
 {
-    bool dir = false;
+    Walk w;
     int rc = check_path(path);
-    if (rc || (rc = walk(c, path, &dir)))
+    if (rc || (rc = walk_begin(c, path, &w)))
         return rc;
     size_t pos = begin(c, SF_P9_TSTAT);
-    Body b;
     if (!put32(c, &pos, WORK_FID))
-        return clunk(c, -EIO);
-    if ((rc = rpc(c, pos, SF_P9_RSTAT, &b)))
-        return clunk(c, rc);
+        return broken(c);
+    if ((rc = send_req(c, pos)) || (rc = send_clunk(c)) ||
+        (rc = walk_end(c, &w, 2)))
+        return rc;
+    Body b;
+    if ((rc = reply(c, SF_P9_RSTAT, &b)))
+        return clunk_end(c, rc);
     const uint8_t *p = take(&b, 2), *name = NULL;
     size_t name_len = 0;
     uint64_t length = 0;
+    bool dir = false;
     if (!p || le16(p) != b.len - 2 ||
         !get_stat(&b, &name, &name_len, &dir, &length) || !body_done(&b))
         return broken(c);
     *is_dir = dir;
     *size = dir ? 0 : length;
-    return clunk(c, 0);
+    return clunk_end(c, 0);
 }
 
 int sf_p9c_readdir(SfP9Client *c, const char *path, SfP9Fill fill, void *arg)
 {
-    bool dir = false;
+    Walk w;
     int rc = check_path(path);
-    if (rc || (rc = walk(c, path, &dir)))
+    if (rc || (rc = walk_begin(c, path, &w)))
         return rc;
-    if (!dir)
-        return clunk(c, -ENOTDIR);
-    if ((rc = open_work(c, 0)))
-        return clunk(c, rc);
+    uint32_t count = c->msize - 11;
+    if ((rc = send_open(c, 0)) || (rc = send_read(c, 0, count)) ||
+        (rc = walk_end(c, &w, 2)))
+        return rc;
+    const uint8_t *data = NULL;
+    uint32_t got = 0;
+    rc = open_end(c);
+    rc = first(rc, read_end(c, count, &data, &got));
+    if (!w.is_dir)
+        rc = -ENOTDIR; // a file opens and reads too
     uint64_t offset = 0;
-    for (;;) {
-        const uint8_t *data = NULL;
-        uint32_t got = 0;
-        if ((rc = read_work(c, offset, c->msize - 11, &data, &got)))
-            return clunk(c, rc);
-        if (!got)
-            break;
+    while (!rc && got) {
         offset += got;
         Body b = {data, got, 0, true};
         while (b.pos < b.len) {
@@ -553,89 +691,129 @@ int sf_p9c_readdir(SfP9Client *c, const char *path, SfP9Fill fill, void *arg)
             if (fill(arg, text, child_dir, child_dir ? 0 : length))
                 return clunk(c, 0);
         }
+        if ((rc = send_read(c, offset, count)))
+            return rc;
+        rc = read_end(c, count, &data, &got);
     }
-    return clunk(c, 0);
+    return clunk(c, rc);
 }
 
 int sf_p9c_open(SfP9Client *c, const char *path, int flags)
 {
-    bool dir = false;
+    Walk w;
     int rc = check_path(path);
-    if (rc || (rc = walk(c, path, &dir)))
+    if (rc || (rc = walk_begin(c, path, &w)))
         return rc;
     int access = flags & O_ACCMODE;
-    if (dir && access != O_RDONLY)
-        return clunk(c, -EISDIR);
     // Linux libfuse3 enables atomic O_TRUNC: the kernel sends no setattr.
-    if ((flags & O_TRUNC) && access != O_RDONLY && !dir)
-        rc = open_work(c, (access == O_WRONLY ? 1 : 2) | SF_P9_OTRUNC);
-    return clunk(c, rc);
+    // semfsd refuses to open a directory for writing, so this cannot harm one.
+    bool trunc = (flags & O_TRUNC) && access != O_RDONLY;
+    if ((trunc && (rc = send_open(c, (access == O_WRONLY ? 1 : 2) |
+                                         SF_P9_OTRUNC))) ||
+        (rc = send_clunk(c)) || (rc = walk_end(c, &w, trunc ? 2 : 1)))
+        return rc;
+    rc = trunc ? open_end(c) : 0;
+    if (w.is_dir && access != O_RDONLY)
+        rc = -EISDIR;
+    return clunk_end(c, rc);
 }
 
 int sf_p9c_read(SfP9Client *c, const char *path, uint64_t offset, void *buf,
                 size_t len, size_t *got)
 {
-    bool dir = false;
+    Walk w;
     int rc = check_path(path);
     *got = 0;
-    if (rc || (rc = walk(c, path, &dir)))
+    if (rc || (rc = walk_begin(c, path, &w)))
         return rc;
-    if (dir)
-        return clunk(c, -EISDIR);
-    if ((rc = open_work(c, 0)))
-        return clunk(c, rc);
+    size_t max = c->msize - 11;
+    uint32_t chunk = (uint32_t)(len < max ? len : max);
+    // One reply covers len: the clunk goes with it. A short Rread there is
+    // returned as is, which direct_io passes on as a short read.
+    bool once = len <= max;
+    if ((rc = send_open(c, 0)) || (rc = send_read(c, offset, chunk)) ||
+        (once && (rc = send_clunk(c))) ||
+        (rc = walk_end(c, &w, once ? 3 : 2)))
+        return rc;
+    const uint8_t *data = NULL;
+    uint32_t n = 0;
+    rc = open_end(c);
+    rc = first(rc, read_end(c, chunk, &data, &n));
+    if (w.is_dir)
+        rc = -EISDIR; // a folder opens and reads too
     size_t done = 0;
-    while (done < len) {
-        size_t chunk = len - done < c->msize - 11 ? len - done
-                                                  : c->msize - 11;
-        const uint8_t *data = NULL;
-        uint32_t n = 0;
-        if ((rc = read_work(c, offset + done, (uint32_t)chunk, &data, &n)))
-            return clunk(c, rc);
-        if (!n)
-            break; // end of file
-        memcpy((uint8_t *)buf + done, data, n);
-        done += n;
+    if (!rc) {
+        memcpy(buf, data, n);
+        done = n;
     }
-    *got = done;
-    return clunk(c, 0);
+    while (!rc && !once && n && done < len) {
+        chunk = (uint32_t)(len - done < max ? len - done : max);
+        if ((rc = send_read(c, offset + done, chunk)))
+            return rc;
+        if (!(rc = read_end(c, chunk, &data, &n))) {
+            memcpy((uint8_t *)buf + done, data, n);
+            done += n;
+        }
+    }
+    rc = once ? clunk_end(c, rc) : clunk(c, rc);
+    if (!rc)
+        *got = done;
+    return rc;
+}
+
+static int send_write(SfP9Client *c, uint64_t offset, const void *data,
+                      size_t len)
+{
+    size_t pos = begin(c, SF_P9_TWRITE);
+    return put32(c, &pos, WORK_FID) && put64(c, &pos, offset) &&
+                   put32(c, &pos, (uint32_t)len) && put(c, &pos, data, len)
+               ? send_req(c, pos)
+               : broken(c);
 }
 
 int sf_p9c_write(SfP9Client *c, const char *path, uint64_t offset,
                  const void *buf, size_t len)
 {
-    bool dir = false;
     int rc = check_path(path);
-    if (rc || (rc = walk(c, path, &dir)))
+    if (rc)
         return rc;
-    if (dir)
-        return clunk(c, -EISDIR);
-    if ((rc = open_work(c, 1)))
-        return clunk(c, rc);
+    // Each piece is walk, open, write and clunk in one round trip; a short
+    // Rwrite (legal) sends the rest as another.
     size_t done = 0;
-    while (done < len) {
+    do {
         size_t chunk = len - done < c->msize - 23 ? len - done
                                                   : c->msize - 23;
-        size_t pos = begin(c, SF_P9_TWRITE);
-        Body b;
-        if (!put32(c, &pos, WORK_FID) || !put64(c, &pos, offset + done) ||
-            !put32(c, &pos, (uint32_t)chunk) ||
-            !put(c, &pos, (const uint8_t *)buf + done, chunk))
-            return clunk(c, -EIO);
-        if ((rc = rpc(c, pos, SF_P9_RWRITE, &b)))
-            return clunk(c, rc);
-        uint32_t n = get32(&b);
-        if (!body_done(&b) || n > chunk)
-            return broken(c);
-        if (!n) // no progress: report it instead of looping
-            return clunk(c, -EIO);
-        done += n; // a short Rwrite is legal: send the rest
-    }
-    return clunk(c, 0);
+        Walk w;
+        if ((rc = walk_begin(c, path, &w)) || (rc = send_open(c, 1)) ||
+            (chunk && (rc = send_write(c, offset + done,
+                                       (const uint8_t *)buf + done, chunk))) ||
+            (rc = send_clunk(c)) || (rc = walk_end(c, &w, chunk ? 3 : 2)))
+            return rc;
+        rc = open_end(c);
+        uint32_t n = 0;
+        if (chunk) {
+            Body b;
+            int wrc = reply(c, SF_P9_RWRITE, &b);
+            if (!wrc) {
+                n = get32(&b);
+                if (!body_done(&b) || n > chunk)
+                    return broken(c);
+                if (!n) // no progress: report it instead of looping
+                    wrc = -EIO;
+            }
+            rc = first(rc, wrc);
+        }
+        if (w.is_dir)
+            rc = -EISDIR; // semfsd refused the open: nothing was written
+        if ((rc = clunk_end(c, rc)))
+            return rc;
+        done += n;
+    } while (done < len);
+    return 0;
 }
 
-static int wstat(SfP9Client *c, const char *name, size_t name_len,
-                 uint64_t length)
+static int send_wstat(SfP9Client *c, const char *name, size_t name_len,
+                      uint64_t length)
 {
     // Blank stat (stat(5)): all ~0 and empty strings mean "do not change".
     size_t pos = begin(c, SF_P9_TWSTAT);
@@ -648,20 +826,33 @@ static int wstat(SfP9Client *c, const char *name, size_t name_len,
               put32(c, &pos, UINT32_MAX) && put64(c, &pos, length) &&
               put_str(c, &pos, name, name_len) && put_str(c, &pos, "", 0) &&
               put_str(c, &pos, "", 0) && put_str(c, &pos, "", 0);
-    return ok ? rpc_empty(c, pos, SF_P9_RWSTAT) : -EIO;
+    return ok ? send_req(c, pos) : broken(c);
+}
+
+// Walk, wstat and clunk in one round trip.
+static int walk_wstat(SfP9Client *c, const char *path, const char *name,
+                      uint64_t length)
+{
+    Walk w;
+    int rc;
+    if ((rc = walk_begin(c, path, &w)) ||
+        (rc = send_wstat(c, name, strlen(name), length)) ||
+        (rc = send_clunk(c)) || (rc = walk_end(c, &w, 2)))
+        return rc;
+    rc = reply_empty(c, SF_P9_RWSTAT);
+    if (length != UINT64_MAX && w.is_dir)
+        rc = -EISDIR; // semfsd does not truncate a directory
+    return clunk_end(c, rc);
 }
 
 int sf_p9c_truncate(SfP9Client *c, const char *path, uint64_t size)
 {
-    bool dir = false;
     int rc = check_path(path);
-    if (rc || (rc = walk(c, path, &dir)))
+    if (rc)
         return rc;
-    if (dir)
-        return clunk(c, -EISDIR);
     if (size == UINT64_MAX) // ~0 means "keep the length" in wstat
-        return clunk(c, -EFBIG);
-    return clunk(c, wstat(c, "", 0, size));
+        return -EFBIG;
+    return walk_wstat(c, path, "", size);
 }
 
 // Splits "/a/b" into parent "/a" (in buf) and name "b".
@@ -684,40 +875,55 @@ int sf_p9c_create(SfP9Client *c, const char *path, bool dir)
 {
     char parent[SF_P9_PATH_MAX];
     const char *name = NULL;
-    bool parent_dir = false;
+    Walk w;
     int rc = split(path, parent, &name);
-    if (rc || (rc = walk(c, parent, &parent_dir)))
+    if (rc || (rc = walk_begin(c, parent, &w)))
         return rc;
-    if (!parent_dir)
-        return clunk(c, -ENOTDIR);
+    // Tcreate turns WORK_FID into the new file; the clunk is the same.
     size_t pos = begin(c, SF_P9_TCREATE);
-    Body b;
     if (!put32(c, &pos, WORK_FID) || !put_str(c, &pos, name, strlen(name)) ||
         !put32(c, &pos, dir ? DMDIR | 0755 : 0644) || !put8(c, &pos, 0))
-        return clunk(c, -EIO);
-    if ((rc = rpc(c, pos, SF_P9_RCREATE, &b)))
-        return clunk(c, rc);
-    (void)take(&b, 17); // qid, iounit; the fid is now the new file
-    return body_done(&b) ? clunk(c, 0) : broken(c);
+        return broken(c);
+    if ((rc = send_req(c, pos)) || (rc = send_clunk(c)) ||
+        (rc = walk_end(c, &w, 2)))
+        return rc;
+    Body b;
+    rc = reply(c, SF_P9_RCREATE, &b);
+    if (!rc) {
+        (void)take(&b, 17); // qid, iounit
+        if (!body_done(&b))
+            return broken(c);
+    }
+    if (!w.is_dir)
+        rc = -ENOTDIR; // semfsd refused a file as the parent
+    return clunk_end(c, rc);
 }
 
 static int remove_node(SfP9Client *c, const char *path, bool want_dir)
 {
-    bool dir = false;
+    Walk w;
     int rc = check_path(path);
-    if (rc || (rc = walk(c, path, &dir)))
+    if (rc || (rc = walk_begin(c, path, &w)))
         return rc;
-    if (dir != want_dir)
-        return clunk(c, want_dir ? -ENOTDIR : -EISDIR);
-    if (dir) {
+    // rmdir lists the folder in the same round trip as the walk; unlink
+    // must see the type before its Tremove, which would take a folder too.
+    if (want_dir &&
+        ((rc = send_open(c, 0)) || (rc = send_read(c, 0, c->msize - 11))))
+        return rc;
+    if ((rc = walk_end(c, &w, want_dir ? 2 : 0)))
+        return rc;
+    if (want_dir) {
         const uint8_t *data = NULL;
         uint32_t got = 0;
-        if ((rc = open_work(c, 0)) ||
-            (rc = read_work(c, 0, c->msize - 11, &data, &got)))
-            return clunk(c, rc);
-        if (got)
-            return clunk(c, -ENOTEMPTY);
+        rc = open_end(c);
+        rc = first(rc, read_end(c, c->msize - 11, &data, &got));
+        if (!rc && w.is_dir && got)
+            rc = -ENOTEMPTY;
     }
+    if (w.is_dir != want_dir)
+        rc = want_dir ? -ENOTDIR : -EISDIR;
+    if (rc)
+        return clunk(c, rc);
     // Tremove clunks the fid whether or not it succeeds.
     size_t pos = begin(c, SF_P9_TREMOVE);
     if (!put32(c, &pos, WORK_FID))
@@ -735,29 +941,35 @@ int sf_p9c_rmdir(SfP9Client *c, const char *path)
     return remove_node(c, path, true);
 }
 
+// 0 when path exists: walk and clunk in one round trip.
+static int probe(SfP9Client *c, const char *path)
+{
+    Walk w;
+    int rc;
+    if ((rc = walk_begin(c, path, &w)) || (rc = send_clunk(c)) ||
+        (rc = walk_end(c, &w, 1)))
+        return rc;
+    return clunk_end(c, 0);
+}
+
 int sf_p9c_rename(SfP9Client *c, const char *from, const char *to,
                   bool noreplace)
 {
     char from_parent[SF_P9_PATH_MAX], to_parent[SF_P9_PATH_MAX];
     const char *from_name = NULL, *to_name = NULL;
-    bool from_dir = false, to_dir = false;
     int rc = split(from, from_parent, &from_name);
     if (rc || (rc = split(to, to_parent, &to_name)))
         return rc == -EEXIST ? -EBUSY : rc;
-    if ((rc = walk(c, from, &from_dir)) || (rc = clunk(c, 0)))
-        return rc;
     // semfsd replaces an existing name in one step: only NOREPLACE needs a
     // look first. Another node could still create the name in between.
     if (noreplace) {
-        rc = walk(c, to, &to_dir);
-        if (!rc)
-            return (rc = clunk(c, 0)) ? rc : -EEXIST;
-        if (rc != -ENOENT)
+        if ((rc = probe(c, from)))
             return rc;
+        rc = probe(c, to);
+        if (rc != -ENOENT)
+            return rc ? rc : -EEXIST;
     }
-    if ((rc = walk(c, from, &from_dir)))
-        return rc;
     // semfsd takes a name starting with '/' as an absolute target.
     const char *name = strcmp(from_parent, to_parent) ? to : to_name;
-    return clunk(c, wstat(c, name, strlen(name), UINT64_MAX));
+    return walk_wstat(c, from, name, UINT64_MAX);
 }

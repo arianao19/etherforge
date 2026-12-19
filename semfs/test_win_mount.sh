@@ -6,6 +6,7 @@
 # semfs_fuse is killed with a file open and mounted again: what was written
 # before the kill is there.
 # Usage: [MOUNT=winfsp|nfs] sh test_win_mount.sh   (BENCH=1 then prints timings)
+# CACHE=SECONDS passes --cache-timeout to semfs_fuse.
 set -eu
 cd "$(dirname "$0")"
 method=${MOUNT:-winfsp}
@@ -45,7 +46,8 @@ mount_it() {
         nfs=1
         return
     fi
-    ./semfs_fuse --socket "$sock" "$(cygpath -w "$mnt")" 2>>"$tmp/fuse.log" &
+    ./semfs_fuse --socket "$sock" ${CACHE:+--cache-timeout "$CACHE"} \
+        "$(cygpath -w "$mnt")" 2>>"$tmp/fuse.log" &
     fuse=$!
     wait_for "mount did not appear" test -d "$mnt"
 }
@@ -151,6 +153,6 @@ mkdir "$mnt/bench" "$tmp/ntfs"
 ./bench_mount "$tmp/ntfs" > "$tmp/b.ntfs"
 ./bench_mount --p9 "$sock" > "$tmp/b.p9"
 echo "one run on one CI runner, noisy; ms:"
-printf '%-34s %10s %10s %10s\n' operation NTFS 9P "$method"
+printf '%-34s %10s %10s %10s\n' operation NTFS 9P "$method${CACHE:+ cache $CACHE}"
 paste "$tmp/b.ntfs" "$tmp/b.p9" "$tmp/b.mount" |
     awk -F '\t' '{ printf "%-34s %10s %10s %10s\n", $1, $2, $4, $6 }'

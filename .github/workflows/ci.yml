@@ -131,6 +131,7 @@ jobs:
         continue-on-error: true
         run: |
           BENCH=1 sh semfs/test_win_mount.sh
+          CACHE=1 BENCH=1 sh semfs/test_win_mount.sh
           MOUNT=nfs BENCH=1 sh semfs/test_win_mount.sh
       - name: system DLLs only
         run: |

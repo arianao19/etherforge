@@ -7,10 +7,11 @@
 #include <stddef.h>
 #include <stdint.h>
 
-// Blocking 9P2000 client for one semfsd socket, one request in flight.
-// Calls take absolute paths, walk from the root fid and clunk their fid
-// before returning, so no fid outlives a call and a reconnect re-walks
-// nothing. Calls return 0 or a negative errno. A broken or malformed
+// Blocking 9P2000 client for one semfsd socket. A call sends its requests
+// (walk, the operation, clunk) together and then reads the replies in order,
+// so most calls take one round trip. Calls take absolute paths, walk from
+// the root fid and clunk their fid before returning, so no fid outlives a
+// call and a reconnect re-walks nothing. Calls return 0 or a negative errno. A broken or malformed
 // exchange drops the connection and fails the call with -EIO; the next call
 // reconnects once (when a socket path is set) or fails with -ENOTCONN. A
 // failed call is never retried: it may have been applied.
@@ -20,6 +21,8 @@ typedef struct {
     int timeout_ms; // bound on one request and its reply
     uint32_t msize;
     uint16_t tag; // next request tag
+    uint16_t sent[4]; // tags awaiting a reply, oldest first
+    int inflight;
     uint8_t tx[SF_P9_MAX_MSG];
     uint8_t rx[SF_P9_MAX_MSG];
 } SfP9Client;

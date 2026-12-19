@@ -4,7 +4,8 @@
 # Not part of `make test`: mounting depends on host setup. Changes no system config.
 # Two semfsd nodes sync over localhost; A and B are each mounted through
 # their 9P socket. A write on A's mount must show up on B's.
-# Usage: sh test_fuse_mount.sh   (PORT_A/PORT_B pick other UDP/TCP ports)
+# Usage: sh test_fuse_mount.sh   (PORT_A/PORT_B pick other UDP/TCP ports;
+# CACHE=SECONDS passes --cache-timeout to semfs_fuse)
 set -eu
 cd "$(dirname "$0")"
 make semfsd semfs_fuse chrono >/dev/null
@@ -36,7 +37,8 @@ node() { # name port peer_port session peer_session
         test "$n" -lt 50 || { cat "$tmp/$1.log" >&2; exit 1; }
         sleep 0.1
     done
-    ./semfs_fuse --socket "$tmp/$1.sock" "$tmp/$1" -f &
+    ./semfs_fuse --socket "$tmp/$1.sock" ${CACHE:+--cache-timeout "$CACHE"} \
+        "$tmp/$1" -f &
     pids="$pids $!"
     mounts="$mounts $tmp/$1"
 }
