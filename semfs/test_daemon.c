@@ -1611,17 +1611,25 @@ static void proxy_run(uint16_t face_a, uint16_t face_b, uint16_t port_a,
             for (unsigned i = 0; !pipe && i < PROXY_PIPES; i++)
                 if (pipes[i].in < 0)
                     pipe = &pipes[i];
-            if (!pipe || out < 0 ||
-                connect(out, (const struct sockaddr *)&address,
-                        sizeof address) != 0) {
+            // Bounded: a blocking connect that the kernel retries for seconds
+            // (seen on OpenBSD) would stop all UDP forwarding meanwhile.
+            int error = out < 0 ? -1 : 0;
+            socklen_t error_len = sizeof error;
+            struct pollfd done = {out, POLLOUT, 0};
+            if (!error)
+                assert(fcntl(out, F_SETFL, fcntl(out, F_GETFL, 0) | O_NONBLOCK) == 0);
+            if (!error && connect(out, (const struct sockaddr *)&address,
+                                  sizeof address) != 0 &&
+                (errno != EINPROGRESS || poll(&done, 1, 100) != 1 ||
+                 getsockopt(out, SOL_SOCKET, SO_ERROR, &error, &error_len) != 0))
+                error = -1;
+            if (!pipe || error) {
                 close(in); // receiver down: the sender retries later
                 if (out >= 0)
                     close(out);
                 continue;
             }
-            assert(fcntl(in, F_SETFL, fcntl(in, F_GETFL, 0) | O_NONBLOCK) == 0 &&
-                   fcntl(out, F_SETFL, fcntl(out, F_GETFL, 0) | O_NONBLOCK) ==
-                       0);
+            assert(fcntl(in, F_SETFL, fcntl(in, F_GETFL, 0) | O_NONBLOCK) == 0);
             *pipe = (ProxyPipe){in, out, PLAN_HELLO, 0, 0, d, now, 0, false};
         }
         for (unsigned i = 0; i < PROXY_PIPES; i++) {
