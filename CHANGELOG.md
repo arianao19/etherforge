@@ -9,6 +9,8 @@ All notable changes are listed here. Dates are UTC. Format: [Keep a Changelog](h
 - Native Windows build (mingw-w64, Windows 10 1803 or later) of `semfsd`, `chrono`, `probe` and every test in `make test`, through a small portability layer (`wirebus/os.h`, `wirebus/os_win.c`). CI builds and tests it on `windows-latest` in C11 and C99. The programs are single `.exe` files that need only Windows system DLLs.
 - semfsd: `--nfs-port PORT` serves NFSv3 (with MOUNT v3 and portmap v2) on `127.0.0.1`, so the NFS client built into macOS, Linux, the BSDs and Windows Pro/Enterprise can mount the tree without a third-party driver. Same index and WAL as 9P; every write is on disk before the reply. Tests: `test_nfs`, `test_nfs_daemon`, and the manual `semfs/test_nfs_mount.sh`.
 - semfs_fuse on Windows through WinFsp's FUSE3 layer (WinFsp installed by the user; the DLL is found through the registry). `semfs/test_win_mount.sh` mounts with it, and with the Windows Client for NFS, in CI on `windows-latest`; `bench_mount` times file operations on a mount, a local folder and 9P.
+- semfs_fuse builds on OpenBSD against base libfuse (FUSE 2.6 API, files created through `mknod`) and on NetBSD against base librefuse. CI runs `make test` (C11 and C99, without `test_daemon`) on OpenBSD 8.0 and NetBSD 11.1 VMs, and `test_fuse_mount.sh` on OpenBSD.
+- `semfs/test_nfs_mount.sh` on OpenBSD and NetBSD: node A serves on port 111 for their portmapper lookup, node B is mounted with `port=`.
 - `semfs/test_crash.sh`: SIGKILL test on a real v9fs or FUSE mount (`MOUNT=v9fs|fuse|winfsp`). `test_powerloss`: power-cut check.
 - `semfsd --compact`: rewrites overwritten writes as 48-byte `NOOP` headers with the same seq and stamp, checks the copy replays to the same index, then renames it into place.
 - `semfs/p9_client.[ch]`: blocking 9P2000 client with a reply timeout and strict reply checks; `test_p9_client` runs it against `semfsd`.
@@ -21,6 +23,7 @@ All notable changes are listed here. Dates are UTC. Format: [Keep a Changelog](h
 
 ### Fixed
 
+- Test scripts on OpenBSD: `test_nfs_mount.sh` used `head -c` and `test_probe.sh` used `unlink(1)`, neither of which OpenBSD has.
 - wirebus: a receiver whose playout fell a whole window behind the sender dropped every new DATA as outside the window and could stay so until the sender went idle (seen once in about 50 UDP-only catch-ups on a Raspberry Pi, 2 min instead of 3 s). Three paced new DATA past the window now move the playout forward; the skipped numbers count as gaps.
 - semfs: replay truncated a record with a damaged length that ended where an older copy of a record started, as if it were a torn tail. It is now refused as corruption, as DESIGN.md says.
 - semfs: a node with no IDENT and a full origin table logged and synced an IDENT, then refused the write. It now refuses before writing anything.
