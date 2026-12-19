@@ -186,8 +186,11 @@ for delay in $(awk -v s="$seed" -v n="$cycles" \
             both=$((both + 1)) ;;
         *)
             test -f "$mnt/$t" || fail "target missing"
-            cmp "$mnt/$t" "$tmp/post/$t" 2>&1 | grep -q "EOF on $mnt/$t" ||
-                fail "target is not a prefix of its new content"
+            c=$(cmp "$mnt/$t" "$tmp/post/$t" 2>&1 || true)
+            case $c in
+            *"EOF on "*"$mnt/$t"*) ;; # newer cmp quotes the name
+            *) fail "target is not a prefix of its new content: $c" ;;
+            esac
             partial=$((partial + 1)) ;;
         esac
     fi
