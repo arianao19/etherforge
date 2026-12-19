@@ -866,25 +866,36 @@ static void test_ahead(void)
 // A 100 Hz kernel rounds poll(1 ms) up to two 10 ms ticks (OpenBSD, NetBSD):
 // the sender sends every slot that came due once per 20 ms and the receiver
 // reads them 3 ms later, eight at once, `spread` apart on a slow host.
+// With `straggle`, the slot that comes due within that time after the tick
+// leaves then, on its own (another wakeup: a SACK, a client), and the
+// receiver's own tick plays what came due before each read.
 // Arrivals one T apart never occur.
 static unsigned ticks(uint64_t from, uint64_t to, uint64_t slot,
-                      uint64_t spread)
+                      uint64_t spread, uint64_t straggle)
 {
     static WbPacket queue[18];
     unsigned played = 0;
     for (uint64_t now = from; now < to; now += 20000) {
-        unsigned n = 0;
-        for (; slot <= now; slot += 2500, n += 1 + (queue[n + 1].len > 0))
-            assert(wb_send(&tx, now, "x", 1, &queue[n], &queue[n + 1]));
-        for (unsigned i = 0; i < n; i++) {
-            uint64_t at = now + 3000 + i * spread; // plays between reads
-            wb_receive(&rx, at, queue[i].bytes, queue[i].len);
-            enum WbResult r;
-            while ((spread || i == n - 1) &&
-                   (r = wb_play(&rx, at, &out)) != WB_WAIT) {
-                assert(r != WB_CLOSED);
-                played += r == WB_PLAY;
+        for (uint64_t at_tick = 0; at_tick <= straggle; at_tick += straggle) {
+            uint64_t sent = now + at_tick;
+            unsigned n = 0;
+            for (; slot <= sent; slot += 2500, n += 1 + (queue[n + 1].len > 0))
+                assert(wb_send(&tx, sent, "x", 1, &queue[n], &queue[n + 1]));
+            for (unsigned i = 0; i < n; i++) {
+                uint64_t at = sent + 3000 + i * spread; // plays between reads
+                enum WbResult r;
+                // The receiver's own tick plays what came due before a read.
+                while (straggle && (r = wb_play(&rx, at, &out)) != WB_WAIT)
+                    played += r == WB_PLAY;
+                wb_receive(&rx, at, queue[i].bytes, queue[i].len);
+                while ((spread || i == n - 1) &&
+                       (r = wb_play(&rx, at, &out)) != WB_WAIT) {
+                    assert(r != WB_CLOSED);
+                    played += r == WB_PLAY;
+                }
             }
+            if (!straggle)
+                break;
         }
     }
     return played;
@@ -900,7 +911,7 @@ static void test_ticks(void)
     WbPacket p, q;
     assert(wb_send(&tx, 0, "x", 1, &p, &q) && wb_receive(&rx, 1000, p.bytes, p.len));
     tx.last = 200;
-    unsigned played = ticks(20000, 2000000, 20000, 0);
+    unsigned played = ticks(20000, 2000000, 20000, 0, 0);
     printf("ticks ahead: played=%u gaps=%u resyncs=%u\n", played,
            (unsigned)rx.gaps, (unsigned)rx.resyncs);
     assert(rx.resyncs == 1);
@@ -909,7 +920,7 @@ static void test_ticks(void)
     // member of each batch is late until the schedule moves.
     assert(wb_init(&tx, &rx, cfg));
     assert(wb_send(&tx, 1000, "x", 1, &p, &q) && wb_receive(&rx, 4000, p.bytes, p.len));
-    played = ticks(20000, 2000000, 3500, 0);
+    played = ticks(20000, 2000000, 3500, 0, 0);
     printf("ticks late: played=%u gaps=%u resyncs=%u\n", played,
            (unsigned)rx.gaps, (unsigned)rx.resyncs);
     assert(rx.resyncs == 1 && rx.gaps <= 8);
@@ -917,10 +928,21 @@ static void test_ticks(void)
     // are still one batch. Counted apart, the tail ended every late run, and
     // a third of each batch stayed late for good (NetBSD CI).
     assert(wb_init(&tx, &rx, cfg));
-    played = ticks(20000, 2000000, 13000, 250);
+    played = ticks(20000, 2000000, 13000, 250, 0);
     printf("ticks late, spread: played=%u gaps=%u resyncs=%u\n", played,
            (unsigned)rx.gaps, (unsigned)rx.resyncs);
     assert(rx.resyncs == 1 && rx.gaps <= 8);
+    // Seven DATA at the tick, the eighth 2.5 ms later and on time. The eight
+    // came faster than they were numbered, so they are one batch. Counted
+    // apart, the eighth ended every late run: no move, and three of eight
+    // late for good (NetBSD CI: UDP catch-up of 2200 records over 20 s). The
+    // move comes with the third batch; up to six heads of each are late.
+    assert(wb_init(&tx, &rx, cfg));
+    assert(wb_send(&tx, 1000, "x", 1, &p, &q) && wb_receive(&rx, 4000, p.bytes, p.len));
+    played = ticks(20000, 2000000, 3500, 0, 2500);
+    printf("ticks late, straggler: played=%u gaps=%u resyncs=%u\n", played,
+           (unsigned)rx.gaps, (unsigned)rx.resyncs);
+    assert(rx.resyncs == 1 && rx.gaps <= 18);
 }
 
 int main(void)

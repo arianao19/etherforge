@@ -335,7 +335,10 @@ static bool invalid(WbRx *rx)
 
 // Arrivals each less than T/2 after the one before are one batch: a queued
 // backlog, or a sender or receiver that a 100 Hz kernel wakes once per 10-20
-// ms tick, which a slow host spreads over more than T/2. A batch counts once. Batches are paced if 0.5T-2T apart per number advanced.
+// ms tick, which a slow host spreads over more than T/2. So is an arrival
+// under T/2 per number after the batch's first: the last slot of a tick that
+// left on the sender's next wakeup, a few ms after the rest. A batch counts
+// once. Batches are paced if 0.5T-2T apart per number advanced.
 static int pace(uint32_t period, uint64_t spacing, uint32_t numbers)
 {
     uint64_t span = (uint64_t)numbers * period;
@@ -560,8 +563,19 @@ bool wb_receive(WbRx *rx, uint64_t now, const void *wire, size_t len)
     if (expired(rx, now) || !header_ok(p, len, rx->cfg.session) ||
         !wb_get32(p + 4) || wb_get32(p + 8))
         return invalid(rx);
-    uint32_t seq = wb_get32(p + 4);
-    rx->batched = now - rx->batch_us < rx->cfg.period_us / 2; // XOR too
+    uint32_t seq = wb_get32(p + 4), period = rx->cfg.period_us;
+    // Parity leaves after its group's last DATA: date it by that number.
+    uint32_t last = seq;
+    if (p[3] == WB_XOR && rx->cfg.group && seq <= UINT32_MAX - rx->cfg.group)
+        last = seq + rx->cfg.group - 1;
+    rx->batched = now - rx->batch_us < period / 2 || // XOR too
+                  (rx->batch_seq && last > rx->batch_seq &&
+                   now - rx->batch_from_us <
+                       (uint64_t)(last - rx->batch_seq) * period / 2);
+    if (!rx->batched) {
+        rx->batch_from_us = now;
+        rx->batch_seq = last;
+    }
     rx->batch_us = now;
     if (p[3] == WB_DATA)
         return data_in(rx, now, seq, p + WB_V2_HEADER, len - WB_V2_HEADER);

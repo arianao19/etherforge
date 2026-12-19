@@ -62,10 +62,10 @@ typedef struct {
     WbHistory variation;
     uint64_t mask, due, last_us, ack_due, sample_us, sampled;
     uint64_t resync_after, late_us, resume_us;
-    uint64_t ahead_us, batch_us;
-    uint32_t late_seq, resyncs, ahead_seq;
+    uint64_t ahead_us, batch_us, batch_from_us;
+    uint32_t late_seq, resyncs, ahead_seq, batch_seq;
     unsigned late_run, ahead_run;
-    bool batched; // this arrival under T/2 after the one before
+    bool batched; // this arrival in the batch of the one before
     uint32_t next, highest, target_us, scheduled_us, sample_seq;
     unsigned pending;
     uint32_t duplicates, late, invalid, outside, recovered, gaps;
