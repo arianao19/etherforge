@@ -333,22 +333,36 @@ static bool invalid(WbRx *rx)
     return false;
 }
 
+// Arrivals less than T/2 apart are one batch: a queued backlog, or a sender
+// or receiver that a 100 Hz kernel wakes once per 10-20 ms tick. A batch
+// counts once. Batches are paced if 0.5T-2T apart per number advanced.
+static int pace(uint32_t period, uint64_t spacing, uint32_t numbers)
+{
+    uint64_t span = (uint64_t)numbers * period;
+    if (spacing < period / 2)
+        return 0;
+    return spacing >= span / 2 && spacing <= 2 * span ? 1 : -1;
+}
+
 static void track_late(WbRx *rx, uint64_t now, uint32_t seq)
 {
     uint32_t period = rx->cfg.period_us;
-    uint64_t spacing = now - rx->late_us;
-    // A queued batch arriving all at once is not a new baseline.
-    bool paced = spacing >= period / 2 && spacing <= 2 * period;
-    rx->late_run = paced && seq == rx->late_seq + 1 ? rx->late_run + 1 : 1;
+    int paced = pace(period, now - rx->late_us, seq - rx->late_seq);
+    if (!paced && rx->late_run)
+        return;
+    rx->late_run = paced > 0 ? rx->late_run + 1 : 1;
     rx->late_seq = seq;
     rx->late_us = now;
-    if (rx->late_run < 3 || now < rx->resync_after || seq > rx->next)
+    if (rx->late_run < 3 || now < rx->resync_after)
         return;
     // If the overdue head is still pending, report its gap before shifting time.
+    // Past the head, numbers before seq keep their order and play at once.
     if (seq == rx->next)
         rx->resume_us = now + period + rx->target_us;
-    else
+    else if (seq < rx->next)
         rx->due = now + (uint64_t)(rx->next - seq) * period + rx->target_us;
+    else
+        rx->due = now - (uint64_t)(seq - rx->next) * period + rx->target_us;
     rx->scheduled_us = rx->target_us;
     rx->resync_after = now + 250000;
     rx->late_run = 0;
@@ -362,9 +376,10 @@ static void track_late(WbRx *rx, uint64_t now, uint32_t seq)
 static bool track_ahead(WbRx *rx, uint64_t now, uint32_t seq)
 {
     uint32_t period = rx->cfg.period_us;
-    uint64_t spacing = now - rx->ahead_us;
-    bool paced = spacing >= period / 2 && spacing <= 2 * period;
-    rx->ahead_run = paced && seq == rx->ahead_seq + 1 ? rx->ahead_run + 1 : 1;
+    int paced = pace(period, now - rx->ahead_us, seq - rx->ahead_seq);
+    if (!paced && rx->ahead_run)
+        return false;
+    rx->ahead_run = paced > 0 ? rx->ahead_run + 1 : 1;
     rx->ahead_seq = seq;
     rx->ahead_us = now;
     if (rx->ahead_run < 3)
@@ -402,7 +417,8 @@ static bool in_window(WbRx *rx, uint32_t seq, uint64_t now, bool original)
         rx->late++;
         return false;
     }
-    if (fresh)
+    // On time in the batch that brought late DATA does not end their run.
+    if (fresh && now - rx->late_us >= rx->cfg.period_us / 2)
         rx->late_run = 0;
     return true;
 }

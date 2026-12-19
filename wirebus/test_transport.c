@@ -561,11 +561,11 @@ static void test_reorder(void)
         ;
     head = rx.variation.head;
     assert(!wb_receive(&rx, clock_us, c.bytes, c.len));
-    assert(!wb_receive(&rx, clock_us, d.bytes, d.len));
+    assert(!wb_receive(&rx, clock_us + 2500, d.bytes, d.len));
     assert(rx.variation.head == (head + 2) % WB_HISTORY);
-    assert(!wb_receive(&rx, clock_us, c.bytes, c.len));
+    assert(!wb_receive(&rx, clock_us + 2500, c.bytes, c.len));
     assert(rx.variation.head == (head + 2) % WB_HISTORY);
-    assert(rx.late_seq == wb_get32(d.bytes + 4));
+    assert(rx.late_seq == wb_get32(d.bytes + 4) && rx.late_run == 2);
 }
 
 static void test_config(void)
@@ -863,12 +863,60 @@ static void test_ahead(void)
     assert(rx.outside == 3 && rx.resyncs == 1 && played >= 35);
 }
 
+// A 100 Hz kernel rounds poll(1 ms) up to two 10 ms ticks (OpenBSD, NetBSD):
+// the sender sends every slot that came due once per 20 ms and the receiver
+// reads them 3 ms later, eight at once. Arrivals one T apart never occur.
+static unsigned ticks(uint64_t from, uint64_t to, uint64_t slot)
+{
+    static WbPacket queue[18];
+    unsigned played = 0;
+    for (uint64_t now = from; now < to; now += 20000) {
+        unsigned n = 0;
+        for (; slot <= now; slot += 2500, n += 1 + (queue[n + 1].len > 0))
+            assert(wb_send(&tx, now, "x", 1, &queue[n], &queue[n + 1]));
+        for (unsigned i = 0; i < n; i++)
+            wb_receive(&rx, now + 3000, queue[i].bytes, queue[i].len);
+        enum WbResult r;
+        while ((r = wb_play(&rx, now + 3000, &out)) != WB_WAIT) {
+            assert(r != WB_CLOSED);
+            played += r == WB_PLAY;
+        }
+    }
+    return played;
+}
+
+// The receiver fell a window behind (it started on a backlog). Batches are
+// paced per number, so it skips to them once instead of dropping all and
+// closing after 1 s.
+static void test_ticks(void)
+{
+    WbConfig cfg = {1, 2500, 150000, 4, false, false};
+    assert(wb_init(&tx, &rx, cfg));
+    WbPacket p, q;
+    assert(wb_send(&tx, 0, "x", 1, &p, &q) && wb_receive(&rx, 1000, p.bytes, p.len));
+    tx.last = 200;
+    unsigned played = ticks(20000, 2000000, 20000);
+    printf("ticks ahead: played=%u gaps=%u resyncs=%u\n", played,
+           (unsigned)rx.gaps, (unsigned)rx.resyncs);
+    assert(rx.resyncs == 1);
+    // The first DATA left at once, mid-tick; every later batch waited for a
+    // tick, up to 17.5 ms more than the LAN jitter cap covers. The first
+    // member of each batch is late until the schedule moves.
+    assert(wb_init(&tx, &rx, cfg));
+    assert(wb_send(&tx, 1000, "x", 1, &p, &q) && wb_receive(&rx, 4000, p.bytes, p.len));
+    played = ticks(20000, 2000000, 3500);
+    printf("ticks late: played=%u gaps=%u resyncs=%u\n", played,
+           (unsigned)rx.gaps, (unsigned)rx.resyncs);
+    assert(rx.resyncs == 1 && rx.gaps <= 8);
+}
+
 int main(void)
 {
     test_retry_reserve();
     test_jitter_cap();
     test_resync();
     test_ahead();
+    test_ticks();
     test_exhausted();
     test_config();
     test_overdue_head();
