@@ -567,7 +567,7 @@ def main():
                 next_conflict = time.monotonic() + conflict_duration
             if now >= next_restart:
                 restart_one()
-                next_restart = time.monotonic() + rng.uniform(75, 120)
+                next_restart = time.monotonic() + rng.uniform(75, 105)
             node = rng.choice(nodes)
             name = "u%06d" % unique_next
             unique_next += 1
