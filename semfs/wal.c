@@ -136,11 +136,13 @@ static bool head_parse(const uint8_t *h, Head *out)
     bool data = op == SF_WAL_PUT || op == SF_WAL_DELETE ||
                 (op == SF_WAL_RETIRE && !v3);
     bool meta = version == 2 && op >= SF_WAL_NOOP && op <= SF_WAL_HORIZON;
+    bool v3noop = version == 3 && op == SF_WAL_NOOP;
     if (memcmp(h, magic, sizeof magic) || get16(h + 6) ||
-        (!data && !meta) || (v3 && op != SF_WAL_PUT && op != SF_WAL_DELETE) ||
+        (!data && !meta && !v3noop) ||
+        (v3 && op != SF_WAL_PUT && op != SF_WAL_DELETE && !v3noop) ||
         key_len > SF_WAL_KEY_MAX || value_len > SF_WAL_VALUE_MAX ||
         ((op == SF_WAL_PUT || op == SF_WAL_DELETE) && !key_len) ||
-        (meta && (key_len || value_len)) ||
+        ((meta || v3noop) && (key_len || value_len)) ||
         (op == SF_WAL_RETIRE && (version != 2 || key_len || value_len != 12)) ||
         (op == SF_WAL_DELETE && (v3 ? (value_len != 0 && value_len != 20)
                                     : value_len != 0)) ||
@@ -761,9 +763,12 @@ bool sf_wal_compact_to(SfWal *wal, const char *path, SfWalKeep keep,
             break;
         SfStamp stamp;
         sf_wal_record_stamp(record, &stamp);
-        if (record[4] == 2 && (op == SF_WAL_PUT || op == SF_WAL_DELETE) &&
-            !keep(ctx, op, &stamp, key, key_len)) {
+        unsigned version = record[4];
+        if ((version == 2 || version == 3) &&
+            (op == SF_WAL_PUT || op == SF_WAL_DELETE) &&
+            !keep(ctx, version, record, len, op, &stamp, key, key_len)) {
             memcpy(noop, record, SF_WAL_HEADER_V2);
+            noop[4] = (uint8_t)version;
             noop[5] = SF_WAL_NOOP;
             put32(noop + 16, 0);
             put32(noop + 20, 0);

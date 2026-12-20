@@ -53,6 +53,9 @@ test_converge: test_converge.c index.c wal.c index.h wal.h $(WB_DIR)/os_win.c $(
 test_model: test_model.c index.c wal.c index.h wal.h $(WB_DIR)/os_win.c $(WB_DIR)/os.h
 	$(CC) $(CFLAGS) -o $@ test_model.c index.c wal.c $(WB_DIR)/os_win.c $(LDLIBS)
 
+test_reclaim: test_reclaim.c semfsd index.c wal.c index.h wal.h $(WB_DIR)/os_win.c $(WB_DIR)/os.h
+	$(CC) $(CFLAGS) -o $@ test_reclaim.c index.c wal.c $(WB_DIR)/os_win.c $(LDLIBS)
+
 test_file: test_file.c index.c wal.c index.h wal.h $(WB_DIR)/os_win.c $(WB_DIR)/os.h
 	$(CC) $(CFLAGS) -o $@ test_file.c index.c wal.c $(WB_DIR)/os_win.c $(LDLIBS)
 
@@ -96,13 +99,14 @@ semfs_fuse: semfs_fuse.c p9_client.c p9_client.h p9.h
 	fi
 
 .PHONY: test stress benchmark
-test: test_auth test_wal test_index test_gc test_converge test_model test_file test_p9 test_p9_server test_sync test_daemon test_nfs test_nfs_daemon test_p9_client test_fuzz chrono
+test: test_auth test_wal test_index test_gc test_converge test_model test_reclaim test_file test_p9 test_p9_server test_sync test_daemon test_nfs test_nfs_daemon test_p9_client test_fuzz chrono
 	./test_auth
 	./test_wal
 	./test_index
 	./test_gc
 	./test_converge
 	./test_model
+	./test_reclaim
 	./test_file
 	./test_p9
 	./test_p9_server
@@ -123,6 +127,6 @@ benchmark: bench
 
 .PHONY: clean
 clean:
-	rm -f test_auth test_wal test_index test_p9 test_p9_server test_sync test_daemon test_p9_client test_gc test_converge test_model test_file test_nfs test_nfs_daemon test_fuzz test_powerloss bench bench_large bench_mount semfsd semfs_fuse
+	rm -f test_auth test_wal test_index test_reclaim test_p9 test_p9_server test_sync test_daemon test_p9_client test_gc test_converge test_model test_file test_nfs test_nfs_daemon test_fuzz test_powerloss bench bench_large bench_mount semfsd semfs_fuse
 	rm -f *.exe
 	rm -rf *.dSYM

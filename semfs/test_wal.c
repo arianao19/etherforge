@@ -761,10 +761,14 @@ static void test_sync_dir(void)
 #endif
 }
 
-static bool keep_all(void *ctx, unsigned op, const SfStamp *stamp,
+static bool keep_all(void *ctx, unsigned version, const uint8_t *record,
+                     size_t record_len, unsigned op, const SfStamp *stamp,
                      const uint8_t *key, size_t key_len)
 {
     (void)ctx;
+    (void)version;
+    (void)record;
+    (void)record_len;
     (void)op;
     (void)stamp;
     (void)key;

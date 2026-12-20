@@ -134,6 +134,9 @@ bool sf_index_load(SfIndex *index, SfWal *wal);
 // then puts it in place. False with the old log untouched, except when the
 // rename could not be made durable: then wal refuses further appends.
 bool sf_index_compact(SfIndex *index, SfWal *wal, const char *path);
+// Compacts at a verified cut: dead commits and unreachable chunk records
+// become NOOPs; reachable chunks and all heads stay. Same checks as compact.
+bool sf_index_reclaim(SfIndex *index, SfWal *wal, const char *path);
 bool sf_index_can_apply(const SfIndex *index, unsigned op, const uint8_t *key,
                         size_t key_len, size_t value_len);
 bool sf_index_commit(SfIndex *index, SfWal *wal, unsigned op,

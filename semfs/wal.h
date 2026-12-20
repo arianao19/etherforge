@@ -97,7 +97,9 @@ bool sf_wal_truncate(SfWal *wal, uint64_t seq);
 // DELETE that keep() refuses becomes a NOOP with the same seq and stamp, so
 // seqs and dots stay gap-free for peers; everything else is copied as is.
 // The copy is fsynced and returned open in out.
-typedef bool (*SfWalKeep)(void *ctx, unsigned op, const SfStamp *stamp,
+typedef bool (*SfWalKeep)(void *ctx, unsigned version,
+                          const uint8_t *record, size_t record_len,
+                          unsigned op, const SfStamp *stamp,
                           const uint8_t *key, size_t key_len);
 bool sf_wal_compact_to(SfWal *wal, const char *path, SfWalKeep keep,
                        void *ctx, SfWal *out);

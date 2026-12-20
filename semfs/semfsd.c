@@ -61,6 +61,8 @@ typedef struct {
     int nfs_port;      // 0: no NFS listener
     bool members;      // admin: list writers and exit
     bool compact;      // admin: drop data of overwritten writes
+    bool reclaim;      // admin: compact at a verified cut, drop unreachable chunks
+    uint8_t cut[32];   // admin: digest printed by --members
     bool conflicts;    // admin: list derived conflict heads
     uint32_t retire;   // admin: retire this writer and exit
     uint64_t index_mem; // index heap cap in bytes; 0: default
@@ -343,6 +345,7 @@ static bool parse_options(int argc, char **argv, Options *options)
                  "       semfsd --wal PATH --members\n"
                  "       semfsd --wal PATH --retire ORIGIN   (daemon stopped)\n"
                  "       semfsd --wal PATH --compact         (daemon stopped)\n"
+                 "       semfsd --wal PATH --reclaim CUT     (daemon stopped)\n"
                  "       semfsd --wal PATH --conflicts       (daemon stopped)\n"
                  "       [--index-mem BYTES]  index heap cap (default: 25% RAM, "
 "min 64 MiB, max 1 GiB on 32-bit)");
@@ -357,6 +360,21 @@ static bool parse_options(int argc, char **argv, Options *options)
             options->members = true;
         } else if (!strcmp(argv[i], "--compact")) {
             options->compact = true;
+        } else if (!strcmp(argv[i], "--reclaim")) {
+            if (!option_value(argc, argv, &i, &value) ||
+                strlen(value) != 64)
+                return false;
+            for (unsigned j = 0; j < 32; j++) {
+                char hi = value[j * 2], lo = value[j * 2 + 1];
+                int a = hi >= '0' && hi <= '9' ? hi - '0'
+                        : hi >= 'a' && hi <= 'f' ? hi - 'a' + 10 : -1;
+                int b = lo >= '0' && lo <= '9' ? lo - '0'
+                        : lo >= 'a' && lo <= 'f' ? lo - 'a' + 10 : -1;
+                if (a < 0 || b < 0)
+                    return false;
+                options->cut[j] = (uint8_t)(a << 4 | b);
+            }
+            options->reclaim = true;
         } else if (!strcmp(argv[i], "--conflicts")) {
             options->conflicts = true;
         } else if (!strcmp(argv[i], "--index-mem")) {
@@ -406,12 +424,12 @@ static bool parse_options(int argc, char **argv, Options *options)
         }
     }
     if (options->members || options->retire || options->compact ||
-        options->conflicts)
+        options->reclaim || options->conflicts)
         return options->wal_path && !options->socket_path &&
                !options->nfs_port && !options->sync_port &&
                !options->peer_count &&
                options->members + !!options->retire + options->compact +
-                       options->conflicts == 1;
+                       options->reclaim + options->conflicts == 1;
     if (!options->wal_path || !options->socket_path)
         return false;
     if (!options->sync_port)
@@ -2084,6 +2102,49 @@ static void run_daemon(Daemon *daemon)
     }
 }
 
+typedef struct {
+    uint32_t origin;
+    uint64_t vv;
+} CutEntry;
+
+static int cut_entry_cmp(const void *a, const void *b)
+{
+    uint32_t x = ((const CutEntry *)a)->origin;
+    uint32_t y = ((const CutEntry *)b)->origin;
+    return x < y ? -1 : x > y;
+}
+
+static void cut_digest(const SfIndex *index, uint8_t out[32])
+{
+    CutEntry sorted[SF_INDEX_ORIGINS_MAX];
+    for (uint32_t i = 0; i < index->origin_count; i++) {
+        sorted[i].origin = index->origins[i];
+        sorted[i].vv = index->vv[i];
+    }
+    qsort(sorted, index->origin_count, sizeof sorted[0], cut_entry_cmp);
+    SfSha256 sha;
+    sf_sha256_init(&sha);
+    uint8_t buf[12];
+    for (uint32_t i = 0; i < index->origin_count; i++) {
+        for (unsigned b = 0; b < 4; b++)
+            buf[b] = (uint8_t)(sorted[i].origin >> (24 - 8 * b));
+        for (unsigned b = 0; b < 8; b++)
+            buf[4 + b] = (uint8_t)(sorted[i].vv >> (56 - 8 * b));
+        sf_sha256_update(&sha, buf, sizeof buf);
+    }
+    sf_sha256_final(&sha, out);
+}
+
+static void print_cut(const SfIndex *index)
+{
+    uint8_t digest[32];
+    cut_digest(index, digest);
+    fputs("cut ", stdout);
+    for (unsigned i = 0; i < sizeof digest; i++)
+        printf("%02x", digest[i]);
+    putchar('\n');
+}
+
 static void print_conflict(void *ctx, const char *derived, const char *path,
                            bool hidden, uint32_t origin, uint64_t oseq,
                            uint64_t mtime)
@@ -2113,7 +2174,24 @@ static int admin(const Options *options)
         return 1;
     }
     int status = 0;
-    if (options->compact) {
+    if (options->reclaim) {
+        uint8_t digest[32];
+        cut_digest(index, digest);
+        struct stat st;
+        off_t before = fstat(wal->fd, &st) == 0 ? st.st_size : -1;
+        if (memcmp(digest, options->cut, sizeof digest) != 0) {
+            fprintf(stderr, "semfsd: cut does not match %s\n",
+                    options->wal_path);
+            status = 1;
+        } else if (sf_index_reclaim(index, wal, options->wal_path) &&
+                   fstat(wal->fd, &st) == 0) {
+            printf("reclaimed %s: %lld -> %lld bytes\n", options->wal_path,
+                   (long long)before, (long long)st.st_size);
+        } else {
+            fprintf(stderr, "semfsd: cannot reclaim %s\n", options->wal_path);
+            status = 1;
+        }
+    } else if (options->compact) {
         struct stat st;
         off_t before = fstat(wal->fd, &st) == 0 ? st.st_size : -1;
         if (sf_index_compact(index, wal, options->wal_path) &&
@@ -2151,6 +2229,7 @@ static int admin(const Options *options)
                 printf(" (cut at %" PRIu64 ")", last);
             putchar('\n');
         }
+        print_cut(index);
     }
     return sf_wal_close(wal) ? status : 1;
 }
@@ -2166,7 +2245,7 @@ int main(int argc, char **argv)
         return 2;
     }
     if (options.members || options.retire || options.compact ||
-        options.conflicts)
+        options.reclaim || options.conflicts)
         return admin(&options);
     // Before the socket exists: a SIGTERM right after a client could connect
     // killed the process outright (no fsync, socket left behind).

@@ -233,6 +233,13 @@ The WAL keeps a record for every write. To drop the data of overwritten writes (
 
 Run it on a node that has caught up (that origin's `writes` count matches on all nodes). Also drop the old node's `--sync-peer` from nodes that linked to it directly; a silent link also holds back GC.
 
+To drop dead v3 commits and chunks no current head reaches, stop semfsd on every node, compare the `cut` digest printed by `--members` on each, and run `--reclaim CUT` with the same digest on every node before restarting:
+
+```sh
+./semfsd --wal b.wal --members            # last line: cut <digest>
+./semfsd --wal b.wal --reclaim <digest>   # refuses if the digest does not match
+```
+
 | Option | Description |
 |---|---|
 | `--wal PATH` | WAL file (created if missing). Only one process may hold it |
@@ -333,7 +340,7 @@ sh mesh.sh 30 42                                           # 3-node test (needs 
 
 | Area | Limit | Reason / workaround |
 |---|---|---|
-| Capacity | The index keeps WAL record offsets on the heap, capped by `--index-mem` (default 25% of physical RAM, at least 64 MiB, at most 1 GiB on 32-bit). Past the cap writes are rejected before reaching the WAL, and a log needing more than the cap fails to open | Heap growth by doubling, bounded by the cap, see [Capacity](#capacity). File size is still limited to `SF_INLINE_MAX` (65,498 B) in this release |
+| Capacity | The index keeps WAL record offsets on the heap, capped by `--index-mem` (default 25% of physical RAM, at least 64 MiB, at most 1 GiB on 32-bit). Past the cap writes are rejected before reaching the WAL, and a log needing more than the cap fails to open | Heap growth by doubling, bounded by the cap, see [Capacity](#capacity) |
 | Large files in sync | A record is sent whole. If one fragment is lost, the whole record is resent | With a large `SF_WAL_VALUE_MAX` on a lossy network, sync slows down (data stays correct) |
 | N-node sync | Max. 8 direct peers and 32 origins (writer nodes) over the WAL's lifetime. Records from a 33rd origin are rejected before reaching the WAL (the WAL still replays); retired origins keep their slot | Fixed arena limit; raise `SF_SYNC_PEERS_MAX`/`SF_INDEX_ORIGINS_MAX` through `CPPFLAGS` |
 | Sync throughput | Live records: about 400 KB/s per link (one 1020-byte payload per 2.5 ms slot). A peer more than 1000 records behind gets the backlog over one TCP stream (86 MB/s on localhost). "Behind" is the sender's position on that link, which starts over at every restart, so a restarted node with more than 1000 records streams its log to each peer once and the peers drop the duplicates; one catch-up stream in each direction per daemon, other peers wait their turn | `wirebus` is paced for latency. Without `--sync-key`, or with the TCP port blocked, catch-up stays on `wirebus`: same result, slower |
@@ -341,7 +348,7 @@ sh mesh.sh 30 42                                           # 3-node test (needs 
 | Nodes gone for good | Hold back tombstone GC until the operator runs `semfsd --retire` (see [semfsd](#semfsd-filesystem--sync)). Retire is safe only if the node is really dead and all its writes have spread | Same as Cassandra's `removenode`. A node that turns out to be alive becomes read-only; it rejoins with a new WAL |
 | Conflicts | Concurrent committed versions of a file are never dropped: they stay as heads; the highest stamp shows under the path and the others under `.sync-conflict-YYYYMMDD-HHMMSS-origin.ext` names (identical on every node). A real path of the same name hides a derived one; `semfsd --conflicts` lists it. Legacy v2 records still resolve among themselves by last-writer-wins | File contents are not merged at the byte level |
 | File size | Files up to `SF_FILE_MAX` (64 TiB) are stored as immutable 64 KiB chunks in a 1-3 level tree; the commit holds inline bytes up to 65,498 B or tree ids. A 1-byte change writes one chunk, at most two pages and the commit | Writes past `SF_FILE_MAX` are refused (`EFBIG`/error) |
-| Retained chunks | Online, every chunk record stays in the log, even when replaced or orphaned by a crashed session; there is no online reclaim | The log grows with every changed chunk until the offline reclaim step; a 1-byte change costs about 78 KB for good |
+| Retained chunks | Online, every chunk record stays in the log, even when replaced or orphaned by a crashed session. Dead v3 commits are compacted to NOOP only at or below the GC horizon. Offline, `semfsd --reclaim CUT` drops dead commits and chunks unreachable from a head once all nodes print the same `cut` digest from `--members` | The log grows with every changed chunk until an operator stops all nodes and runs the reclaim at a common cut; online it never deletes chunk data |
 | Sessions | At most 64 open sessions per node (one per path; opening one more commits the least recently used); a session idle for 30 s commits, and a clean shutdown commits all. A crash loses writes staged in a session that had not committed | Protocol commit points above. A client that closes its connection without clunking or fsyncing waits for the idle timeout or shutdown |
 | Concurrent writes in a session | Two local writers of one path share its session (last staged write wins per byte); another node's commit is not merged, only overwritten or overwriting at commit | One session per path per node |
 | Concurrent rename | Rename is write new name + delete old name. Two nodes renaming the same file at once can produce two copies | No data is lost (Kleppmann et al. 2022 discuss an atomic move operation) |

@@ -1594,26 +1594,146 @@ bool sf_index_apply(void *ctx, unsigned op, uint64_t seq, unsigned version,
     return true;
 }
 
-// A write still shows if its key's slot (tombstones included) holds its
-// stamp. Deletes at the GC watermark stay: replay must drop them again to
-// rebuild the watermark that stops older writes from coming back.
-static bool still_shows(void *ctx, unsigned op, const SfStamp *stamp,
-                        const uint8_t *key, size_t key_len)
+typedef struct {
+    SfIndex *index;
+    bool reclaim;
+    uint8_t *reach[SF_INDEX_ORIGINS_MAX];
+} CompactCtx;
+
+static bool head_has_stamp(const SfIndexSlot *slot, const SfStamp *stamp,
+                           unsigned kind)
 {
-    SfIndex *index = ctx;
-    const SfIndexSlot *slot = find_slot(index, key, key_len);
-    if (op == SF_WAL_DELETE && stamp->lamport == index->gc_watermark)
-        return true;
     if (!slot)
         return false;
     for (uint32_t i = 0; i < slot->head_count; i++) {
         const SfHead *h = &slot->heads[i];
-        if (h->kind == 2 && h->stamp.origin == stamp->origin &&
+        if (h->kind == kind && h->stamp.origin == stamp->origin &&
             h->stamp.oseq == stamp->oseq &&
             h->stamp.lamport == stamp->lamport)
             return true;
     }
     return false;
+}
+
+static bool mark_dot(CompactCtx *c, SfId id)
+{
+    if (id_hole(id))
+        return true;
+    SfIndex *index = c->index;
+    int oi = origin_slot(index, id.origin);
+    if (oi < 0 || !id.oseq || id.oseq > index->vv[oi] ||
+        id.oseq > index->dot_cap[oi] || !c->reach[oi])
+        return false;
+    c->reach[oi][id.oseq - 1] = 1;
+    return true;
+}
+
+static bool mark_page(CompactCtx *c, SfId id, unsigned level)
+{
+    if (id_hole(id))
+        return true;
+    SfId ids[SF_PAGE_IDS];
+    if (!mark_dot(c, id) || !read_page_ids(c->index, id, ids))
+        return false;
+    if (level == 1) {
+        for (uint32_t j = 0; j < SF_PAGE_IDS; j++)
+            if (!mark_dot(c, ids[j]))
+                return false;
+        return true;
+    }
+    for (uint32_t j = 0; j < SF_PAGE_IDS; j++)
+        if (!mark_page(c, ids[j], level - 1))
+            return false;
+    return true;
+}
+
+static bool mark_tree(CompactCtx *c, const SfVersion *ver)
+{
+    if (ver->depth == 0)
+        return true;
+    uint64_t top_count = ver->payload_len / 12;
+    for (uint64_t i = 0; i < top_count; i++) {
+        SfId id = id_decode(ver->payload + i * 12);
+        if (id_hole(id))
+            continue;
+        if (ver->depth == 1 ? !mark_dot(c, id)
+                            : !mark_page(c, id, ver->depth - 1))
+            return false;
+    }
+    return true;
+}
+
+static bool prepare_reachable(CompactCtx *c)
+{
+    SfIndex *index = c->index;
+    if (!ensure_read_buf(index))
+        return false;
+    for (uint32_t i = 0; i < index->origin_count; i++) {
+        if (!index->dot_cap[i])
+            continue;
+        c->reach[i] = calloc(index->dot_cap[i], 1);
+        if (!c->reach[i])
+            return false;
+    }
+    for (uint32_t i = 0; i < index->entry_count; i++) {
+        SfIndexSlot *slot = &index->slots[i];
+        for (uint32_t h = 0; h < slot->head_count; h++) {
+            SfHead *head = &slot->heads[h];
+            if (!head->live || head->kind != 3)
+                continue;
+            const uint8_t *value = NULL;
+            size_t value_len = 0;
+            if (!read_head_record(index, slot, head, index->read_buf,
+                                  SF_WAL_RECORD_MAX, &value, &value_len))
+                return false;
+            SfVersion ver;
+            if (!decode_version(value, value_len, &ver) ||
+                !mark_tree(c, &ver))
+                return false;
+        }
+    }
+    return true;
+}
+
+static void free_reachable(CompactCtx *c)
+{
+    for (uint32_t i = 0; i < SF_INDEX_ORIGINS_MAX; i++) {
+        free(c->reach[i]);
+        c->reach[i] = NULL;
+    }
+}
+
+// A write still shows if its key's slot holds its stamp. Legacy deletes at
+// the GC watermark stay so replay rebuilds it. A dead v3 commit stays until
+// its stamp is at or below the horizon, unless reclaiming at a cut (then
+// every node has it and it always goes). Chunk records are kept unless a
+// reclaim proves the cut cannot reach them.
+static bool compact_keep(void *ctx, unsigned version, const uint8_t *record,
+                         size_t record_len, unsigned op, const SfStamp *stamp,
+                         const uint8_t *key, size_t key_len)
+{
+    (void)record, (void)record_len;
+    CompactCtx *c = ctx;
+    SfIndex *index = c->index;
+    if (op == SF_WAL_DELETE && stamp->lamport == index->gc_watermark)
+        return true;
+    if (version == 3) {
+        if (op == SF_WAL_PUT && key_len == 1 && key[0] == 'c') {
+            if (!c->reclaim)
+                return true;
+            int oi = origin_slot(index, stamp->origin);
+            return oi >= 0 && stamp->oseq && stamp->oseq <= index->vv[oi] &&
+                   stamp->oseq <= index->dot_cap[oi] && c->reach[oi] &&
+                   c->reach[oi][stamp->oseq - 1];
+        }
+        const SfIndexSlot *slot = find_slot(index, key, key_len);
+        if (head_has_stamp(slot, stamp, 3))
+            return true;
+        if (c->reclaim)
+            return false;
+        return stamp->lamport > index->gc_horizon;
+    }
+    return head_has_stamp(find_slot(index, key, key_len), stamp, 2);
 }
 
 // Slots GC must keep. When droppable tombstones go depends on when the
@@ -1688,15 +1808,23 @@ static bool same_index(const SfIndex *a, const SfIndex *b)
     return true;
 }
 
-bool sf_index_compact(SfIndex *index, SfWal *wal, const char *path)
+static bool compact_impl(SfIndex *index, SfWal *wal, const char *path,
+                         bool reclaim)
 {
     static SfWal copy;
     static SfIndex check;
+    CompactCtx ctx;
+    memset(&ctx, 0, sizeof ctx);
+    ctx.index = index;
+    ctx.reclaim = reclaim;
     char tmp[4096];
     int n = path ? snprintf(tmp, sizeof tmp, "%s.compact", path) : -1;
-    if (!index || !wal || n < 0 || (size_t)n >= sizeof tmp ||
-        (unlink(tmp) < 0 && errno != ENOENT) ||
-        !sf_wal_compact_to(wal, tmp, still_shows, index, &copy))
+    bool ok = index && wal && n >= 0 && (size_t)n < sizeof tmp &&
+              (unlink(tmp) < 0 && errno == ENOENT) &&
+              (!reclaim || prepare_reachable(&ctx)) &&
+              sf_wal_compact_to(wal, tmp, compact_keep, &ctx, &copy);
+    free_reachable(&ctx);
+    if (!ok)
         return false;
     sf_index_init_mem(&check, index->mem_cap);
     if (!sf_index_load(&check, &copy) || !same_index(index, &check) ||
@@ -1713,6 +1841,16 @@ bool sf_index_compact(SfIndex *index, SfWal *wal, const char *path)
     index->wal = wal;
     memset(&check, 0, sizeof check);
     return true;
+}
+
+bool sf_index_compact(SfIndex *index, SfWal *wal, const char *path)
+{
+    return compact_impl(index, wal, path, false);
+}
+
+bool sf_index_reclaim(SfIndex *index, SfWal *wal, const char *path)
+{
+    return compact_impl(index, wal, path, true);
 }
 
 bool sf_index_load(SfIndex *index, SfWal *wal)
@@ -1895,6 +2033,14 @@ enum SfIndexRemote sf_index_commit_remote(SfIndex *index, SfWal *wal,
         stamp.lamport == UINT64_MAX)
         return SF_INDEX_REMOTE_REJECTED;
     if (version == 3) {
+        if (op == SF_WAL_NOOP) {
+            if (key_len || value_len ||
+                !log_horizon(index, wal, 0) ||
+                !append_apply_version(index, wal, 3, &stamp, op, NULL, 0,
+                                      NULL, 0, NULL))
+                return SF_INDEX_REMOTE_REJECTED;
+            return SF_INDEX_REMOTE_APPLIED;
+        }
         if ((op != SF_WAL_PUT && op != SF_WAL_DELETE) || !key_len)
             return SF_INDEX_REMOTE_REJECTED;
         if (op == SF_WAL_PUT && key_len == 1 && key[0] == 'c') {

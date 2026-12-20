@@ -1309,10 +1309,12 @@ static bool del_v2(SfIndex *index, SfWal *wal, const char *path)
                            NULL);
 }
 
-static bool keep_all(void *ctx, unsigned op, const SfStamp *stamp,
+static bool keep_all(void *ctx, unsigned version, const uint8_t *record,
+                     size_t record_len, unsigned op, const SfStamp *stamp,
                      const uint8_t *key, size_t key_len)
 {
-    (void)ctx, (void)op, (void)stamp, (void)key, (void)key_len;
+    (void)ctx, (void)version, (void)record, (void)record_len, (void)op,
+        (void)stamp, (void)key, (void)key_len;
     return true;
 }
 
