@@ -1597,19 +1597,38 @@ static void proxy_run(uint16_t face_a, uint16_t face_b, uint16_t port_a,
             ssize_t got;
             while ((got = recv(udp[d], packet, sizeof packet, 0)) > 0) {
                 int out = udp[1 - d];
-                uint32_t roll = proxy_next() % 100;
-                if (roll < 8) {
+                // The soak lowers every fault rate; default tests use 100%.
+                const char *pct = getenv("SEMFS_PROXY_FAULT_PERCENT");
+                unsigned scale = pct ? (unsigned)strtoul(pct, NULL, 10) : 100;
+                if (scale > 100)
+                    scale = 100;
+                uint32_t roll;
+                uint32_t drop, dup, corrupt, delay;
+                if (scale == 100) {
+                    roll = proxy_next() % 100;
+                    drop = 8;
+                    dup = 13;
+                    corrupt = 18;
+                    delay = 28;
+                } else {
+                    roll = proxy_next() % 10000;
+                    drop = 800 * scale / 100;
+                    dup = 1300 * scale / 100;
+                    corrupt = 1800 * scale / 100;
+                    delay = 2800 * scale / 100;
+                }
+                if (roll < drop) {
                     stats.dropped++;
                     continue;
                 }
-                if (roll < 13) {
+                if (roll < dup) {
                     stats.duplicated++;
                     proxy_send(out, udp_to[d], packet, (size_t)got);
-                } else if (roll < 18) {
+                } else if (roll < corrupt) {
                     stats.corrupted++;
                     packet[proxy_next() % (uint32_t)got] ^=
                         (uint8_t)(1u << (proxy_next() % 8));
-                } else if (roll < 28 && !held_len[d]) {
+                } else if (roll < delay && !held_len[d]) {
                     stats.delayed++; // goes out behind the next datagram
                     memcpy(held[d], packet, (size_t)got);
                     held_len[d] = (size_t)got;

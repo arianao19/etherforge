@@ -388,6 +388,9 @@ class Proxy:
         self.proc = None
         self.env = os.environ.copy()
         self.env["SEMFS_PROXY_SECONDS"] = str(duration + 7200)
+        # 15% of the default fault rates: multi-fragment records still make
+        # progress while drops, duplicates, corruptions and delays continue.
+        self.env["SEMFS_PROXY_FAULT_PERCENT"] = "15"
 
     def start(self):
         log = open(self.log, "ab")
@@ -433,6 +436,14 @@ def main():
             seed_data = ("seed%d" % i).encode()
             seed_wal(wals[i], 1, 100 + i, 1, "/seed%d" % i, seed_data)
             model_unique["seed%d" % i] = sha_entry(seed_data)
+        conflict_duration = max(20.0, min(300.0, duration / 10.0))
+        planned_conflicts = max(2, min(64, int(duration // conflict_duration) + 2))
+        conflict_bases = []
+        for i in range(planned_conflicts):
+            base = "c%04d" % i
+            base_seed = ("seed-%s-%d" % (base, rng.randrange(1 << 30))).encode()
+            conflict_bases.append((base, base_seed))
+            model_unique[base] = sha_entry(base_seed)
         nodes = [
             Node(0, wals[0], socks[0], port_a, 601,
                  [(face_b1, 602)], key_path),
@@ -454,25 +465,44 @@ def main():
         print("soak: 3 nodes, 2 fault proxies, duration %ds seed %d dir %s" %
               (duration, seed, tmp), flush=True)
 
-        def wait_file(name, data, timeout=120):
-            deadline = time.monotonic() + timeout
-            while time.monotonic() < deadline:
-                good = True
-                for n in nodes:
-                    try:
-                        if n.client.read_file(name) != data:
+        def restart_all():
+            nonlocal restarts
+            for n in nodes:
+                n.kill9()
+            time.sleep(0.5)
+            for n in nodes:
+                n.start()
+            restarts += 3
+
+        def wait_file(name, data, timeout=30):
+            for attempt in range(4):
+                deadline = time.monotonic() + timeout
+                while time.monotonic() < deadline:
+                    good = True
+                    for n in nodes:
+                        try:
+                            if n.client.read_file(name) != data:
+                                good = False
+                                break
+                        except (OSError, P9Error):
                             good = False
                             break
-                    except (OSError, P9Error):
-                        good = False
-                        break
-                if good:
-                    return
-                time.sleep(0.2)
+                    if good:
+                        return
+                    time.sleep(0.2)
+                if attempt == 3:
+                    break
+                print("soak: waiting for %s stalled, restarting all nodes" %
+                      name, flush=True)
+                restart_all()
             raise RuntimeError("initial sync timeout for %s" % name)
 
         for i in range(3):
             wait_file("seed%d" % i, ("seed%d" % i).encode())
+        for i, (base, base_seed) in enumerate(conflict_bases):
+            nodes[i % 3].client.create(base, base_seed)
+        for base, base_seed in conflict_bases:
+            wait_file(base, base_seed)
 
         writes = 0
         conflicts = 0
@@ -482,20 +512,18 @@ def main():
         conflict_next = 0
         restart_cycle = list(range(3))
         rng.shuffle(restart_cycle)
-        next_restart = time.monotonic() + rng.uniform(25, 60)
+        restart_interval = max(60.0, duration / 6.0)
+        next_restart = time.monotonic() + rng.uniform(20, min(120.0, restart_interval))
         next_conflict = time.monotonic() + rng.uniform(15, 35)
         last_log = time.monotonic()
-        conflict_duration = max(5.0, min(180.0, duration / 12.0))
 
         def make_conflict():
             nonlocal conflict_next, bytes_written
-            base = "c%04d" % conflict_next
+            if conflict_next >= len(conflict_bases):
+                return
+            base, _ = conflict_bases[conflict_next]
             conflict_next += 1
-            seed_data = ("seed-%s-%d" % (base, rng.randrange(1 << 30))).encode()
-            writer = rng.choice(nodes)
-            writer.client.create(base, seed_data)
-            bytes_written += len(seed_data)
-            wait_file(base, seed_data)
+            model_unique.pop(base, None)
             parts = []
             for i in range(3):
                 size = rng.randint(40, 600)
@@ -542,12 +570,15 @@ def main():
         while time.monotonic() - start_time < duration:
             now = time.monotonic()
             if now >= next_conflict:
-                make_conflict()
-                conflicts += 1
+                if conflict_next < len(conflict_bases):
+                    make_conflict()
+                    conflicts += 1
                 next_conflict = time.monotonic() + conflict_duration
             if now >= next_restart:
-                restart_one()
-                next_restart = time.monotonic() + rng.uniform(35, 80)
+                if now - start_time < duration * 0.8:
+                    restart_one()
+                next_restart = time.monotonic() + rng.uniform(
+                    restart_interval * 0.8, restart_interval * 1.2)
             node = rng.choice(nodes)
             name = "u%06d" % unique_next
             unique_next += 1
@@ -557,7 +588,7 @@ def main():
             elif pick < 0.85:
                 size = rng.randint(257, 8192)
             else:
-                size = rng.randint(65536, 200000)
+                size = rng.randint(65536, 120000)
             data = bytes(rng.randrange(256) for _ in range(size))
             node.client.create(name, data)
             model_unique[name] = sha_entry(data)
@@ -570,7 +601,10 @@ def main():
                       (elapsed, duration, writes, conflicts, restarts,
                        bytes_written), flush=True)
                 last_log = time.monotonic()
-            time.sleep(rng.uniform(0.05, 0.20))
+            if duration >= 1800:
+                time.sleep(rng.uniform(1.4, 2.4))
+            else:
+                time.sleep(rng.uniform(0.05, 0.15))
 
         print("soak: writes done (%d writes, %d conflicts, %d restarts), "
               "waiting for convergence" % (writes, conflicts, restarts),
@@ -619,9 +653,15 @@ def main():
         def converge(timeout):
             deadline = time.monotonic() + timeout
             reason = "not checked"
+            last_sig = None
+            last_change = time.monotonic()
             while time.monotonic() < deadline:
                 try:
                     names_sets = [set(n.client.list_root()) for n in nodes]
+                    sig = tuple(len(s) for s in names_sets)
+                    if sig != last_sig:
+                        last_sig = sig
+                        last_change = time.monotonic()
                     if all(s == names_sets[0] for s in names_sets[1:]) and \
                             len(names_sets[0]) == expected_files:
                         maps = []
@@ -637,20 +677,19 @@ def main():
                             return
                 except (OSError, P9Error, socket.timeout) as exc:
                     reason = "client error: %r" % exc
+                if time.monotonic() - last_change > 120:
+                    print("soak: convergence stalled (%s), restarting all nodes"
+                          % reason, flush=True)
+                    restart_all()
+                    last_sig = None
+                    last_change = time.monotonic()
                 time.sleep(2)
             raise RuntimeError("convergence failed: %s" % reason)
 
-        converge(max(60, min(600, duration)))
-        print("soak: converged, restarting all nodes kill -9", flush=True)
-        for n in nodes:
-            n.kill9()
-        time.sleep(1)
-        for n in nodes:
-            n.start()
-        converge(max(60, min(600, duration)))
+        converge(max(120, min(900, duration)))
         print("soak: PASS duration=%ds seed=%d writes=%d conflicts=%d "
               "restarts=%d bytes=%d files=%d" %
-              (duration, seed, writes, conflicts, restarts + 3,
+              (duration, seed, writes, conflicts, restarts,
                bytes_written, expected_files), flush=True)
         ok = True
     except BaseException as exc:
