@@ -424,6 +424,7 @@ bool sf_wal_open(SfWal *wal, const char *path, bool create, bool repair_tail)
     memset(wal, 0, sizeof *wal);
     read_drop(wal);
     wal->fd = -1;
+    wal->fail_sync = wal->fail_append = -1;
     wal->next_seq = 1;
     struct stat st;
     if (held_count == SF_WAL_HELD_MAX ||
@@ -500,6 +501,10 @@ bool sf_wal_append_version(SfWal *wal, unsigned version, const SfStamp *stamp,
         (version != 1 && version != 2 && version != 3) ||
         (version == 3 && !stamp) || (version == 1 && stamp))
         return false;
+    if (wal->fail_append == 0)
+        return false;
+    if (wal->fail_append > 0)
+        wal->fail_append--;
     uint64_t seq = wal->next_seq;
     uint8_t header[SF_WAL_HEADER_V2];
     memcpy(header, magic, sizeof magic);
@@ -821,7 +826,13 @@ bool sf_wal_replace(SfWal *wal, SfWal *out, const char *tmp, const char *path)
 
 bool sf_wal_sync(SfWal *wal)
 {
-    if (!wal || wal->fd < 0 || !sf_wal_durable(wal->fd))
+    if (!wal)
+        return false;
+    if (wal->fail_sync == 0)
+        return false;
+    if (wal->fail_sync > 0)
+        wal->fail_sync--;
+    if (wal->fd < 0 || !sf_wal_durable(wal->fd))
         return false;
     wal->synced_end = wal->valid_end;
     wal->sync_count++;

@@ -412,10 +412,263 @@ static void test_large_powerloss(void)
     sf_index_init(&index_state);
 }
 
+static uint8_t read_at(const char *path, uint64_t offset)
+{
+    uint8_t byte = 0;
+    size_t got = 0;
+    assert(sf_index_read(&index_state, path, offset, &byte, 1, &got) ==
+               SF_INDEX_READ_OK &&
+           got == 1);
+    return byte;
+}
+
+typedef struct {
+    unsigned count;
+} ConflictCount;
+
+static void count_conflict(void *ctx, const char *derived, const char *path,
+                           bool hidden, uint32_t origin, uint64_t oseq,
+                           uint64_t mtime)
+{
+    (void)derived, (void)path, (void)hidden, (void)origin, (void)oseq,
+        (void)mtime;
+    ((ConflictCount *)ctx)->count++;
+}
+
+static unsigned conflict_count(void)
+{
+    ConflictCount c = {0};
+    assert(sf_index_conflicts(&index_state, count_conflict, &c));
+    return c.count;
+}
+
+static void test_session_shrink_pages(void)
+{
+    char tmp[32];
+    fresh_file(tmp);
+    sf_index_init(&index_state);
+    assert(sf_wal_open(&wal, tmp, true, true) &&
+           sf_index_load(&index_state, &wal));
+    uint64_t pos = UINT64_C(70) * 1024 * 1024;
+    assert(sf_index_write(&index_state, &wal, "/deep", pos, "A", 1, NULL));
+    assert(sf_index_stage_write(&index_state, &wal, "/deep", pos, "B", 1));
+    assert(sf_index_stage_write(&index_state, &wal, "/deep", pos + CHUNK, "C",
+                                1));
+    assert(sf_index_stage_truncate(&index_state, &wal, "/deep",
+                                   UINT64_C(32) * 1024 * 1024));
+    assert(sf_index_stage_truncate(&index_state, &wal, "/deep",
+                                   pos + CHUNK + 100));
+    assert(read_at("/deep", pos) == 0);
+    assert(read_at("/deep", pos + CHUNK) == 0);
+    assert(sf_index_session_commit(&index_state, &wal, "/deep"));
+    assert(read_at("/deep", pos) == 0);
+    assert(read_at("/deep", pos + CHUNK) == 0);
+    uint64_t size = 0;
+    assert(sf_index_size(&index_state, "/deep", &size) &&
+           size == pos + CHUNK + 100);
+    assert(sf_wal_close(&wal) && sf_wal_open(&wal, tmp, false, false) &&
+           sf_index_load(&index_state, &wal));
+    assert(read_at("/deep", pos) == 0);
+    assert(sf_wal_close(&wal) && unlink(tmp) == 0);
+    sf_index_init(&index_state);
+}
+
+static void test_lower_depth_retry(void)
+{
+    char tmp[32];
+    fresh_file(tmp);
+    sf_index_init(&index_state);
+    assert(sf_wal_open(&wal, tmp, true, true) &&
+           sf_index_load(&index_state, &wal));
+    uint64_t high = (UINT64_C(1) << 36) + 1;
+    uint64_t a = 16 * (uint64_t)CHUNK;
+    uint64_t b = (1024 + 16) * (uint64_t)CHUNK;
+    assert(sf_index_stage_write(&index_state, &wal, "/d3", high - 1, "z", 1));
+    assert(sf_index_stage_write(&index_state, &wal, "/d3", a, "a", 1));
+    assert(sf_index_stage_write(&index_state, &wal, "/d3", a + CHUNK, "b",
+                                1));
+    assert(sf_index_stage_write(&index_state, &wal, "/d3", b, "c", 1));
+    assert(sf_index_stage_write(&index_state, &wal, "/d3", b + CHUNK, "d",
+                                1));
+    assert(sf_index_stage_truncate(&index_state, &wal, "/d3",
+                                   UINT64_C(2) * 1024 * 1024 * 1024));
+    wal.fail_append = 1;
+    assert(!sf_index_session_commit(&index_state, &wal, "/d3"));
+    wal.fail_append = -1;
+    assert(sf_index_session_commit(&index_state, &wal, "/d3"));
+    assert(read_at("/d3", a) == 'a');
+    assert(read_at("/d3", a + CHUNK) == 'b');
+    assert(read_at("/d3", b) == 'c');
+    assert(read_at("/d3", b + CHUNK) == 'd');
+    assert(sf_wal_close(&wal) && sf_wal_open(&wal, tmp, false, false) &&
+           sf_index_load(&index_state, &wal));
+    assert(read_at("/d3", a) == 'a');
+    assert(read_at("/d3", b) == 'c');
+    assert(sf_wal_close(&wal) && unlink(tmp) == 0);
+    sf_index_init(&index_state);
+}
+
+static void test_commit_retry_after_page_link(void)
+{
+    char tmp[32];
+    fresh_file(tmp);
+    sf_index_init(&index_state);
+    assert(sf_wal_open(&wal, tmp, true, true) &&
+           sf_index_load(&index_state, &wal));
+    uint64_t base = 1100 * (uint64_t)CHUNK;
+    assert(sf_index_write(&index_state, &wal, "/d2", base, "A", 1, NULL));
+    assert(sf_index_stage_write(&index_state, &wal, "/d2", base, "B", 1));
+    assert(sf_index_stage_write(&index_state, &wal, "/d2", base + CHUNK, "C",
+                                1));
+    assert(sf_index_stage_truncate(&index_state, &wal, "/d2", base + CHUNK));
+    wal.fail_append = 1;
+    assert(!sf_index_session_commit(&index_state, &wal, "/d2"));
+    wal.fail_append = -1;
+    assert(sf_index_stage_write(&index_state, &wal, "/d2", base, "Z", 1));
+    assert(sf_index_stage_write(&index_state, &wal, "/d2", base + CHUNK, "D",
+                                1));
+    assert(sf_index_session_commit(&index_state, &wal, "/d2"));
+    assert(read_at("/d2", base) == 'Z');
+    assert(read_at("/d2", base + CHUNK) == 'D');
+
+    // Depth 3: a failed parent-page allocation must not leave the child page
+    // marked appended.
+    uint64_t high = (UINT64_C(1) << 36) + 4096;
+    assert(sf_index_write(&index_state, &wal, "/d3b", high, "P", 1, NULL));
+    assert(sf_index_stage_write(&index_state, &wal, "/d3b", 0, "Q", 1));
+    sf_index_set_alloc_fail(&index_state, 0);
+    assert(!sf_index_session_commit(&index_state, &wal, "/d3b"));
+    sf_index_set_alloc_fail(&index_state, -1);
+    assert(sf_index_session_commit(&index_state, &wal, "/d3b"));
+    assert(read_at("/d3b", 0) == 'Q');
+    assert(read_at("/d3b", high) == 'P');
+    assert(sf_wal_close(&wal) && unlink(tmp) == 0);
+    sf_index_init(&index_state);
+}
+
+static void test_pending_sync(void)
+{
+    char tmp[32];
+    fresh_file(tmp);
+    sf_index_init(&index_state);
+    assert(sf_wal_open(&wal, tmp, true, true) &&
+           sf_index_load(&index_state, &wal));
+    assert(sf_index_write(&index_state, &wal, "/s", 0, "old", 3, NULL));
+    assert(sf_index_stage_write(&index_state, &wal, "/s", 0, "new", 3));
+    wal.fail_sync = 0;
+    assert(!sf_index_session_commit(&index_state, &wal, "/s"));
+    assert(sf_index_session_dirty(&index_state, "/s"));
+    uint64_t tip = wal.next_seq;
+    wal.fail_sync = -1;
+    assert(sf_index_session_commit(&index_state, &wal, "/s"));
+    assert(wal.next_seq == tip);
+    assert(read_at("/s", 1) == 'e');
+    assert(conflict_count() == 0);
+
+    // A staging write after a failed sync first finishes that sync and starts
+    // from the applied head.
+    assert(sf_index_stage_write(&index_state, &wal, "/s2", 0, "abc", 3));
+    assert(sf_index_stage_write(&index_state, &wal, "/s2", 3, "d", 1));
+    wal.fail_sync = 0;
+    assert(!sf_index_session_commit(&index_state, &wal, "/s2"));
+    wal.fail_sync = -1;
+    assert(sf_index_stage_write(&index_state, &wal, "/s2", 4, "e", 1));
+    assert(sf_index_session_commit(&index_state, &wal, "/s2"));
+    assert(read_at("/s2", 4) == 'e');
+    assert(conflict_count() == 0);
+
+    // Large commit: same retry syncs only, no second head.
+    static uint8_t data[100 * 1024];
+    memset(data, 'L', sizeof data);
+    assert(sf_index_stage_write(&index_state, &wal, "/big", 0, data,
+                                sizeof data));
+    wal.fail_sync = 0;
+    assert(!sf_index_session_commit(&index_state, &wal, "/big"));
+    tip = wal.next_seq;
+    wal.fail_sync = -1;
+    assert(sf_index_session_commit(&index_state, &wal, "/big"));
+    assert(wal.next_seq == tip);
+    assert(read_at("/big", sizeof data - 1) == 'L');
+    assert(conflict_count() == 0);
+    assert(sf_wal_close(&wal) && unlink(tmp) == 0);
+    sf_index_init(&index_state);
+}
+
+static void test_staging_rollback(void)
+{
+    char tmp[32];
+    fresh_file(tmp);
+    sf_index_init(&index_state);
+    assert(sf_wal_open(&wal, tmp, true, true) &&
+           sf_index_load(&index_state, &wal));
+    uint64_t base = 1100 * (uint64_t)CHUNK;
+    assert(sf_index_write(&index_state, &wal, "/rb", base, "A", 1, NULL));
+    assert(sf_index_stage_write(&index_state, &wal, "/rb", base, "B", 1));
+    assert(sf_index_stage_write(&index_state, &wal, "/rb", base + CHUNK, "C",
+                                1));
+    uint64_t before_size = 0;
+    assert(sf_index_size(&index_state, "/rb", &before_size));
+    // Shrink needs a new dirty page; the failed call keeps size and bytes.
+    sf_index_set_alloc_fail(&index_state, 0);
+    assert(!sf_index_stage_truncate(&index_state, &wal, "/rb",
+                                    UINT64_C(20) * 1024 * 1024));
+    sf_index_set_alloc_fail(&index_state, -1);
+    uint64_t size = 0;
+    assert(sf_index_size(&index_state, "/rb", &size) && size == before_size);
+    assert(read_at("/rb", base) == 'B');
+    assert(read_at("/rb", base + CHUNK) == 'C');
+    // A failed write spanning chunks keeps the old bytes and size.
+    assert(sf_index_write(&index_state, &wal, "/rw", 0, "hello", 5, NULL));
+    assert(sf_index_stage_truncate(&index_state, &wal, "/rw", 100111));
+    assert(sf_index_session_commit(&index_state, &wal, "/rw"));
+    assert(sf_index_stage_write(&index_state, &wal, "/rw", 10, "1", 1));
+    assert(sf_index_stage_write(&index_state, &wal, "/rw", 100000, "2", 1));
+    assert(sf_index_session_commit(&index_state, &wal, "/rw"));
+    assert(read_at("/rw", 10) == '1');
+    uint8_t old_tail = read_at("/rw", 100000);
+    size = 0;
+    assert(sf_index_size(&index_state, "/rw", &size));
+    before_size = size;
+    wal.fail_append = 0;
+    assert(!sf_index_stage_write(&index_state, &wal, "/rw", CHUNK - 2, "xyz",
+                                 3));
+    wal.fail_append = 0;
+    assert(!sf_index_stage_write(&index_state, &wal, "/rw", 2 * (uint64_t)CHUNK - 2,
+                                 "uvw", 3));
+    wal.fail_append = -1;
+    assert(sf_index_size(&index_state, "/rw", &size) && size == before_size);
+    assert(read_at("/rw", CHUNK - 2) == 0);
+    assert(read_at("/rw", 100000) == old_tail);
+    // Failed grow on an extend keeps the old size.
+    sf_index_set_alloc_fail(&index_state, 0);
+    assert(!sf_index_stage_truncate(&index_state, &wal, "/rw",
+                                    UINT64_C(1) << 40));
+    sf_index_set_alloc_fail(&index_state, -1);
+    assert(sf_index_size(&index_state, "/rw", &size) && size == before_size);
+    assert(sf_index_session_commit(&index_state, &wal, "/rw"));
+    // A failed commit on a fresh large session frees its pages too.
+    static uint8_t big[CHUNK + 1];
+    memset(big, 'x', sizeof big);
+    uint64_t bigpos = UINT64_C(70) * 1024 * 1024;
+    wal.fail_append = 1;
+    assert(!sf_index_write(&index_state, &wal, "/newbig", bigpos, big,
+                           sizeof big, NULL));
+    wal.fail_append = -1;
+    bool is_dir = false;
+    assert(!sf_index_exists(&index_state, "/newbig", &is_dir));
+    assert(sf_wal_close(&wal) && unlink(tmp) == 0);
+    sf_index_init(&index_state);
+}
+
 int main(void)
 {
     test_model();
     test_large_powerloss();
+    test_session_shrink_pages();
+    test_lower_depth_retry();
+    test_commit_retry_after_page_link();
+    test_pending_sync();
+    test_staging_rollback();
     puts("file tests passed");
     return 0;
 }

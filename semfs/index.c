@@ -29,6 +29,7 @@ typedef struct {
 
 struct SfSession {
     bool used, dirty, large;
+    bool pending_sync;
     char path[SF_WAL_KEY_MAX];
     uint8_t *buf; // inline content (small) or one 64 KiB chunk (large)
     uint64_t size;
@@ -44,6 +45,7 @@ struct SfSession {
     uint64_t buf_chunk;
     uint32_t buf_len;
     bool buf_dirty;
+    uint64_t pending_seq;
 };
 typedef struct SfSession SfSession;
 typedef struct SfVersion SfVersion;
@@ -894,6 +896,39 @@ static void *index_alloc(SfIndex *index, size_t bytes)
     if (index->alloc_fail_at > 0)
         index->alloc_fail_at--;
     return malloc(bytes);
+}
+
+static void *index_calloc(SfIndex *index, size_t count, size_t size)
+{
+    if (index->alloc_fail_at == 0)
+        return NULL;
+    if (index->alloc_fail_at > 0)
+        index->alloc_fail_at--;
+    return calloc(count, size);
+}
+
+static void *index_realloc(SfIndex *index, void *ptr, size_t bytes)
+{
+    if (index->alloc_fail_at == 0)
+        return NULL;
+    if (index->alloc_fail_at > 0)
+        index->alloc_fail_at--;
+    return realloc(ptr, bytes);
+}
+
+static bool index_charge(SfIndex *index, uint64_t bytes)
+{
+    if (!index || bytes > index->mem_cap ||
+        index->mem_used > index->mem_cap - bytes)
+        return false;
+    index->mem_used += bytes;
+    return true;
+}
+
+static void index_uncharge(SfIndex *index, uint64_t bytes)
+{
+    if (index && index->mem_used >= bytes)
+        index->mem_used -= bytes;
 }
 
 static uint64_t index_mem_for(uint32_t slots, uint32_t hash, uint32_t keys)
@@ -1819,7 +1854,8 @@ static bool compact_impl(SfIndex *index, SfWal *wal, const char *path,
     ctx.reclaim = reclaim;
     char tmp[4096];
     int n = path ? snprintf(tmp, sizeof tmp, "%s.compact", path) : -1;
-    bool ok = index && wal && n >= 0 && (size_t)n < sizeof tmp &&
+    bool ok = index && wal && sf_index_session_count(index) == 0 &&
+              n >= 0 && (size_t)n < sizeof tmp &&
               (unlink(tmp) < 0 && errno == ENOENT) &&
               (!reclaim || prepare_reachable(&ctx)) &&
               sf_wal_compact_to(wal, tmp, compact_keep, &ctx, &copy);
@@ -2592,19 +2628,28 @@ static bool commit_file_delete(SfIndex *index, SfWal *wal, const char *path,
                                 has_base ? sizeof value : 0, seq_out);
 }
 
-static void session_free_storage(SfSession *s)
+static void session_free_pages(SfIndex *index, SfSession *s)
 {
-    free(s->buf);
-    free(s->top);
+    uint64_t bytes = (uint64_t)s->page_cap * sizeof(SfDirtyPage *) +
+                     (uint64_t)s->hash_cap * sizeof(uint32_t) +
+                     (uint64_t)s->page_count * sizeof(SfDirtyPage);
     for (uint32_t i = 0; i < s->page_count; i++)
         free(s->pages[i]);
     free(s->pages);
     free(s->page_hash);
-    s->buf = NULL;
-    s->top = NULL;
+    index_uncharge(index, bytes);
     s->pages = NULL;
     s->page_hash = NULL;
     s->page_count = s->page_cap = s->hash_cap = 0;
+}
+
+static void session_free_storage(SfIndex *index, SfSession *s)
+{
+    free(s->buf);
+    free(s->top);
+    session_free_pages(index, s);
+    s->buf = NULL;
+    s->top = NULL;
     s->large = false;
     s->depth = 0;
     s->buf_chunk = UINT64_MAX;
@@ -2647,11 +2692,32 @@ static SfDirtyPage *session_dirty_find(const SfSession *s, uint8_t level,
     return NULL;
 }
 
-static bool session_dirty_rehash(SfSession *s, uint32_t cap)
+// A changed page id makes this page's appended record stale, and every
+// ancestor that would need the new id.
+static void session_invalidate_appended(SfSession *s, uint8_t level,
+                                        uint32_t index)
 {
-    uint32_t *grown = calloc(cap, sizeof *grown);
-    if (!grown)
+    for (uint8_t l = level; l < s->depth; l++) {
+        SfDirtyPage *p = session_dirty_find(s, l, index);
+        if (p)
+            p->appended = false;
+        index >>= 10;
+    }
+}
+
+static bool session_dirty_rehash(SfIndex *index, SfSession *s, uint32_t cap)
+{
+    if ((uint64_t)cap > SIZE_MAX / sizeof(uint32_t))
         return false;
+    uint64_t old_bytes = (uint64_t)s->hash_cap * sizeof(uint32_t);
+    uint64_t new_bytes = (uint64_t)cap * sizeof(uint32_t);
+    if (!index_charge(index, new_bytes - old_bytes))
+        return false;
+    uint32_t *grown = index_calloc(index, cap, sizeof *grown);
+    if (!grown) {
+        index_uncharge(index, new_bytes - old_bytes);
+        return false;
+    }
     for (uint32_t i = 0; i < s->page_count; i++) {
         SfDirtyPage *p = s->pages[i];
         uint32_t h = page_hash_key(p->level, p->index) % cap;
@@ -2665,29 +2731,41 @@ static bool session_dirty_rehash(SfSession *s, uint32_t cap)
     return true;
 }
 
-static SfDirtyPage *session_dirty_create(SfSession *s, uint8_t level,
-                                         uint32_t index)
+static SfDirtyPage *session_dirty_create(SfIndex *index, SfSession *s,
+                                         uint8_t level, uint32_t page_index)
 {
     if (s->page_count == s->page_cap) {
         uint32_t cap = s->page_cap ? s->page_cap * 2 : 8;
-        SfDirtyPage **grown = realloc(s->pages, (size_t)cap * sizeof *grown);
-        if (!grown)
+        if ((uint64_t)cap > SIZE_MAX / sizeof(SfDirtyPage *))
             return NULL;
+        uint64_t old_bytes = (uint64_t)s->page_cap * sizeof(SfDirtyPage *);
+        uint64_t new_bytes = (uint64_t)cap * sizeof(SfDirtyPage *);
+        if (!index_charge(index, new_bytes - old_bytes))
+            return NULL;
+        SfDirtyPage **grown = index_realloc(index, s->pages, (size_t)new_bytes);
+        if (!grown) {
+            index_uncharge(index, new_bytes - old_bytes);
+            return NULL;
+        }
         s->pages = grown;
         s->page_cap = cap;
     }
     if (!s->hash_cap || (s->page_count + 1) * 2 > s->hash_cap) {
         uint32_t cap = s->hash_cap ? s->hash_cap * 2 : 16;
-        if (!session_dirty_rehash(s, cap))
+        if (!session_dirty_rehash(index, s, cap))
             return NULL;
     }
-    SfDirtyPage *p = calloc(1, sizeof *p);
-    if (!p)
+    if (!index_charge(index, sizeof(SfDirtyPage)))
         return NULL;
+    SfDirtyPage *p = index_calloc(index, 1, sizeof *p);
+    if (!p) {
+        index_uncharge(index, sizeof(SfDirtyPage));
+        return NULL;
+    }
     p->level = level;
-    p->index = index;
+    p->index = page_index;
     s->pages[s->page_count] = p;
-    uint32_t h = page_hash_key(level, index) % s->hash_cap;
+    uint32_t h = page_hash_key(level, page_index) % s->hash_cap;
     while (s->page_hash[h])
         h = h + 1 == s->hash_cap ? 0 : h + 1;
     s->page_hash[h] = s->page_count + 1;
@@ -2730,7 +2808,7 @@ static SfDirtyPage *session_ensure_page(SfIndex *index, SfSession *s,
     SfId ids[SF_PAGE_IDS];
     if (!session_get_page_ids(index, s, level, page_index, ids))
         return NULL;
-    p = session_dirty_create(s, level, page_index);
+    p = session_dirty_create(index, s, level, page_index);
     if (!p)
         return NULL;
     memcpy(p->ids, ids, sizeof p->ids);
@@ -2762,17 +2840,19 @@ static bool session_set_chunk_id(SfIndex *index, SfSession *s, uint64_t ci,
         s->top[ci] = id;
         return true;
     }
-    SfDirtyPage *p = session_ensure_page(index, s, 1, (uint32_t)(ci >> 10));
+    uint32_t page_index = (uint32_t)(ci >> 10);
+    SfDirtyPage *p = session_ensure_page(index, s, 1, page_index);
     if (!p)
         return false;
     p->ids[ci % SF_PAGE_IDS] = id;
+    session_invalidate_appended(s, 1, page_index);
     return true;
 }
 
-static bool session_alloc_top(SfSession *s)
+static bool session_alloc_top(SfIndex *index, SfSession *s)
 {
     if (!s->top) {
-        s->top = calloc(SF_PAGE_IDS, sizeof *s->top);
+        s->top = index_calloc(index, SF_PAGE_IDS, sizeof *s->top);
         if (!s->top)
             return false;
     }
@@ -2781,16 +2861,15 @@ static bool session_alloc_top(SfSession *s)
 
 static bool session_grow_depth(SfIndex *index, SfSession *s, uint8_t depth)
 {
-    (void)index;
     if (depth > SF_DEPTH_MAX)
         return false;
-    if (!session_alloc_top(s))
+    if (!session_alloc_top(index, s))
         return false;
     while (s->depth < depth) {
         uint8_t old = s->depth;
         if (!old)
             return false;
-        SfDirtyPage *p = session_dirty_create(s, old, 0);
+        SfDirtyPage *p = session_dirty_create(index, s, old, 0);
         if (!p)
             return false;
         memcpy(p->ids, s->top, sizeof p->ids);
@@ -2804,11 +2883,10 @@ static bool session_grow_depth(SfIndex *index, SfSession *s, uint8_t depth)
 static bool session_switch_large(SfIndex *index, SfSession *s,
                                  uint64_t new_size)
 {
-    (void)index;
     if (s->large)
         return true;
     uint8_t depth = file_depth(new_size);
-    if (!depth || depth > SF_DEPTH_MAX || !session_alloc_top(s))
+    if (!depth || depth > SF_DEPTH_MAX || !session_alloc_top(index, s))
         return false;
     memset(s->top, 0, SF_PAGE_IDS * sizeof *s->top);
     s->depth = depth;
@@ -2909,6 +2987,33 @@ static int session_read_slice(SfIndex *index, SfSession *s, uint64_t offset,
     return SF_INDEX_READ_OK;
 }
 
+static void session_prune_pages(SfIndex *index, SfSession *s, uint64_t chunks)
+{
+    uint32_t kept = 0;
+    for (uint32_t i = 0; i < s->page_count; i++) {
+        SfDirtyPage *p = s->pages[i];
+        uint64_t per = UINT64_C(1) << (10 * p->level);
+        uint64_t needed = chunks ? (chunks + per - 1) / per : 0;
+        if (p->index < needed)
+            s->pages[kept++] = p;
+        else {
+            free(p);
+            index_uncharge(index, sizeof(SfDirtyPage));
+        }
+    }
+    s->page_count = kept;
+    if (s->hash_cap && s->page_hash) {
+        memset(s->page_hash, 0, (size_t)s->hash_cap * sizeof *s->page_hash);
+        for (uint32_t i = 0; i < kept; i++) {
+            SfDirtyPage *p = s->pages[i];
+            uint32_t h = page_hash_key(p->level, p->index) % s->hash_cap;
+            while (s->page_hash[h])
+                h = h + 1 == s->hash_cap ? 0 : h + 1;
+            s->page_hash[h] = i + 1;
+        }
+    }
+}
+
 static bool session_clear_beyond(SfIndex *index, SfSession *s,
                                  uint64_t new_size)
 {
@@ -2919,36 +3024,50 @@ static bool session_clear_beyond(SfIndex *index, SfSession *s,
                 s->top[i] = (SfId){0, 0};
         return true;
     }
+    SfDirtyPage *boundary[SF_DEPTH_MAX + 1];
+    uint32_t keep[SF_DEPTH_MAX + 1];
+    memset(boundary, 0, sizeof boundary);
+    memset(keep, 0, sizeof keep);
+    // Materialize boundary pages first: an allocation failure then leaves
+    // every page copy, and no cleared id.
     if (chunks > 0) {
         uint64_t last_leaf = (chunks - 1) >> 10;
-        uint32_t keep = (uint32_t)(chunks - (last_leaf << 10));
-        if (keep < SF_PAGE_IDS) {
-            SfDirtyPage *p =
-                session_ensure_page(index, s, 1, (uint32_t)last_leaf);
-            if (!p)
+        uint32_t leaf_keep = (uint32_t)(chunks - (last_leaf << 10));
+        if (leaf_keep < SF_PAGE_IDS) {
+            boundary[1] = session_ensure_page(index, s, 1,
+                                              (uint32_t)last_leaf);
+            if (!boundary[1])
                 return false;
-            for (uint32_t j = keep; j < SF_PAGE_IDS; j++)
-                p->ids[j] = (SfId){0, 0};
+            keep[1] = leaf_keep;
         }
     }
-    for (unsigned level = 2; level < s->depth; level++) {
-        uint64_t chunks_per_page = UINT64_C(1) << (10 * level);
-        uint64_t last_page = (chunks - 1) / chunks_per_page;
-        uint64_t child_chunks = chunks_per_page >> 10;
-        uint64_t rem = chunks - last_page * chunks_per_page;
-        uint32_t keep_children =
-            (uint32_t)((rem + child_chunks - 1) / child_chunks);
-        if (keep_children < SF_PAGE_IDS) {
-            SfDirtyPage *p = session_ensure_page(
-                index, s, (uint8_t)level, (uint32_t)last_page);
-            if (!p)
+    for (uint8_t level = 2; level < s->depth; level++) {
+        if (!chunks)
+            break;
+        uint64_t per = UINT64_C(1) << (10 * level);
+        uint64_t child = per >> 10;
+        uint64_t last_page = (chunks - 1) / per;
+        uint64_t rem = chunks - last_page * per;
+        uint32_t child_keep = (uint32_t)((rem + child - 1) / child);
+        if (child_keep < SF_PAGE_IDS) {
+            boundary[level] = session_ensure_page(index, s, level,
+                                                  (uint32_t)last_page);
+            if (!boundary[level])
                 return false;
-            for (uint32_t j = keep_children; j < SF_PAGE_IDS; j++)
-                p->ids[j] = (SfId){0, 0};
+            keep[level] = child_keep;
         }
     }
-    uint64_t chunks_per_top = UINT64_C(1) << (10 * (s->depth - 1));
-    uint64_t top_count = (chunks + chunks_per_top - 1) / chunks_per_top;
+    session_prune_pages(index, s, chunks);
+    for (uint8_t level = 1; level < s->depth; level++) {
+        SfDirtyPage *p = boundary[level];
+        if (!p)
+            continue;
+        for (uint32_t j = keep[level]; j < SF_PAGE_IDS; j++)
+            p->ids[j] = (SfId){0, 0};
+        session_invalidate_appended(s, level, p->index);
+    }
+    uint64_t per_top = UINT64_C(1) << (10 * (s->depth - 1));
+    uint64_t top_count = chunks ? (chunks + per_top - 1) / per_top : 0;
     if (s->top)
         for (uint32_t i = (uint32_t)top_count; i < SF_PAGE_IDS; i++)
             s->top[i] = (SfId){0, 0};
@@ -2965,7 +3084,7 @@ static bool session_lower_depth(SfIndex *index, SfWal *wal, SfSession *s,
         uint64_t chunks = (s->size + SF_CHUNK_SIZE - 1) / SF_CHUNK_SIZE;
         if (chunks > SF_PAGE_IDS || !s->top)
             return false;
-        SfId *ntop = calloc(SF_PAGE_IDS, sizeof *ntop);
+        SfId *ntop = index_calloc(index, SF_PAGE_IDS, sizeof *ntop);
         if (!ntop)
             return false;
         for (uint64_t i = 0; i < chunks; i++) {
@@ -2976,13 +3095,7 @@ static bool session_lower_depth(SfIndex *index, SfWal *wal, SfSession *s,
         }
         free(s->top);
         s->top = ntop;
-        for (uint32_t i = 0; i < s->page_count; i++)
-            free(s->pages[i]);
-        free(s->pages);
-        free(s->page_hash);
-        s->pages = NULL;
-        s->page_hash = NULL;
-        s->page_count = s->page_cap = s->hash_cap = 0;
+        session_free_pages(index, s);
         s->depth = 1;
         return true;
     }
@@ -2991,7 +3104,7 @@ static bool session_lower_depth(SfIndex *index, SfWal *wal, SfSession *s,
     uint64_t pages = (chunks + SF_PAGE_IDS - 1) / SF_PAGE_IDS;
     if (pages > SF_PAGE_IDS || !s->top)
         return false;
-    SfId *ntop = calloc(SF_PAGE_IDS, sizeof *ntop);
+    SfId *ntop = index_calloc(index, SF_PAGE_IDS, sizeof *ntop);
     if (!ntop)
         return false;
     for (uint64_t p = 0; p < pages; p++) {
@@ -3004,7 +3117,6 @@ static bool session_lower_depth(SfIndex *index, SfWal *wal, SfSession *s,
                 free(ntop);
                 return false;
             }
-            dp->appended = true;
         } else if (dp) {
             // Already appended during a previous attempt: find its id from
             // the current tree's parent.
@@ -3027,14 +3139,23 @@ static bool session_lower_depth(SfIndex *index, SfWal *wal, SfSession *s,
     }
     free(s->top);
     s->top = ntop;
-    for (uint32_t i = 0; i < s->page_count; i++)
-        free(s->pages[i]);
-    free(s->pages);
-    free(s->page_hash);
-    s->pages = NULL;
-    s->page_hash = NULL;
-    s->page_count = s->page_cap = s->hash_cap = 0;
+    session_free_pages(index, s);
     s->depth = 2;
+    return true;
+}
+
+// The commit record is in the WAL and applied; only its durability is left.
+static bool session_finish_commit(SfIndex *index, SfWal *wal, SfSession *s,
+                                  uint64_t seq, uint64_t *seq_out)
+{
+    s->pending_sync = true;
+    s->pending_seq = seq;
+    if (!sf_wal_sync(wal))
+        return false;
+    if (seq_out)
+        *seq_out = seq;
+    session_free_storage(index, s);
+    memset(s, 0, sizeof *s);
     return true;
 }
 
@@ -3043,15 +3164,22 @@ static bool session_commit_one(SfIndex *index, SfWal *wal, SfSession *s,
 {
     if (!s || !s->used)
         return true;
-    if (!s->large) {
-        if (!commit_file_inline(index, wal, s->path, s->buf, (size_t)s->size,
-                                s->has_base, &s->base, (uint64_t)time(NULL),
-                                seq_out) ||
-            !sf_wal_sync(wal))
+    if (s->pending_sync) {
+        if (!sf_wal_sync(wal))
             return false;
-        session_free_storage(s);
+        if (seq_out)
+            *seq_out = s->pending_seq;
+        session_free_storage(index, s);
         memset(s, 0, sizeof *s);
         return true;
+    }
+    if (!s->large) {
+        uint64_t seq = 0;
+        if (!commit_file_inline(index, wal, s->path, s->buf, (size_t)s->size,
+                                s->has_base, &s->base, (uint64_t)time(NULL),
+                                &seq))
+            return false;
+        return session_finish_commit(index, wal, s, seq, seq_out);
     }
     if (s->size <= SF_INLINE_MAX) {
         if (!flush_chunk_buffer(index, wal, s))
@@ -3064,16 +3192,10 @@ static bool session_commit_one(SfIndex *index, SfWal *wal, SfSession *s,
         bool has_base = s->has_base;
         SfStamp base = s->base;
         uint64_t seq = 0;
-        bool ok = commit_file_inline(index, wal, s->path, s->buf,
-                                     (size_t)s->size, has_base, &base,
-                                     (uint64_t)time(NULL), seq_out ? seq_out
-                                                                   : &seq) &&
-                  sf_wal_sync(wal);
-        if (!ok)
+        if (!commit_file_inline(index, wal, s->path, s->buf, (size_t)s->size,
+                                has_base, &base, (uint64_t)time(NULL), &seq))
             return false;
-        session_free_storage(s);
-        memset(s, 0, sizeof *s);
-        return true;
+        return session_finish_commit(index, wal, s, seq, seq_out);
     }
     if (!flush_chunk_buffer(index, wal, s))
         return false;
@@ -3095,24 +3217,30 @@ static bool session_commit_one(SfIndex *index, SfWal *wal, SfSession *s,
                 if (p->level != level || p->appended ||
                     p->index >= needed_pages)
                     continue;
+                SfDirtyPage *par = NULL;
+                if (level == fd - 1) {
+                    if (p->index >= SF_PAGE_IDS || !s->top)
+                        return false;
+                } else {
+                    par = session_ensure_page(
+                        index, s, (uint8_t)(level + 1), p->index >> 10);
+                    if (!par)
+                        return false;
+                }
                 static uint8_t raw[SF_PAGE_IDS * 12];
                 for (unsigned i = 0; i < SF_PAGE_IDS; i++)
                     id_encode(raw + i * 12, p->ids[i]);
                 SfId id;
                 if (!append_chunk_record(index, wal, raw, sizeof raw, &id))
                     return false;
-                p->appended = true;
-                if (level == fd - 1) {
-                    if (p->index >= SF_PAGE_IDS || !s->top)
-                        return false;
+                if (level == fd - 1)
                     s->top[p->index] = id;
-                } else {
-                    SfDirtyPage *par = session_ensure_page(
-                        index, s, (uint8_t)(level + 1), p->index >> 10);
-                    if (!par)
-                        return false;
+                else {
+                    session_invalidate_appended(s, (uint8_t)(level + 1),
+                                                p->index >> 10);
                     par->ids[p->index % SF_PAGE_IDS] = id;
                 }
+                p->appended = true;
             }
         }
     }
@@ -3135,13 +3263,10 @@ static bool session_commit_one(SfIndex *index, SfWal *wal, SfSession *s,
     }
     for (uint64_t i = 0; i < top_count; i++)
         id_encode(value + hdr + i * 12, s->top[i]);
-    if (!commit_file_value(index, wal, s->path, value, hdr + payload,
-                           seq_out) ||
-        !sf_wal_sync(wal))
+    uint64_t seq = 0;
+    if (!commit_file_value(index, wal, s->path, value, hdr + payload, &seq))
         return false;
-    session_free_storage(s);
-    memset(s, 0, sizeof *s);
-    return true;
+    return session_finish_commit(index, wal, s, seq, seq_out);
 }
 
 static SfSession *session_open(SfIndex *index, SfWal *wal, const char *path)
@@ -3189,7 +3314,7 @@ static SfSession *session_open(SfIndex *index, SfWal *wal, const char *path)
     if (base_head && base_head->live && base_head->size > 0) {
         uint64_t size = base_head->size;
         if (size > SF_FILE_MAX) {
-            session_free_storage(slot);
+            session_free_storage(index, slot);
             memset(slot, 0, sizeof *slot);
             return NULL;
         }
@@ -3198,34 +3323,34 @@ static SfSession *session_open(SfIndex *index, SfWal *wal, const char *path)
             size_t val_len = 0;
             if (!read_head_record(index, key_slot, base_head, version_buf,
                                   sizeof version_buf, &val, &val_len)) {
-                session_free_storage(slot);
+                session_free_storage(index, slot);
                 memset(slot, 0, sizeof *slot);
                 return NULL;
             }
             SfVersion ver;
             if (!decode_version(val, val_len, &ver) || ver.size != size) {
-                session_free_storage(slot);
+                session_free_storage(index, slot);
                 memset(slot, 0, sizeof *slot);
                 return NULL;
             }
             if (ver.depth == 0) {
                 if (ver.payload_len > SF_SESSION_BUF) {
-                    session_free_storage(slot);
+                    session_free_storage(index, slot);
                     memset(slot, 0, sizeof *slot);
                     return NULL;
                 }
                 memcpy(slot->buf, ver.payload, ver.payload_len);
                 slot->size = size;
             } else {
-                if (!session_alloc_top(slot)) {
-                    session_free_storage(slot);
+                if (!session_alloc_top(index, slot)) {
+                    session_free_storage(index, slot);
                     memset(slot, 0, sizeof *slot);
                     return NULL;
                 }
                 memset(slot->top, 0, SF_PAGE_IDS * sizeof *slot->top);
                 uint64_t top_count = ver.payload_len / 12;
                 if (top_count > SF_PAGE_IDS) {
-                    session_free_storage(slot);
+                    session_free_storage(index, slot);
                     memset(slot, 0, sizeof *slot);
                     return NULL;
                 }
@@ -3240,7 +3365,7 @@ static SfSession *session_open(SfIndex *index, SfWal *wal, const char *path)
             size_t clen = 0;
             if (!load_head(index, key_slot, base_head, &content, &clen) ||
                 clen > SF_SESSION_BUF) {
-                session_free_storage(slot);
+                session_free_storage(index, slot);
                 memset(slot, 0, sizeof *slot);
                 return NULL;
             }
@@ -3249,8 +3374,8 @@ static SfSession *session_open(SfIndex *index, SfWal *wal, const char *path)
             if (size > SF_INLINE_MAX) {
                 // Legacy v2 value larger than the v3 inline limit: keep it as
                 // chunk 0 in a depth-1 tree.
-                if (!session_alloc_top(slot)) {
-                    session_free_storage(slot);
+                if (!session_alloc_top(index, slot)) {
+                    session_free_storage(index, slot);
                     memset(slot, 0, sizeof *slot);
                     return NULL;
                 }
@@ -3313,6 +3438,13 @@ bool sf_index_stage_write(SfIndex *index, SfWal *wal, const char *path,
     SfSession *s = session_open(index, wal, path);
     if (!s)
         return false;
+    if (s->pending_sync) {
+        if (!session_commit_one(index, wal, s, NULL))
+            return false;
+        s = session_open(index, wal, path);
+        if (!s)
+            return false;
+    }
     uint64_t end = offset + len;
     if (end < s->size)
         end = s->size;
@@ -3328,41 +3460,80 @@ bool sf_index_stage_write(SfIndex *index, SfWal *wal, const char *path,
         s->last_used_ms = sf_index_now_ms();
         return true;
     }
-    if (!s->large) {
-        if (!session_switch_large(index, s, end))
+    uint64_t old_size = s->size;
+    bool old_dirty = s->dirty;
+    uint64_t old_lru = s->lru, old_last = s->last_used_ms;
+    if (!s->large && !session_switch_large(index, s, end))
+        return false;
+    // Flush the one buffered chunk first: it keeps the old bytes in the
+    // tree, so rollback only has to restore ids.
+    if (!flush_chunk_buffer(index, wal, s)) {
+        s->size = old_size;
+        s->dirty = old_dirty;
+        s->lru = old_lru;
+        s->last_used_ms = old_last;
+        return false;
+    }
+    uint64_t first = 0, last = 0;
+    SfId *old_ids = NULL;
+    if (len) {
+        first = offset / SF_CHUNK_SIZE;
+        last = (offset + len - 1) / SF_CHUNK_SIZE;
+        if (last - first + 1 > SIZE_MAX / sizeof(SfId)) {
+            s->size = old_size;
+            s->dirty = old_dirty;
+            s->lru = old_lru;
+            s->last_used_ms = old_last;
             return false;
-    } else if (end > s->size) {
-        s->size = end;
+        }
+        size_t nchunks = (size_t)(last - first + 1);
+        old_ids = index_alloc(index, nchunks * sizeof *old_ids);
+        if (!old_ids) {
+            s->size = old_size;
+            s->dirty = old_dirty;
+            s->lru = old_lru;
+            s->last_used_ms = old_last;
+            return false;
+        }
+        for (size_t i = 0; i < nchunks; i++) {
+            if (!session_chunk_id(index, s, first + i, &old_ids[i])) {
+                free(old_ids);
+                s->size = old_size;
+                s->dirty = old_dirty;
+                s->lru = old_lru;
+                s->last_used_ms = old_last;
+                return false;
+            }
+        }
     }
     if (end > s->size)
         s->size = end;
+    size_t flushed = 0;
     uint8_t nd = file_depth(s->size);
     if (nd > s->depth && !session_grow_depth(index, s, nd))
-        return false;
+        goto rollback;
     if (len) {
-        uint64_t first = offset / SF_CHUNK_SIZE;
-        uint64_t last = (offset + len - 1) / SF_CHUNK_SIZE;
         size_t at = 0;
         for (uint64_t ci = first; ci <= last; ci++) {
             if (s->buf_dirty && s->buf_chunk != ci) {
                 if (!flush_chunk_buffer(index, wal, s))
-                    return false;
+                    goto rollback;
+                flushed++;
             }
             if (!s->buf_dirty || s->buf_chunk != ci) {
                 memset(s->buf, 0, SF_CHUNK_SIZE);
                 SfId id;
                 if (!session_chunk_id(index, s, ci, &id))
-                    return false;
+                    goto rollback;
                 s->buf_chunk = ci;
                 s->buf_len = 0;
                 s->buf_dirty = false;
                 if (!id_hole(id)) {
                     const uint8_t *cv = NULL;
                     size_t cvl = 0;
-                    if (!read_dot_chunk(index, id, &cv, &cvl))
-                        return false;
-                    if (cvl > SF_CHUNK_SIZE)
-                        return false;
+                    if (!read_dot_chunk(index, id, &cv, &cvl) ||
+                        cvl > SF_CHUNK_SIZE)
+                        goto rollback;
                     memcpy(s->buf, cv, cvl);
                     s->buf_len = (uint32_t)cvl;
                 }
@@ -3385,7 +3556,20 @@ bool sf_index_stage_write(SfIndex *index, SfWal *wal, const char *path,
     s->dirty = true;
     s->lru = ++index->session_clock;
     s->last_used_ms = sf_index_now_ms();
+    free(old_ids);
     return true;
+rollback:
+    for (size_t i = 0; i < flushed; i++)
+        (void)session_set_chunk_id(index, s, first + i, old_ids[i]);
+    s->buf_dirty = false;
+    s->buf_chunk = UINT64_MAX;
+    s->buf_len = 0;
+    s->size = old_size;
+    s->dirty = old_dirty;
+    s->lru = old_lru;
+    s->last_used_ms = old_last;
+    free(old_ids);
+    return false;
 }
 
 static bool session_large_to_small(SfIndex *index, SfWal *wal, SfSession *s,
@@ -3406,13 +3590,7 @@ static bool session_large_to_small(SfIndex *index, SfWal *wal, SfSession *s,
         memset(s->buf + new_size, 0, (size_t)(SF_SESSION_BUF - new_size));
     free(s->top);
     s->top = NULL;
-    for (uint32_t i = 0; i < s->page_count; i++)
-        free(s->pages[i]);
-    free(s->pages);
-    free(s->page_hash);
-    s->pages = NULL;
-    s->page_hash = NULL;
-    s->page_count = s->page_cap = s->hash_cap = 0;
+    session_free_pages(index, s);
     s->large = false;
     s->depth = 0;
     s->buf_chunk = UINT64_MAX;
@@ -3446,6 +3624,13 @@ bool sf_index_stage_truncate(SfIndex *index, SfWal *wal, const char *path,
         if (!s)
             return false;
     }
+    if (s->pending_sync) {
+        if (!session_commit_one(index, wal, s, NULL))
+            return false;
+        s = session_open(index, wal, path);
+        if (!s)
+            return false;
+    }
     if (!s->large && size <= SF_INLINE_MAX) {
         if (size > s->size)
             memset(s->buf + s->size, 0, (size_t)(size - s->size));
@@ -3458,11 +3643,13 @@ bool sf_index_stage_truncate(SfIndex *index, SfWal *wal, const char *path,
         return true;
     }
     if (!s->large) {
-        uint64_t old = s->size;
         if (!session_switch_large(index, s, size))
             return false;
-        (void)old;
-    } else if (size <= SF_INLINE_MAX) {
+        s->lru = ++index->session_clock;
+        s->last_used_ms = sf_index_now_ms();
+        return true;
+    }
+    if (size <= SF_INLINE_MAX) {
         if (!session_large_to_small(index, wal, s, size))
             return false;
         s->lru = ++index->session_clock;
@@ -3471,10 +3658,10 @@ bool sf_index_stage_truncate(SfIndex *index, SfWal *wal, const char *path,
     }
     uint64_t old_size = s->size;
     if (size > old_size) {
-        s->size = size;
         uint8_t nd = file_depth(size);
         if (nd > s->depth && !session_grow_depth(index, s, nd))
             return false;
+        s->size = size;
         s->dirty = true;
         s->lru = ++index->session_clock;
         s->last_used_ms = sf_index_now_ms();
@@ -3484,15 +3671,16 @@ bool sf_index_stage_truncate(SfIndex *index, SfWal *wal, const char *path,
         s->dirty = true;
         return true;
     }
-    // Shrink inside the large representation.
-    s->size = size;
+    // Shrink inside the large representation. Flush and read the trimmed
+    // chunk before clearing anything, so a failure changes nothing visible.
     if (!flush_chunk_buffer(index, wal, s))
         return false;
-    if (!session_clear_beyond(index, s, size))
-        return false;
+    bool trim = false;
+    uint64_t last = 0;
+    uint32_t allowed = 0;
     if (size % SF_CHUNK_SIZE != 0) {
-        uint64_t last = size / SF_CHUNK_SIZE;
-        uint64_t allowed = size - last * SF_CHUNK_SIZE;
+        last = size / SF_CHUNK_SIZE;
+        allowed = (uint32_t)(size - last * SF_CHUNK_SIZE);
         SfId id;
         if (!session_chunk_id(index, s, last, &id))
             return false;
@@ -3504,12 +3692,18 @@ bool sf_index_stage_truncate(SfIndex *index, SfWal *wal, const char *path,
             if (cvl > allowed) {
                 memset(s->buf, 0, SF_CHUNK_SIZE);
                 memcpy(s->buf, cv, (size_t)allowed);
-                s->buf_len = (uint32_t)allowed;
-                s->buf_chunk = last;
-                s->buf_dirty = true;
+                trim = true;
             }
         }
     }
+    if (!session_clear_beyond(index, s, size))
+        return false;
+    if (trim) {
+        s->buf_chunk = last;
+        s->buf_len = allowed;
+        s->buf_dirty = true;
+    }
+    s->size = size;
     s->dirty = true;
     s->lru = ++index->session_clock;
     s->last_used_ms = sf_index_now_ms();
@@ -3585,7 +3779,9 @@ static bool discard_new_session(SfIndex *index, const char *path, bool existed)
         return false;
     SfSession *s = session_find(index, path);
     if (s) {
-        free(s->buf);
+        if (s->pending_sync)
+            return false;
+        session_free_storage(index, s);
         memset(s, 0, sizeof *s);
     }
     return true;

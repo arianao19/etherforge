@@ -480,6 +480,29 @@ static void test_sessions(void)
     sf_index_init(&index_state);
 }
 
+// Compaction and reclaim refuse to run while a session holds staged data.
+static void test_compact_sessions(void)
+{
+    char tmp[32];
+    fresh(tmp);
+    SfWal wal;
+    sf_index_init(&index_state);
+    assert(sf_wal_open(&wal, tmp, true, true) &&
+           sf_index_load(&index_state, &wal));
+    assert(sf_index_write(&index_state, &wal, "/base", 0, "a", 1, NULL));
+    assert(sf_index_stage_write(&index_state, &wal, "/open", 0, "b", 1));
+    uint64_t tip = wal.next_seq, syncs = wal.sync_count;
+    assert(!sf_index_compact(&index_state, &wal, tmp));
+    assert(!sf_index_reclaim(&index_state, &wal, tmp));
+    assert(wal.next_seq == tip && wal.sync_count == syncs);
+    assert(sf_index_session_dirty(&index_state, "/open"));
+    assert(sf_index_session_commit(&index_state, &wal, "/open"));
+    assert(sf_index_compact(&index_state, &wal, tmp));
+    expect_value("/open", "b");
+    assert(sf_wal_close(&wal) && unlink(tmp) == 0);
+    sf_index_init(&index_state);
+}
+
 // Power-loss cut at every record boundary and inside each record of a script
 // of multi-write sessions: the visible state is the last committed state.
 static void test_session_powerloss(void)
@@ -1454,6 +1477,7 @@ int main(int argc, char **argv)
     test_read_checks();
     test_alloc_failure();
     test_sessions();
+    test_compact_sessions();
     test_session_powerloss();
     test_conflicts();
     test_million_churn();
