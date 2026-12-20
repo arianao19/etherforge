@@ -741,6 +741,8 @@ static int make_node(Call *c, bool mkdir)
         status = child_path(&dir, name, name_len, &obj);
     if (!status)
         exists = sf_index_exists(c->nfs->index, obj.path, &obj.is_dir);
+    if (!status && sattr.set_size && sattr.size > SF_FILE_MAX)
+        status = NFS3ERR_FBIG;
     if (status) {
     } else if (mkdir) {
         if (exists)
@@ -759,13 +761,10 @@ static int make_node(Call *c, bool mkdir)
     } else if (how == CREATE_EXCLUSIVE) {
         excl_remember(c->nfs, &obj, verf);
     }
-    if (!status && sattr.set_size) {
-        if (sattr.size > SF_FILE_MAX)
-            status = NFS3ERR_FBIG;
-        else if (!sf_index_truncate(c->nfs->index, c->nfs->wal, obj.path,
-                                    sattr.size, NULL))
-            status = write_error(c->nfs, obj.path, 0);
-    }
+    if (!status && sattr.set_size &&
+        !sf_index_truncate(c->nfs->index, c->nfs->wal, obj.path, sattr.size,
+                           NULL))
+        status = write_error(c->nfs, obj.path, 0);
     put32(c->o, status);
     if (!status) {
         put32(c->o, 1);

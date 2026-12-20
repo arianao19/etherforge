@@ -884,6 +884,7 @@ static void test_create_modes(const Fh *root)
     assert(read_at(&fh, 0, 8, buf, &eof, &status) == 3 &&
            !memcmp(buf, "\0\0\0", 3));
     assert(make(root, "huge", 1, 0, SF_FILE_MAX + 1, NULL) == FBIG);
+    assert(lookup(root, "huge", 4, NULL) == NOENT);
     // EXCLUSIVE: a replay with the same verifier succeeds, others fail.
     assert(make(root, "x", 2, 77, -1, &fh) == OK);
     assert(make(root, "x", 2, 77, -1, &again) == OK && same_fh(&fh, &again));

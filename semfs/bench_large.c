@@ -106,6 +106,21 @@ int main(int argc, char **argv)
         return 4;
     report("4 KiB appends, 1 session", seconds() - t,
            wal_bytes() - before, appends * 4096);
+    // Sixteen 4 KiB writes over one existing 64 KiB chunk in one session.
+    if (!sf_index_stage_write(&index_state, &wal, "/sixteen", 0, buf,
+                              SF_CHUNK_SIZE) ||
+        !sf_index_session_commit(&index_state, &wal, "/sixteen"))
+        return 4;
+    before = wal_bytes();
+    t = seconds();
+    for (uint64_t i = 0; i < 16; i++)
+        if (!sf_index_stage_write(&index_state, &wal, "/sixteen", i * 4096,
+                                  buf, 4096))
+            return 4;
+    if (!sf_index_session_commit(&index_state, &wal, "/sixteen"))
+        return 4;
+    report("16 x 4 KiB writes, 1 chunk", seconds() - t,
+           wal_bytes() - before, 16 * 4096);
     // 4 KiB appends, one commit (fsync) each (sample 256 = 1 MiB).
     uint64_t each = 256;
     before = wal_bytes();

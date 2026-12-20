@@ -256,6 +256,49 @@ static void remote_v3(SfWal *target, uint32_t origin, uint64_t oseq,
     assert(sf_wal_close(&peer) && unlink(scratch) == 0);
 }
 
+static void remote_v2(SfWal *target, uint32_t origin, uint64_t oseq,
+                      uint64_t lamport, const char *path, const char *data,
+                      size_t len)
+{
+    char scratch[32];
+    fresh(scratch);
+    SfWal peer;
+    assert(sf_wal_open(&peer, scratch, true, true));
+    uint8_t key[SF_WAL_KEY_MAX];
+    size_t plen = strlen(path);
+    key[0] = 'p';
+    memcpy(key + 1, path, plen);
+    SfStamp stamp = {origin, oseq, lamport};
+    assert(sf_wal_append_version(&peer, 2, &stamp, SF_WAL_PUT, key, plen + 1,
+                                 data, len, NULL));
+    static uint8_t record[SF_WAL_RECORD_MAX];
+    size_t rlen = 0;
+    assert(sf_wal_read(&peer, 1, record, sizeof record, &rlen));
+    assert(sf_index_commit_remote(&index_state, target, record, rlen) ==
+           SF_INDEX_REMOTE_APPLIED);
+    assert(sf_wal_close(&peer) && unlink(scratch) == 0);
+}
+
+typedef struct {
+    char full[8][SF_WAL_KEY_MAX];
+    char orig[8][SF_WAL_KEY_MAX];
+    unsigned count;
+} ConflictList;
+
+static void collect_conflict(void *ctx, const char *derived, const char *path,
+                             bool hidden, uint32_t origin, uint64_t oseq,
+                             uint64_t mtime)
+{
+    (void)hidden, (void)origin, (void)oseq, (void)mtime;
+    ConflictList *list = ctx;
+    if (list->count >= 8 || strlen(derived) >= SF_WAL_KEY_MAX ||
+        strlen(path) >= SF_WAL_KEY_MAX)
+        return;
+    strcpy(list->full[list->count], derived);
+    strcpy(list->orig[list->count], path);
+    list->count++;
+}
+
 static void test_conflicts(void)
 {
     char tmp[32];
@@ -376,6 +419,115 @@ static void test_conflicts(void)
     sf_index_init(&index_state);
 }
 
+// A legacy v2 base killed by v3 A then replaced by v3 B stays reconstructible
+// across reclaim.
+static void test_legacy_kill_reclaim(void)
+{
+    char tmp[32];
+    fresh(tmp);
+    SfWal wal;
+    sf_index_init(&index_state);
+    assert(sf_wal_open(&wal, tmp, true, true) &&
+           sf_index_load(&index_state, &wal));
+    remote_v2(&wal, 101, 1, 1, "/chain", "v2", 2);
+    SfStamp b2 = {101, 1, 1}, ba = {101, 2, 2};
+    remote_v3(&wal, 101, 2, 2, "/chain", "A", 1, 1000, true, &b2);
+    remote_v3(&wal, 101, 3, 3, "/chain", "B", 1, 1000, true, &ba);
+    expect_value("/chain", "B");
+    assert(sf_index_reclaim(&index_state, &wal, tmp));
+    expect_value("/chain", "B");
+    assert(sf_wal_close(&wal) && sf_wal_open(&wal, tmp, false, false) &&
+           sf_index_load(&index_state, &wal));
+    expect_value("/chain", "B");
+    assert(sf_wal_close(&wal) && unlink(tmp) == 0);
+    sf_index_init(&index_state);
+}
+
+// Saturated timestamps that format the same still need distinct conflict names.
+static void test_conflict_saturated_mtime(void)
+{
+    char tmp[32];
+    fresh(tmp);
+    SfWal wal;
+    sf_index_init(&index_state);
+    assert(sf_wal_open(&wal, tmp, true, true) &&
+           sf_index_load(&index_state, &wal));
+    uint64_t t1 = UINT64_C(253402300800), t2 = t1 + 3600;
+    remote_v3(&wal, 101, 1, 1, "/sat", "a", 1, t1, false, NULL);
+    remote_v3(&wal, 101, 2, 2, "/sat", "b", 1, t2, false, NULL);
+    remote_v3(&wal, 101, 3, 3, "/sat", "c", 1, t1, false, NULL);
+    expect_value("/sat", "c");
+    expect_value("/sat.sync-conflict-99991231-235959-00000065-1", "a");
+    expect_value("/sat.sync-conflict-99991231-235959-00000065-2", "b");
+    assert(sf_wal_close(&wal) && unlink(tmp) == 0);
+    sf_index_init(&index_state);
+}
+
+// Renaming one conflict head over another from the same original path must
+// delete the target head even when both share oseq.
+static void test_conflict_rename_oseq(void)
+{
+    char tmp[32];
+    fresh(tmp);
+    SfWal wal;
+    sf_index_init(&index_state);
+    assert(sf_wal_open(&wal, tmp, true, true) &&
+           sf_index_load(&index_state, &wal));
+    remote_v3(&wal, 101, 1, 1, "/r.txt", "A", 1, 1000000000, false, NULL);
+    remote_v3(&wal, 202, 1, 2, "/r.txt", "B", 1, 1000000000, false, NULL);
+    remote_v3(&wal, 303, 1, 3, "/r.txt", "C", 1, 1000000000, false, NULL);
+    const char *src = "/r.sync-conflict-20010909-014640-00000065.txt";
+    const char *tgt = "/r.sync-conflict-20010909-014640-000000ca.txt";
+    expect_value("/r.txt", "C");
+    expect_value(src, "A");
+    expect_value(tgt, "B");
+    assert(sf_index_rename(&index_state, &wal, src, tgt, NULL, NULL));
+    expect_value(tgt, "A");
+    expect_value("/r.txt", "C");
+    assert(sf_index_remove(&index_state, &wal, tgt, NULL));
+    bool is_dir = false;
+    assert(!sf_index_exists(&index_state, tgt, &is_dir));
+    expect_value("/r.txt", "C");
+    assert(sf_wal_close(&wal) && unlink(tmp) == 0);
+    sf_index_init(&index_state);
+}
+
+// A deep parent without room for the suffix still reports the conflict.
+static void test_conflict_deep_suffix(void)
+{
+    char tmp[32];
+    fresh(tmp);
+    SfWal wal;
+    sf_index_init(&index_state);
+    assert(sf_wal_open(&wal, tmp, true, true) &&
+           sf_index_load(&index_state, &wal));
+    char deep[SF_WAL_KEY_MAX], expected[SF_WAL_KEY_MAX + 2];
+    size_t plen = 0;
+    deep[plen++] = '/';
+    for (int c = 0; c < 5; c++) {
+        if (c)
+            deep[plen++] = '/';
+        memset(deep + plen, 'd', 198);
+        plen += 198;
+    }
+    deep[plen++] = '/';
+    memcpy(deep + plen, "file", 4);
+    plen += 4;
+    deep[plen] = 0;
+    assert(plen == 1000);
+    remote_v3(&wal, 101, 1, 1, deep, "one", 3, 1000000000, false, NULL);
+    remote_v3(&wal, 202, 1, 2, deep, "two", 3, 1000000000, false, NULL);
+    snprintf(expected, sizeof expected, "%s.", deep);
+    ConflictList list;
+    memset(&list, 0, sizeof list);
+    assert(sf_index_conflicts(&index_state, collect_conflict, &list));
+    assert(list.count == 1 && !strcmp(list.orig[0], deep) &&
+           !strcmp(list.full[0], expected));
+    expect_value(deep, "two");
+    assert(sf_wal_close(&wal) && unlink(tmp) == 0);
+    sf_index_init(&index_state);
+}
+
 // One million entries: heap growth, replay, delete churn and slot reuse.
 static void test_million_churn(void)
 {
@@ -480,24 +632,44 @@ static void test_sessions(void)
     sf_index_init(&index_state);
 }
 
-typedef struct {
-    char full[8][SF_WAL_KEY_MAX];
-    char orig[8][SF_WAL_KEY_MAX];
-    unsigned count;
-} ConflictList;
-
-static void collect_conflict(void *ctx, const char *derived, const char *path,
-                             bool hidden, uint32_t origin, uint64_t oseq,
-                             uint64_t mtime)
+static void test_stage_failure_discards(void)
 {
-    (void)hidden, (void)origin, (void)oseq, (void)mtime;
-    ConflictList *list = ctx;
-    if (list->count >= 8 || strlen(derived) >= SF_WAL_KEY_MAX ||
-        strlen(path) >= SF_WAL_KEY_MAX)
-        return;
-    strcpy(list->full[list->count], derived);
-    strcpy(list->orig[list->count], path);
-    list->count++;
+    char tmp[32];
+    fresh(tmp);
+    SfWal wal;
+    sf_index_init(&index_state);
+    assert(sf_wal_open(&wal, tmp, true, true) &&
+           sf_index_load(&index_state, &wal));
+    assert(sf_index_write(&index_state, &wal, "/old", 0, "keep", 4, NULL));
+    assert(sf_index_write(&index_state, &wal, "/tr", 0, "keep", 4, NULL));
+    static uint8_t big[SF_CHUNK_SIZE + 1];
+    memset(big, 'x', sizeof big);
+    for (int op = 0; op < 3; op++) {
+        sf_index_set_alloc_fail(&index_state, 0);
+        bool ok;
+        if (op == 0)
+            ok = sf_index_stage_write(&index_state, &wal, "/new", 0, big,
+                                      sizeof big);
+        else if (op == 1)
+            ok = sf_index_stage_write(&index_state, &wal, "/old", 0, big,
+                                      sizeof big);
+        else
+            ok = sf_index_stage_truncate(&index_state, &wal, "/tr",
+                                         UINT64_C(1) << 40);
+        sf_index_set_alloc_fail(&index_state, -1);
+        assert(!ok);
+        assert(sf_index_session_count(&index_state) == 0);
+    }
+    uint64_t now = sf_index_now_ms();
+    assert(sf_index_sessions_tick(&index_state, &wal,
+                                  now + SF_SESSION_IDLE_MS + 1000));
+    bool is_dir = false;
+    assert(!sf_index_exists(&index_state, "/new", &is_dir));
+    expect_value("/old", "keep");
+    expect_value("/tr", "keep");
+    assert(sf_index_session_count(&index_state) == 0);
+    assert(sf_wal_close(&wal) && unlink(tmp) == 0);
+    sf_index_init(&index_state);
 }
 
 // Long extensions and deep parents stay visible in the conflict name space;
@@ -1760,11 +1932,16 @@ int main(int argc, char **argv)
     test_read_checks();
     test_alloc_failure();
     test_sessions();
+    test_stage_failure_discards();
     test_reserve_preserves_sessions();
     test_compact_sessions();
     test_session_powerloss();
     test_conflicts();
     test_conflict_name_edges();
+    test_legacy_kill_reclaim();
+    test_conflict_saturated_mtime();
+    test_conflict_rename_oseq();
+    test_conflict_deep_suffix();
     test_million_churn();
     char tmp[] = "/tmp/semfs-index-XXXXXX";
     int fd = mkstemp(tmp);

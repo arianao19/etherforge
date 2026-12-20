@@ -660,6 +660,39 @@ static void test_staging_rollback(void)
     sf_index_init(&index_state);
 }
 
+static void test_sequential_write_amplification(void)
+{
+    char tmp[32];
+    fresh_file(tmp);
+    sf_index_init(&index_state);
+    assert(sf_wal_open(&wal, tmp, true, true) &&
+           sf_index_load(&index_state, &wal));
+    static uint8_t data[4096];
+    uint64_t before = wal.valid_end;
+    for (unsigned i = 0; i < 16; i++) {
+        memset(data, (int)('a' + i), sizeof data);
+        assert(sf_index_stage_write(&index_state, &wal, "/seq",
+                                    (uint64_t)i * sizeof data, data,
+                                    sizeof data));
+    }
+    assert(sf_index_session_commit(&index_state, &wal, "/seq"));
+    uint64_t bytes = wal.valid_end - before;
+    assert(bytes <= SF_CHUNK_SIZE + 1024);
+    for (unsigned i = 0; i < 16; i++)
+        assert(read_at("/seq", (uint64_t)i * sizeof data) ==
+               (uint8_t)('a' + i));
+    assert(read_at("/seq", 16 * (uint64_t)sizeof data - 1) ==
+           (uint8_t)('a' + 15));
+    // A zero-length write past EOF succeeds without opening a session.
+    assert(sf_index_write(&index_state, &wal, "/z", 0, "abc", 3, NULL));
+    uint64_t size = 0;
+    assert(sf_index_stage_write(&index_state, &wal, "/z", 1000000, NULL, 0));
+    assert(sf_index_size(&index_state, "/z", &size) && size == 3);
+    assert(sf_index_session_count(&index_state) == 0);
+    assert(sf_wal_close(&wal) && unlink(tmp) == 0);
+    sf_index_init(&index_state);
+}
+
 int main(void)
 {
     test_model();
@@ -669,6 +702,7 @@ int main(void)
     test_commit_retry_after_page_link();
     test_pending_sync();
     test_staging_rollback();
+    test_sequential_write_amplification();
     puts("file tests passed");
     return 0;
 }

@@ -69,6 +69,8 @@ static bool append_apply_version(SfIndex *index, SfWal *wal,
                                  unsigned op, const uint8_t *key,
                                  size_t key_len, const uint8_t *value,
                                  size_t value_len, uint64_t *seq_out);
+static bool discard_new_session(SfIndex *index, const char *path,
+                                bool existed);
 
 
 #ifdef _WIN32
@@ -1699,8 +1701,10 @@ bool sf_index_apply(void *ctx, unsigned op, uint64_t seq, unsigned version,
 
 typedef struct {
     SfIndex *index;
-    bool reclaim;
+    bool reclaim, failed;
     uint8_t *reach[SF_INDEX_ORIGINS_MAX];
+    SfStamp *chain;
+    size_t chain_count, chain_cap;
 } CompactCtx;
 
 static bool head_has_stamp(const SfIndexSlot *slot, const SfStamp *stamp,
@@ -1804,6 +1808,65 @@ static void free_reachable(CompactCtx *c)
         free(c->reach[i]);
         c->reach[i] = NULL;
     }
+    free(c->chain);
+    c->chain = NULL;
+    c->chain_count = c->chain_cap = 0;
+}
+
+static bool stamp_equal(const SfStamp *a, const SfStamp *b)
+{
+    return a->origin == b->origin && a->oseq == b->oseq &&
+           a->lamport == b->lamport;
+}
+
+static bool compact_record_base(const uint8_t *record, size_t record_len,
+                                unsigned version, unsigned op, SfStamp *base)
+{
+    const uint8_t *value = NULL;
+    size_t value_len = 0;
+    if (version != 3 ||
+        !sf_wal_parse_record(record, record_len, NULL, NULL, NULL, NULL,
+                             &value, &value_len))
+        return false;
+    if (op == SF_WAL_PUT) {
+        SfVersion ver;
+        if (!value || !decode_version(value, value_len, &ver) || !ver.has_base)
+            return false;
+        *base = ver.base;
+        return true;
+    }
+    if (op == SF_WAL_DELETE && value_len == 20 && value) {
+        base->origin = get_be32(value);
+        base->oseq = get_be64(value + 4);
+        base->lamport = get_be64(value + 12);
+        return true;
+    }
+    return false;
+}
+
+static bool compact_chain_has(const CompactCtx *c, const SfStamp *stamp)
+{
+    for (size_t i = 0; i < c->chain_count; i++)
+        if (stamp_equal(&c->chain[i], stamp))
+            return true;
+    return false;
+}
+
+static void compact_chain_add(CompactCtx *c, const SfStamp *stamp)
+{
+    if (compact_chain_has(c, stamp))
+        return;
+    if (c->chain_count == c->chain_cap) {
+        size_t cap = c->chain_cap ? c->chain_cap * 2 : 16;
+        SfStamp *grown = realloc(c->chain, cap * sizeof *grown);
+        if (!grown) {
+            c->failed = true;
+            return;
+        }
+        c->chain = grown;
+        c->chain_cap = cap;
+    }
+    c->chain[c->chain_count++] = *stamp;
 }
 
 // A write still shows if its key's slot holds its stamp. Legacy deletes at
@@ -1815,7 +1878,6 @@ static bool compact_keep(void *ctx, unsigned version, const uint8_t *record,
                          size_t record_len, unsigned op, const SfStamp *stamp,
                          const uint8_t *key, size_t key_len)
 {
-    (void)record, (void)record_len;
     CompactCtx *c = ctx;
     SfIndex *index = c->index;
     if (op == SF_WAL_DELETE && stamp->lamport == index->gc_watermark)
@@ -1830,13 +1892,28 @@ static bool compact_keep(void *ctx, unsigned version, const uint8_t *record,
                    c->reach[oi][stamp->oseq - 1];
         }
         const SfIndexSlot *slot = find_slot(index, key, key_len);
-        if (head_has_stamp(slot, stamp, 3))
+        bool is_head = head_has_stamp(slot, stamp, 3);
+        bool linked = false;
+        if (slot && slot->has_v2_kill && key_len > 1 && key[0] == 'p') {
+            SfStamp base;
+            if (compact_record_base(record, record_len, version, op, &base) &&
+                (stamp_equal(&base, &slot->v2_kill) ||
+                 compact_chain_has(c, &base))) {
+                linked = true;
+                compact_chain_add(c, stamp);
+            }
+        }
+        if (is_head || linked)
             return true;
         if (c->reclaim)
             return false;
         return stamp->lamport > index->gc_horizon;
     }
-    return head_has_stamp(find_slot(index, key, key_len), stamp, 2);
+    const SfIndexSlot *slot = find_slot(index, key, key_len);
+    if (slot && slot->has_v2_kill && key_len > 1 && key[0] == 'p' &&
+        stamp_equal(stamp, &slot->v2_kill))
+        return true;
+    return head_has_stamp(slot, stamp, 2);
 }
 
 // Slots GC must keep. When droppable tombstones go depends on when the
@@ -1927,6 +2004,11 @@ static bool compact_impl(SfIndex *index, SfWal *wal, const char *path,
               (unlink(tmp) < 0 && errno == ENOENT) &&
               (!reclaim || prepare_reachable(&ctx)) &&
               sf_wal_compact_to(wal, tmp, compact_keep, &ctx, &copy);
+    if (ok && ctx.failed) {
+        sf_wal_close(&copy);
+        unlink(tmp);
+        ok = false;
+    }
     free_reachable(&ctx);
     if (!ok)
         return false;
@@ -2305,11 +2387,15 @@ static bool slot_conflict_oseq(const SfIndexSlot *slot)
     for (uint32_t i = 0; i < slot->head_count; i++) {
         if (i == main_idx || !slot->heads[i].live)
             continue;
+        char ti[16];
+        format_utc(slot->heads[i].mtime, ti);
         for (uint32_t j = i + 1; j < slot->head_count; j++) {
-            if (j == main_idx || !slot->heads[j].live)
+            if (j == main_idx || !slot->heads[j].live ||
+                slot->heads[i].stamp.origin != slot->heads[j].stamp.origin)
                 continue;
-            if (slot->heads[i].mtime == slot->heads[j].mtime &&
-                slot->heads[i].stamp.origin == slot->heads[j].stamp.origin)
+            char tj[16];
+            format_utc(slot->heads[j].mtime, tj);
+            if (!memcmp(ti, tj, sizeof ti))
                 return true;
         }
     }
@@ -2384,11 +2470,42 @@ static bool conflict_name_raw(const SfIndex *index, const SfIndexSlot *slot,
     return true;
 }
 
+typedef struct {
+    const SfIndex *index;
+    uint8_t *flags;
+    bool enabled;
+} SlotOseqCache;
+
+static bool slot_oseq_cached(SlotOseqCache *cache, uint32_t index)
+{
+    if (!cache->enabled)
+        return slot_conflict_oseq(&cache->index->slots[index]);
+    if (!cache->flags) {
+        cache->flags = cache->index->entry_count
+                           ? calloc(cache->index->entry_count, 1)
+                           : NULL;
+        if (!cache->flags) {
+            cache->enabled = false;
+            return slot_conflict_oseq(&cache->index->slots[index]);
+        }
+    }
+    if (!cache->flags[index])
+        cache->flags[index] =
+            slot_conflict_oseq(&cache->index->slots[index]) ? 2 : 1;
+    return cache->flags[index] == 2;
+}
+
+static void slot_oseq_done(SlotOseqCache *cache)
+{
+    free(cache->flags);
+    cache->flags = NULL;
+}
+
 // Another truncated derived name in the same directory with the same base
 // means both use the head dot so replicas agree on distinct names.
 static bool conflict_name_collides(const SfIndex *index,
                                    const SfIndexSlot *slot, const char *name,
-                                   size_t name_len)
+                                   size_t name_len, SlotOseqCache *cache)
 {
     const char *path = (const char *)slot_key(index, slot) + 1;
     size_t path_len = slot->key_len - 1, parent_len = 0;
@@ -2416,7 +2533,7 @@ static bool conflict_name_collides(const SfIndex *index,
             }
         if (sp_parent != parent_len || memcmp(sp, path, parent_len))
             continue;
-        if (slot_conflict_oseq(s))
+        if (slot_oseq_cached(cache, i))
             continue;
         uint32_t main_idx = slot_main_index(s);
         for (uint32_t h = 0; h < s->head_count; h++) {
@@ -2435,7 +2552,7 @@ static bool conflict_name_collides(const SfIndex *index,
 // Builds the derived conflict basename for one live extra head.
 static bool conflict_basename(const SfIndex *index, const SfIndexSlot *slot,
                               uint32_t head_idx, bool slot_oseq, char *out,
-                              size_t cap)
+                              size_t cap, SlotOseqCache *cache)
 {
     if (head_idx >= slot->head_count || !slot->heads[head_idx].live)
         return false;
@@ -2446,7 +2563,7 @@ static bool conflict_basename(const SfIndex *index, const SfIndexSlot *slot,
                            &truncated))
         return false;
     if (!slot_oseq && truncated &&
-        conflict_name_collides(index, slot, out, strlen(out)))
+        conflict_name_collides(index, slot, out, strlen(out), cache))
         return conflict_name_raw(index, slot, head_idx, true, out, cap, NULL);
     return true;
 }
@@ -2508,6 +2625,7 @@ static bool resolve_conflict(SfIndex *index, const char *path,
     if (raw_real_exists(index, path, &is_dir))
         return false; // a real path hides the derived one
     char name[256];
+    SlotOseqCache cache = {index, NULL, false};
     for (uint32_t i = 0; i < index->entry_count; i++) {
         SfIndexSlot *slot = &index->slots[i];
         if (!slot->live || slot->key_len < 3)
@@ -2531,7 +2649,8 @@ static bool resolve_conflict(SfIndex *index, const char *path,
             continue;
         bool oseq = slot_conflict_oseq(slot);
         for (uint32_t h = 0; h < slot->head_count; h++) {
-            if (!conflict_basename(index, slot, h, oseq, name, sizeof name))
+            if (!conflict_basename(index, slot, h, oseq, name, sizeof name,
+                                   &cache))
                 continue;
             if (strlen(name) == base_len && !memcmp(name, base, base_len)) {
                 if (slot_out)
@@ -2561,11 +2680,11 @@ static void path_key_build(uint8_t *key, const char *path, size_t *key_len,
 // Writes the derived full path of a head into out when it fits.
 static bool conflict_full_path(const SfIndex *index, const SfIndexSlot *slot,
                                uint32_t head_idx, bool slot_oseq, char *out,
-                               size_t cap)
+                               size_t cap, SlotOseqCache *cache)
 {
     char base[256];
     if (!conflict_basename(index, slot, head_idx, slot_oseq, base,
-                           sizeof base))
+                           sizeof base, cache))
         return false;
     const char *path = (const char *)slot_key(index, slot) + 1;
     size_t path_len = slot->key_len - 1;
@@ -3825,14 +3944,31 @@ bool sf_index_stage_write(SfIndex *index, SfWal *wal, const char *path,
         return false;
     if (index->frozen || sf_index_retired(index, index->self, NULL))
         return false;
+    if (!len) {
+        bool is_dir = false;
+        if (session_find(index, path) ||
+            sf_index_exists(index, path, &is_dir))
+            return true;
+        SfSession *s = session_open(index, wal, path);
+        if (!s)
+            return false;
+        s->dirty = true;
+        s->lru = ++index->session_clock;
+        s->last_used_ms = sf_index_now_ms();
+        return true;
+    }
     if (!materialize_conflict(index, wal, path))
         return false;
+    bool fresh = session_find(index, path) == NULL;
     SfSession *s = session_open(index, wal, path);
     if (!s)
         return false;
     if (s->pending_sync) {
-        if (!session_commit_one(index, wal, s, NULL))
+        if (!session_commit_one(index, wal, s, NULL)) {
+            if (fresh)
+                (void)discard_new_session(index, path, false);
             return false;
+        }
         s = session_open(index, wal, path);
         if (!s)
             return false;
@@ -3843,8 +3979,7 @@ bool sf_index_stage_write(SfIndex *index, SfWal *wal, const char *path,
     if (!s->large && end <= SF_INLINE_MAX) {
         if (offset > s->size)
             memset(s->buf + s->size, 0, (size_t)(offset - s->size));
-        if (len)
-            memcpy(s->buf + offset, data, len);
+        memcpy(s->buf + offset, data, len);
         if (end > s->size)
             s->size = end;
         s->dirty = true;
@@ -3855,8 +3990,33 @@ bool sf_index_stage_write(SfIndex *index, SfWal *wal, const char *path,
     uint64_t old_size = s->size;
     bool old_dirty = s->dirty;
     uint64_t old_lru = s->lru, old_last = s->last_used_ms;
-    if (!s->large && !session_switch_large(index, s, end))
+    if (!s->large && !session_switch_large(index, s, end)) {
+        if (fresh)
+            (void)discard_new_session(index, path, false);
         return false;
+    }
+    uint64_t first = offset / SF_CHUNK_SIZE;
+    uint64_t last = (offset + len - 1) / SF_CHUNK_SIZE;
+    if (first == last && s->buf_dirty && s->buf_chunk == first) {
+        uint8_t nd = file_depth(end);
+        if (nd > s->depth && !session_grow_depth(index, s, nd)) {
+            if (fresh)
+                (void)discard_new_session(index, path, false);
+            return false;
+        }
+        uint64_t chunk_start = first * SF_CHUNK_SIZE;
+        uint64_t local = offset - chunk_start;
+        if (local + len > s->buf_len)
+            s->buf_len = (uint32_t)(local + len);
+        memcpy(s->buf + local, data, len);
+        if (end > s->size)
+            s->size = end;
+        s->buf_dirty = true;
+        s->dirty = true;
+        s->lru = ++index->session_clock;
+        s->last_used_ms = sf_index_now_ms();
+        return true;
+    }
     // Flush the one buffered chunk first: it keeps the old bytes in the
     // tree, so rollback only has to restore ids.
     if (!flush_chunk_buffer(index, wal, s)) {
@@ -3864,38 +4024,41 @@ bool sf_index_stage_write(SfIndex *index, SfWal *wal, const char *path,
         s->dirty = old_dirty;
         s->lru = old_lru;
         s->last_used_ms = old_last;
+        if (fresh)
+            (void)discard_new_session(index, path, false);
         return false;
     }
-    uint64_t first = 0, last = 0;
     SfId *old_ids = NULL;
-    if (len) {
-        first = offset / SF_CHUNK_SIZE;
-        last = (offset + len - 1) / SF_CHUNK_SIZE;
-        if (last - first + 1 > SIZE_MAX / sizeof(SfId)) {
+    if (last - first + 1 > SIZE_MAX / sizeof(SfId)) {
+        s->size = old_size;
+        s->dirty = old_dirty;
+        s->lru = old_lru;
+        s->last_used_ms = old_last;
+        if (fresh)
+            (void)discard_new_session(index, path, false);
+        return false;
+    }
+    size_t nchunks = (size_t)(last - first + 1);
+    old_ids = index_alloc(index, nchunks * sizeof *old_ids);
+    if (!old_ids) {
+        s->size = old_size;
+        s->dirty = old_dirty;
+        s->lru = old_lru;
+        s->last_used_ms = old_last;
+        if (fresh)
+            (void)discard_new_session(index, path, false);
+        return false;
+    }
+    for (size_t i = 0; i < nchunks; i++) {
+        if (!session_chunk_id(index, s, first + i, &old_ids[i])) {
+            free(old_ids);
             s->size = old_size;
             s->dirty = old_dirty;
             s->lru = old_lru;
             s->last_used_ms = old_last;
+            if (fresh)
+                (void)discard_new_session(index, path, false);
             return false;
-        }
-        size_t nchunks = (size_t)(last - first + 1);
-        old_ids = index_alloc(index, nchunks * sizeof *old_ids);
-        if (!old_ids) {
-            s->size = old_size;
-            s->dirty = old_dirty;
-            s->lru = old_lru;
-            s->last_used_ms = old_last;
-            return false;
-        }
-        for (size_t i = 0; i < nchunks; i++) {
-            if (!session_chunk_id(index, s, first + i, &old_ids[i])) {
-                free(old_ids);
-                s->size = old_size;
-                s->dirty = old_dirty;
-                s->lru = old_lru;
-                s->last_used_ms = old_last;
-                return false;
-            }
         }
     }
     if (end > s->size)
@@ -3904,46 +4067,44 @@ bool sf_index_stage_write(SfIndex *index, SfWal *wal, const char *path,
     uint8_t nd = file_depth(s->size);
     if (nd > s->depth && !session_grow_depth(index, s, nd))
         goto rollback;
-    if (len) {
-        size_t at = 0;
-        for (uint64_t ci = first; ci <= last; ci++) {
-            if (s->buf_dirty && s->buf_chunk != ci) {
-                if (!flush_chunk_buffer(index, wal, s))
-                    goto rollback;
-                flushed++;
-            }
-            if (!s->buf_dirty || s->buf_chunk != ci) {
-                memset(s->buf, 0, SF_CHUNK_SIZE);
-                SfId id;
-                if (!session_chunk_id(index, s, ci, &id))
-                    goto rollback;
-                s->buf_chunk = ci;
-                s->buf_len = 0;
-                s->buf_dirty = false;
-                if (!id_hole(id)) {
-                    const uint8_t *cv = NULL;
-                    size_t cvl = 0;
-                    if (!read_dot_chunk(index, id, &cv, &cvl) ||
-                        cvl > SF_CHUNK_SIZE)
-                        goto rollback;
-                    memcpy(s->buf, cv, cvl);
-                    s->buf_len = (uint32_t)cvl;
-                }
-            }
-            uint64_t chunk_start = ci * SF_CHUNK_SIZE;
-            uint64_t local = (offset > chunk_start ? offset : chunk_start) -
-                             chunk_start;
-            uint64_t part = end - (chunk_start + local);
-            if (part > SF_CHUNK_SIZE - local)
-                part = SF_CHUNK_SIZE - local;
-            if (part > len - at)
-                part = len - at;
-            if (local + part > s->buf_len)
-                s->buf_len = (uint32_t)(local + part);
-            memcpy(s->buf + local, (const uint8_t *)data + at, (size_t)part);
-            s->buf_dirty = true;
-            at += (size_t)part;
+    size_t at = 0;
+    for (uint64_t ci = first; ci <= last; ci++) {
+        if (s->buf_dirty && s->buf_chunk != ci) {
+            if (!flush_chunk_buffer(index, wal, s))
+                goto rollback;
+            flushed++;
         }
+        if (!s->buf_dirty || s->buf_chunk != ci) {
+            memset(s->buf, 0, SF_CHUNK_SIZE);
+            SfId id;
+            if (!session_chunk_id(index, s, ci, &id))
+                goto rollback;
+            s->buf_chunk = ci;
+            s->buf_len = 0;
+            s->buf_dirty = false;
+            if (!id_hole(id)) {
+                const uint8_t *cv = NULL;
+                size_t cvl = 0;
+                if (!read_dot_chunk(index, id, &cv, &cvl) ||
+                    cvl > SF_CHUNK_SIZE)
+                    goto rollback;
+                memcpy(s->buf, cv, cvl);
+                s->buf_len = (uint32_t)cvl;
+            }
+        }
+        uint64_t chunk_start = ci * SF_CHUNK_SIZE;
+        uint64_t local = (offset > chunk_start ? offset : chunk_start) -
+                         chunk_start;
+        uint64_t part = end - (chunk_start + local);
+        if (part > SF_CHUNK_SIZE - local)
+            part = SF_CHUNK_SIZE - local;
+        if (part > len - at)
+            part = len - at;
+        if (local + part > s->buf_len)
+            s->buf_len = (uint32_t)(local + part);
+        memcpy(s->buf + local, (const uint8_t *)data + at, (size_t)part);
+        s->buf_dirty = true;
+        at += (size_t)part;
     }
     s->dirty = true;
     s->lru = ++index->session_clock;
@@ -3961,6 +4122,8 @@ rollback:
     s->lru = old_lru;
     s->last_used_ms = old_last;
     free(old_ids);
+    if (fresh)
+        (void)discard_new_session(index, path, false);
     return false;
 }
 
@@ -4007,6 +4170,7 @@ bool sf_index_stage_truncate(SfIndex *index, SfWal *wal, const char *path,
     if (!materialize_conflict(index, wal, path))
         return false;
     SfSession *s = session_find(index, path);
+    bool fresh = s == NULL;
     if (!s) {
         SfIndexSlot *slot = NULL;
         if (!find_path_slot(index, path, &slot) || !slot->live ||
@@ -4017,8 +4181,11 @@ bool sf_index_stage_truncate(SfIndex *index, SfWal *wal, const char *path,
             return false;
     }
     if (s->pending_sync) {
-        if (!session_commit_one(index, wal, s, NULL))
+        if (!session_commit_one(index, wal, s, NULL)) {
+            if (fresh)
+                (void)discard_new_session(index, path, false);
             return false;
+        }
         s = session_open(index, wal, path);
         if (!s)
             return false;
@@ -4035,15 +4202,21 @@ bool sf_index_stage_truncate(SfIndex *index, SfWal *wal, const char *path,
         return true;
     }
     if (!s->large) {
-        if (!session_switch_large(index, s, size))
+        if (!session_switch_large(index, s, size)) {
+            if (fresh)
+                (void)discard_new_session(index, path, false);
             return false;
+        }
         s->lru = ++index->session_clock;
         s->last_used_ms = sf_index_now_ms();
         return true;
     }
     if (size <= SF_INLINE_MAX) {
-        if (!session_large_to_small(index, wal, s, size))
+        if (!session_large_to_small(index, wal, s, size)) {
+            if (fresh)
+                (void)discard_new_session(index, path, false);
             return false;
+        }
         s->lru = ++index->session_clock;
         s->last_used_ms = sf_index_now_ms();
         return true;
@@ -4051,8 +4224,11 @@ bool sf_index_stage_truncate(SfIndex *index, SfWal *wal, const char *path,
     uint64_t old_size = s->size;
     if (size > old_size) {
         uint8_t nd = file_depth(size);
-        if (nd > s->depth && !session_grow_depth(index, s, nd))
+        if (nd > s->depth && !session_grow_depth(index, s, nd)) {
+            if (fresh)
+                (void)discard_new_session(index, path, false);
             return false;
+        }
         s->size = size;
         s->dirty = true;
         s->lru = ++index->session_clock;
@@ -4065,8 +4241,11 @@ bool sf_index_stage_truncate(SfIndex *index, SfWal *wal, const char *path,
     }
     // Shrink inside the large representation. Flush and read the trimmed
     // chunk before clearing anything, so a failure changes nothing visible.
-    if (!flush_chunk_buffer(index, wal, s))
+    if (!flush_chunk_buffer(index, wal, s)) {
+        if (fresh)
+            (void)discard_new_session(index, path, false);
         return false;
+    }
     bool trim = false;
     uint64_t last = 0;
     uint32_t allowed = 0;
@@ -4074,13 +4253,19 @@ bool sf_index_stage_truncate(SfIndex *index, SfWal *wal, const char *path,
         last = size / SF_CHUNK_SIZE;
         allowed = (uint32_t)(size - last * SF_CHUNK_SIZE);
         SfId id;
-        if (!session_chunk_id(index, s, last, &id))
+        if (!session_chunk_id(index, s, last, &id)) {
+            if (fresh)
+                (void)discard_new_session(index, path, false);
             return false;
+        }
         if (!id_hole(id)) {
             const uint8_t *cv = NULL;
             size_t cvl = 0;
-            if (!read_dot_chunk(index, id, &cv, &cvl))
+            if (!read_dot_chunk(index, id, &cv, &cvl)) {
+                if (fresh)
+                    (void)discard_new_session(index, path, false);
                 return false;
+            }
             if (cvl > allowed) {
                 memset(s->buf, 0, SF_CHUNK_SIZE);
                 memcpy(s->buf, cv, (size_t)allowed);
@@ -4088,8 +4273,11 @@ bool sf_index_stage_truncate(SfIndex *index, SfWal *wal, const char *path,
             }
         }
     }
-    if (!session_clear_beyond(index, s, size))
+    if (!session_clear_beyond(index, s, size)) {
+        if (fresh)
+            (void)discard_new_session(index, path, false);
         return false;
+    }
     if (trim) {
         s->buf_chunk = last;
         s->buf_len = allowed;
@@ -4540,6 +4728,7 @@ bool sf_index_rename(SfIndex *index, SfWal *wal, const char *from,
     }
     if (target_conflict &&
         !(source_conflict && !strcmp(target_orig, source_orig) &&
+          target_stamp.origin == source_stamp.origin &&
           target_stamp.oseq == source_stamp.oseq) &&
         !commit_file_delete(index, wal, target_orig, true, &target_stamp,
                             &dummy))
@@ -4711,6 +4900,7 @@ bool sf_index_conflicts(const SfIndex *index, SfConflictFn emit, void *ctx)
     if (!index || !emit)
         return false;
     char full[SF_WAL_KEY_MAX], orig[SF_WAL_KEY_MAX];
+    SlotOseqCache cache = {index, NULL, true};
     for (uint32_t i = 0; i < index->entry_count; i++) {
         const SfIndexSlot *slot = &index->slots[i];
         if (!slot->live || slot->key_len < 3)
@@ -4728,14 +4918,25 @@ bool sf_index_conflicts(const SfIndex *index, SfConflictFn emit, void *ctx)
         for (uint32_t h = 0; h < slot->head_count; h++) {
             if (h == main_idx || !slot->heads[h].live)
                 continue;
-            if (!conflict_full_path(index, slot, h, oseq, full, sizeof full))
+            uint32_t origin = slot->heads[h].stamp.origin;
+            uint64_t oseq_head = slot->heads[h].stamp.oseq;
+            uint64_t mtime = slot->heads[h].mtime;
+            if (!conflict_full_path(index, slot, h, oseq, full, sizeof full,
+                                    &cache)) {
+                char fallback[SF_WAL_KEY_MAX + 1];
+                size_t len = strlen(orig);
+                memcpy(fallback, orig, len);
+                fallback[len] = '.';
+                fallback[len + 1] = 0;
+                emit(ctx, fallback, orig, false, origin, oseq_head, mtime);
                 continue;
+            }
             bool is_dir = false;
             bool hidden = raw_real_exists(index, full, &is_dir);
-            emit(ctx, full, orig, hidden, slot->heads[h].stamp.origin,
-                 slot->heads[h].stamp.oseq, slot->heads[h].mtime);
+            emit(ctx, full, orig, hidden, origin, oseq_head, mtime);
         }
     }
+    slot_oseq_done(&cache);
     return true;
 }
 
@@ -4883,6 +5084,7 @@ bool sf_index_list(const SfIndex *index, const char *dir,
     }
     // Derived conflict names are children of their real path's directory;
     // a real entry with the same name hides the derived one.
+    SlotOseqCache cache = {index, NULL, true};
     for (uint32_t i = 0; i < index->entry_count; i++) {
         const SfIndexSlot *slot = &index->slots[i];
         if (!slot->live || slot->key_len < 3 ||
@@ -4916,7 +5118,7 @@ bool sf_index_list(const SfIndex *index, const char *dir,
                 break;
             char *name =
                 mutable_index->derived + mutable_index->derived_used;
-            if (!conflict_basename(index, slot, h, oseq, name, 256))
+            if (!conflict_basename(index, slot, h, oseq, name, 256, &cache))
                 continue;
             size_t nlen = strlen(name);
             bool hidden = false;
@@ -4935,6 +5137,7 @@ bool sf_index_list(const SfIndex *index, const char *dir,
             used++;
         }
     }
+    slot_oseq_done(&cache);
     // Derived names were checked against the sorted real list; sort all
     // again in case their order shifted among themselves.
     qsort(stage, raw, sizeof *stage, entry_order);
