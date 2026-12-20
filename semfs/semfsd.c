@@ -698,7 +698,7 @@ static void daemon_stop(Daemon *daemon);
 
 // Loopback only: AUTH_SYS identities are not checked, so the listener must
 // never be reachable from another host.
-static bool nfs_open(Daemon *daemon, int port)
+static bool nfs_open(Daemon *daemon, int port, const char *wal_path)
 {
     struct sockaddr_in address;
     memset(&address, 0, sizeof address);
@@ -726,8 +726,8 @@ static bool nfs_open(Daemon *daemon, int port)
     clock_gettime(CLOCK_REALTIME, &now);
     uint64_t verf = ((uint64_t)now.tv_sec * 1000000000u + (uint64_t)now.tv_nsec) ^
                     ((uint64_t)getpid() << 40);
-    return sf_nfs_init(&daemon->nfs, &daemon->wal, &daemon->index, verf,
-                       (uint32_t)getuid(), (uint32_t)getgid(),
+    return sf_nfs_init(&daemon->nfs, &daemon->wal, &daemon->index, wal_path,
+                       verf, (uint32_t)getuid(), (uint32_t)getgid(),
                        (uint16_t)port);
 }
 
@@ -784,7 +784,8 @@ static bool daemon_init(Daemon *daemon, const Options *options)
         return false;
     }
     daemon->socket_path = options->socket_path;
-    if (options->nfs_port && !nfs_open(daemon, options->nfs_port)) {
+    if (options->nfs_port &&
+        !nfs_open(daemon, options->nfs_port, options->wal_path)) {
         daemon_stop(daemon);
         return false;
     }

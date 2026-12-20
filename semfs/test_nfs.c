@@ -11,6 +11,7 @@
 #ifdef _WIN32
 #include "os.h"
 #else
+#include <sys/statvfs.h>
 #include <unistd.h>
 #endif
 
@@ -951,9 +952,22 @@ static void test_read_write(const Fh *root)
            w.size_after == SF_INLINE_MAX);
     assert(read_at(&fh, 0, UINT32_MAX, buf, &eof, &status) == SF_INLINE_MAX &&
            eof && !memcmp(buf, big, SF_INLINE_MAX));
-    // Past the inline size still works; past SF_FILE_MAX is EFBIG.
+    // Past the inline size still works; up to SF_FILE_MAX works sparsely,
+    // past it is EFBIG.
     assert(write_at(&fh, SF_INLINE_MAX, "x", 1, 2).status == OK);
-    assert(write_at(&fh, SF_FILE_MAX, "x", 1, 2).status == FBIG);
+    Fh maxfh;
+    assert(make(root, "max", 1, 0, -1, &maxfh) == OK);
+    assert(write_at(&maxfh, SF_FILE_MAX - 1, "z", 1, 2).status == OK);
+    assert(write_at(&maxfh, SF_FILE_MAX, "x", 1, 2).status == FBIG);
+    assert(write_at(&maxfh, SF_FILE_MAX - 1, "xy", 2, 2).status == FBIG);
+    {
+        uint8_t z = 0;
+        Fattr fa;
+        eof = false;
+        assert(read_at(&maxfh, SF_FILE_MAX - 1, 2, &z, &eof, &status) == 1 &&
+               z == 'z' && eof);
+        assert(getattr(&maxfh, &fa) == OK && fa.size == SF_FILE_MAX);
+    }
     assert(write_at(&fh, UINT64_MAX, "x", 1, 2).status == FBIG);
     assert(write_at(&fh, SF_INLINE_MAX - 1, "x", 1, 2).status == OK);
     // Reads shrink to fit the reply buffer.
@@ -1295,7 +1309,7 @@ static void test_readdir(const Fh *root)
     assert(readdir_page(&fh, 0, 1000, &page) == STALE);
 }
 
-static void test_fs_info(const Fh *root)
+static void test_fs_info(const Fh *root, const char *path)
 {
     begin(NFS, 3, 18); // FSSTAT
     wfh(root);
@@ -1304,7 +1318,14 @@ static void test_fs_info(const Fh *root)
     uint64_t tbytes = r64(), fbytes = r64(), abytes = r64();
     uint64_t tfiles = r64(), ffiles = r64(), afiles = r64();
     assert(tbytes > 0 && fbytes <= tbytes && abytes == fbytes &&
-           tfiles > 0 && ffiles < tfiles && afiles == ffiles);
+           tfiles > 0 && ffiles <= tfiles && afiles == ffiles);
+#ifndef _WIN32
+    struct statvfs vfs;
+    assert(statvfs(path, &vfs) == 0);
+    assert(tbytes == (uint64_t)vfs.f_bsize * vfs.f_blocks);
+    assert(fbytes == (uint64_t)vfs.f_bsize * vfs.f_bfree);
+    assert(tfiles == vfs.f_files && ffiles == vfs.f_ffree);
+#endif
     (void)r32();
     done();
     begin(NFS, 3, 19); // FSINFO
@@ -1314,7 +1335,7 @@ static void test_fs_info(const Fh *root)
     assert(r32() == SF_NFS_IO_MAX && r32() == SF_NFS_IO_MAX && r32() &&
            r32() == SF_NFS_IO_MAX && r32() == SF_NFS_IO_MAX &&
            r32() == 4096 && r32()); // wtmult: the client aligns writes to it
-    assert(r64() == UINT64_C(0x7fffffffffffffff)); // see nfs.c FSINFO
+    assert(r64() == SF_FILE_MAX); // maxfilesize
     (void)r64();
     assert(r32() == 0x08);
     done();
@@ -1582,8 +1603,8 @@ int main(int argc, char **argv)
     assert(fd >= 0 && close(fd) == 0 && unlink(tmp) == 0);
     assert(sf_wal_open(&wal, tmp, true, true));
     assert(sf_index_load(&index_store, &wal));
-    assert(!sf_nfs_init(NULL, &wal, &index_store, VERF, 501, 20, 20490));
-    assert(sf_nfs_init(&nfs, &wal, &index_store, VERF, 501, 20, 20490));
+    assert(!sf_nfs_init(NULL, &wal, &index_store, tmp, VERF, 501, 20, 20490));
+    assert(sf_nfs_init(&nfs, &wal, &index_store, tmp, VERF, 501, 20, 20490));
     assert(!sf_nfs_handle(NULL, call, 0, reply, sizeof reply, &reply_len));
 
     test_rpc();
@@ -1597,7 +1618,7 @@ int main(int argc, char **argv)
     test_mtime(&root);
     test_remove_rename(&root);
     test_readdir(&root);
-    test_fs_info(&root);
+    test_fs_info(&root, tmp);
 
     // Handles and data survive a reopen: the WAL is the only store.
     assert(sf_wal_close(&wal));

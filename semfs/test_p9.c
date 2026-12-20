@@ -747,6 +747,21 @@ int main(void)
     read_fid(21, 59990, 20, &data, &len, 260);
     assert(len == 20 && !memcmp(data, large_data + 59990, 20));
     clunk(21, 261);
+    // A sparse file up to SF_FILE_MAX works; one byte past it is refused.
+    walk(1, 22, NULL, 0, 0, 262);
+    create_fid(22, "maxfile", 0644, 1, true, 263);
+    write_fid(22, SF_FILE_MAX - 1, "z", 1, true, 264);
+    stat_fid(22, "maxfile", false, SF_FILE_MAX, 0644u, 265);
+    write_fid(22, SF_FILE_MAX, "x", 1, false, 266);
+    write_fid(22, SF_FILE_MAX - 1, "xy", 2, false, 267);
+    wstat_fid(22, "", SF_FILE_MAX + 1, false, 268);
+    clunk(22, 270);
+    const char *max_path[] = {"maxfile"};
+    walk(1, 23, max_path, 1, 1, 271);
+    open_fid(23, 0, true);
+    read_fid(23, SF_FILE_MAX - 1, 2, &data, &len, 272);
+    assert(len == 1 && data[0] == 'z');
+    clunk(23, 273);
     test_request_edges();
     assert(sf_wal_close(&wal));
     assert(unlink(tmp) == 0);

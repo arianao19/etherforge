@@ -32,6 +32,7 @@ typedef struct {
 typedef struct {
     SfWal *wal;
     SfIndex *index;
+    const char *path;     // WAL path, for statvfs in FSSTAT
     uint64_t write_verf;  // new on every daemon start (see COMMIT)
     uint32_t uid, gid;    // reported owner of every file
     uint16_t port;        // TCP port portmap GETPORT answers with
@@ -39,8 +40,9 @@ typedef struct {
     SfNfsExcl excl[SF_NFS_EXCL_SLOTS];
 } SfNfs;
 
-bool sf_nfs_init(SfNfs *nfs, SfWal *wal, SfIndex *index, uint64_t write_verf,
-                 uint32_t uid, uint32_t gid, uint16_t port);
+bool sf_nfs_init(SfNfs *nfs, SfWal *wal, SfIndex *index, const char *path,
+                 uint64_t write_verf, uint32_t uid, uint32_t gid,
+                 uint16_t port);
 // call: one complete RPC message (record marking already removed). On true,
 // reply holds *reply_len bytes to send; false means drop the connection
 // (not a call, or too short to name its xid).

@@ -2,6 +2,11 @@
 
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include "os.h"
+#else
+#include <sys/statvfs.h>
+#endif
 
 // RPC (RFC 5531)
 enum {
@@ -1039,6 +1044,43 @@ static int nfs_readdirplus(Call *c)
     return read_dir(c, true);
 }
 
+typedef struct {
+    uint64_t bsize, blocks, bfree, files, ffree;
+} DiskStat;
+
+static uint64_t mul_cap(uint64_t a, uint64_t b)
+{
+    if (a && b > UINT64_MAX / a)
+        return UINT64_MAX;
+    return a * b;
+}
+
+static bool disk_stat(const char *path, DiskStat *out)
+{
+#ifdef _WIN32
+    ULARGE_INTEGER avail, total, free_bytes;
+    const char *p = path && *path ? path : ".";
+    if (!GetDiskFreeSpaceExA(p, &avail, &total, &free_bytes) &&
+        !GetDiskFreeSpaceExA(".", &avail, &total, &free_bytes))
+        return false;
+    out->bsize = 1;
+    out->blocks = total.QuadPart;
+    out->bfree = free_bytes.QuadPart;
+    out->files = total.QuadPart / 4096 + 1;
+    out->ffree = free_bytes.QuadPart / 4096;
+#else
+    struct statvfs vfs;
+    if (!path || statvfs(path, &vfs) != 0)
+        return false;
+    out->bsize = vfs.f_bsize;
+    out->blocks = vfs.f_blocks;
+    out->bfree = vfs.f_bfree;
+    out->files = vfs.f_files;
+    out->ffree = vfs.f_ffree;
+#endif
+    return true;
+}
+
 static int nfs_fsstat(Call *c)
 {
     Obj obj;
@@ -1046,25 +1088,21 @@ static int nfs_fsstat(Call *c)
     uint32_t status = take_fh(c, &obj, &garbage);
     if (garbage || !args_done(c->x))
         return GARBAGE_ARGS;
+    DiskStat disk;
+    if (!status && !disk_stat(c->nfs->path, &disk))
+        status = NFS3ERR_IO;
     put32(c->o, status);
     put_post_attr(c->o, c->nfs, status ? NULL : obj.path);
     if (status)
         return ACCEPT_SUCCESS;
-    const SfIndex *index = c->nfs->index;
-    uint64_t total_bytes = index->mem_cap;
-    uint64_t free_bytes = total_bytes > index->mem_used
-                              ? total_bytes - index->mem_used
-                              : 0;
-    uint64_t total_files = index->slot_cap ? index->slot_cap : 1;
-    uint64_t free_files = total_files > index->entry_count
-                              ? total_files - index->entry_count
-                              : 0;
+    uint64_t total_bytes = mul_cap(disk.bsize, disk.blocks);
+    uint64_t free_bytes = mul_cap(disk.bsize, disk.bfree);
     put64(c->o, total_bytes);
     put64(c->o, free_bytes);
     put64(c->o, free_bytes);
-    put64(c->o, total_files);
-    put64(c->o, free_files);
-    put64(c->o, free_files);
+    put64(c->o, disk.files);
+    put64(c->o, disk.ffree);
+    put64(c->o, disk.ffree);
     put32(c->o, 0); // invarsec
     return ACCEPT_SUCCESS;
 }
@@ -1087,9 +1125,7 @@ static int nfs_fsinfo(Call *c)
     put32(c->o, SF_NFS_IO_MAX); // wtpref
     put32(c->o, 4096);          // wtmult
     put32(c->o, 32768);         // dtpref
-    // Not SF_WAL_VALUE_MAX: the FreeBSD client fails any read whose offset
-    // plus length passes it (EFBIG), even on a 5-byte file. WRITE enforces it.
-    put64(c->o, UINT64_C(0x7fffffffffffffff)); // maxfilesize
+    put64(c->o, SF_FILE_MAX); // maxfilesize; WRITE/setattr enforce it
     put32(c->o, 1);             // time_delta: 1 s
     put32(c->o, 0);
     put32(c->o, 0x08);          // FSF3_HOMOGENEOUS; no links, no set time
@@ -1301,14 +1337,15 @@ static bool check_cred(Xin *x)
     return args_done(&sys);
 }
 
-bool sf_nfs_init(SfNfs *nfs, SfWal *wal, SfIndex *index, uint64_t write_verf,
-                 uint32_t uid, uint32_t gid, uint16_t port)
+bool sf_nfs_init(SfNfs *nfs, SfWal *wal, SfIndex *index, const char *path,
+                 uint64_t write_verf, uint32_t uid, uint32_t gid, uint16_t port)
 {
     if (!nfs || !wal || !index)
         return false;
     memset(nfs, 0, sizeof *nfs);
     nfs->wal = wal;
     nfs->index = index;
+    nfs->path = path;
     nfs->write_verf = write_verf;
     nfs->uid = uid;
     nfs->gid = gid;
