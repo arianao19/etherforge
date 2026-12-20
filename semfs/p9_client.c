@@ -16,7 +16,10 @@
 #include <unistd.h>
 #endif
 
-enum { ROOT_FID = 0, WORK_FID = 1, MAX_WELEM = 16, NAME_LEN_MAX = 255 };
+enum {
+    ROOT_FID = 0, WORK_FID = 1, HELD_FIRST = 2, HELD_LIMIT = 32,
+    MAX_WELEM = 16, NAME_LEN_MAX = 255
+};
 enum { NO_REPLY = 0 }; // a reply type no request expects
 #define DMDIR UINT32_C(0x80000000)
 
@@ -78,6 +81,7 @@ static void drop(SfP9Client *c)
         close(c->fd);
     c->fd = -1;
     c->inflight = 0;
+    c->held_mask = 0;
 }
 
 static int broken(SfP9Client *c)
@@ -331,6 +335,7 @@ void sf_p9c_init(SfP9Client *c, const char *socket_path, int timeout_ms)
     c->msize = SF_P9_MAX_MSG;
     c->tag = 0;
     c->inflight = 0;
+    c->held_mask = 0;
 }
 
 int sf_p9c_adopt(SfP9Client *c, int fd)
@@ -397,6 +402,256 @@ static int ready(SfP9Client *c)
 
 // FUSE hands over normalized absolute paths; anything else is refused before
 // it reaches the server.
+static int check_path(const char *path);
+
+static bool held_valid(const SfP9Client *c, uint32_t fid)
+{
+    return fid >= HELD_FIRST && fid < HELD_LIMIT &&
+           (c->held_mask & (UINT64_C(1) << fid));
+}
+
+static int held_alloc(SfP9Client *c, uint32_t *fid)
+{
+    for (uint32_t i = HELD_FIRST; i < HELD_LIMIT; i++)
+        if (!(c->held_mask & (UINT64_C(1) << i))) {
+            c->held_mask |= UINT64_C(1) << i;
+            *fid = i;
+            return 0;
+        }
+    return -EMFILE;
+}
+
+static int clunk_fid(SfP9Client *c, uint32_t fid)
+{
+    size_t pos = begin(c, SF_P9_TCLUNK);
+    if (!put32(c, &pos, fid))
+        return broken(c);
+    int rc = rpc_empty(c, pos, SF_P9_RCLUNK);
+    if (rc && c->fd >= 0)
+        rc = broken(c);
+    return rc;
+}
+
+// Walks path onto a separate fid (one round trip per 16 names).
+static int walk_fid(SfP9Client *c, const char *path, uint32_t fid,
+                    bool *is_dir)
+{
+    const char *s = path + 1;
+    uint32_t from = ROOT_FID;
+    *is_dir = true;
+    bool exists = false;
+    do {
+        size_t pos = begin(c, SF_P9_TWALK);
+        (void)(put32(c, &pos, from) && put32(c, &pos, fid));
+        size_t count_at = pos;
+        bool fits = put16(c, &pos, 0);
+        uint16_t count = 0;
+        while (fits && *s && count < MAX_WELEM) {
+            const char *slash = strchr(s, '/');
+            size_t n = slash ? (size_t)(slash - s) : strlen(s);
+            fits = put_str(c, &pos, s, n);
+            s += slash ? n + 1 : n;
+            count++;
+        }
+        if (!fits) {
+            if (exists)
+                (void)clunk_fid(c, fid);
+            return -ENAMETOOLONG;
+        }
+        c->tx[count_at] = (uint8_t)count;
+        c->tx[count_at + 1] = (uint8_t)(count >> 8);
+        Body b;
+        int rc = rpc(c, pos, SF_P9_RWALK, &b);
+        if (rc) {
+            if (exists)
+                (void)clunk_fid(c, fid);
+            return rc;
+        }
+        const uint8_t *p = take(&b, 2);
+        uint16_t walked = p ? le16(p) : 0;
+        const uint8_t *qids = take(&b, (size_t)walked * 13);
+        if (!body_done(&b) || walked > count)
+            return broken(c);
+        if (walked < count) {
+            if (exists || from == fid)
+                (void)clunk_fid(c, fid);
+            return -ENOENT;
+        }
+        if (count)
+            *is_dir = qids[(size_t)(count - 1) * 13] & 0x80;
+        exists = true;
+        from = fid;
+    } while (*s);
+    return 0;
+}
+
+int sf_p9c_open_handle(SfP9Client *c, const char *path, int flags,
+                       uint32_t *handle)
+{
+    if (!handle)
+        return -EINVAL;
+    int rc = check_path(path);
+    if (rc)
+        return rc;
+    rc = ready(c);
+    if (rc)
+        return rc;
+    bool is_dir = false;
+    uint32_t fid = 0;
+    if ((rc = held_alloc(c, &fid)))
+        return rc;
+    if ((rc = walk_fid(c, path, fid, &is_dir))) {
+        c->held_mask &= ~(UINT64_C(1) << fid);
+        return rc;
+    }
+    int access = flags & O_ACCMODE;
+    bool trunc = (flags & O_TRUNC) && access != O_RDONLY;
+    uint8_t mode = (uint8_t)((access == O_WRONLY ? 1 : access == O_RDWR ? 2 : 0) |
+                             (trunc ? SF_P9_OTRUNC : 0));
+    size_t pos = begin(c, SF_P9_TOPEN);
+    if (!put32(c, &pos, fid) || !put8(c, &pos, mode)) {
+        c->held_mask &= ~(UINT64_C(1) << fid);
+        return broken(c);
+    }
+    Body b;
+    rc = rpc(c, pos, SF_P9_ROPEN, &b);
+    if (!rc) {
+        (void)take(&b, 17); // qid, iounit
+        if (!body_done(&b))
+            rc = broken(c);
+    }
+    if (is_dir && access != O_RDONLY)
+        rc = rc ? rc : -EISDIR;
+    if (rc) {
+        if (c->fd >= 0)
+            (void)clunk_fid(c, fid);
+        c->held_mask &= ~(UINT64_C(1) << fid);
+        return rc;
+    }
+    *handle = fid;
+    return 0;
+}
+
+int sf_p9c_read_handle(SfP9Client *c, uint32_t handle, uint64_t offset,
+                       void *buf, size_t len, size_t *got)
+{
+    if (got)
+        *got = 0;
+    if (!held_valid(c, handle))
+        return -EBADF;
+    if (c->fd < 0)
+        return -ENOTCONN;
+    size_t max = c->msize - 11;
+    size_t done = 0;
+    while (done < len) {
+        uint32_t chunk = (uint32_t)(len - done < max ? len - done : max);
+        size_t pos = begin(c, SF_P9_TREAD);
+        if (!put32(c, &pos, handle) || !put64(c, &pos, offset + done) ||
+            !put32(c, &pos, chunk))
+            return broken(c);
+        Body b;
+        int rc = rpc(c, pos, SF_P9_RREAD, &b);
+        if (rc)
+            return rc;
+        uint32_t n = get32(&b);
+        const uint8_t *data = take(&b, n);
+        if (!body_done(&b) || n > chunk)
+            return broken(c);
+        if (n) {
+            memcpy((uint8_t *)buf + done, data, n);
+            done += n;
+        }
+        if (n < chunk)
+            break;
+    }
+    if (got)
+        *got = done;
+    return 0;
+}
+
+int sf_p9c_write_handle(SfP9Client *c, uint32_t handle, uint64_t offset,
+                        const void *buf, size_t len)
+{
+    if (!held_valid(c, handle))
+        return -EBADF;
+    if (c->fd < 0)
+        return -ENOTCONN;
+    size_t max = c->msize - 23;
+    size_t done = 0;
+    while (done < len) {
+        size_t chunk = len - done < max ? len - done : max;
+        size_t pos = begin(c, SF_P9_TWRITE);
+        if (!put32(c, &pos, handle) || !put64(c, &pos, offset + done) ||
+            !put32(c, &pos, (uint32_t)chunk) ||
+            !put(c, &pos, (const uint8_t *)buf + done, chunk))
+            return broken(c);
+        Body b;
+        int rc = rpc(c, pos, SF_P9_RWRITE, &b);
+        if (rc)
+            return rc;
+        uint32_t n = get32(&b);
+        if (!body_done(&b) || n > chunk)
+            return broken(c);
+        if (!n)
+            return -EIO;
+        done += n;
+    }
+    return 0;
+}
+
+static int send_wstat_fid(SfP9Client *c, uint32_t fid, const char *name,
+                          size_t name_len, uint64_t length)
+{
+    size_t pos = begin(c, SF_P9_TWSTAT);
+    uint16_t stat_len = (uint16_t)(2 + 4 + 13 + 4 + 4 + 4 + 8 + 8 + name_len);
+    bool ok = put32(c, &pos, fid) && put16(c, &pos, stat_len + 2) &&
+              put16(c, &pos, stat_len) && put16(c, &pos, 0xffff) &&
+              put32(c, &pos, UINT32_MAX) && put8(c, &pos, 0xff) &&
+              put32(c, &pos, UINT32_MAX) && put64(c, &pos, UINT64_MAX) &&
+              put32(c, &pos, UINT32_MAX) && put32(c, &pos, UINT32_MAX) &&
+              put32(c, &pos, UINT32_MAX) && put64(c, &pos, length) &&
+              put_str(c, &pos, name, name_len) && put_str(c, &pos, "", 0) &&
+              put_str(c, &pos, "", 0) && put_str(c, &pos, "", 0);
+    return ok ? send_req(c, pos) : broken(c);
+}
+
+static int wstat_fid_end(SfP9Client *c)
+{
+    Body b;
+    int rc = reply(c, SF_P9_RWSTAT, &b);
+    if (!rc)
+        rc = body_done(&b) ? 0 : broken(c);
+    return rc;
+}
+
+int sf_p9c_truncate_handle(SfP9Client *c, uint32_t handle, uint64_t size)
+{
+    if (!held_valid(c, handle))
+        return -EBADF;
+    if (size == UINT64_MAX)
+        return -EFBIG;
+    int rc = send_wstat_fid(c, handle, "", 0, size);
+    return rc ? rc : wstat_fid_end(c);
+}
+
+int sf_p9c_sync_handle(SfP9Client *c, uint32_t handle)
+{
+    if (!held_valid(c, handle))
+        return -EBADF;
+    int rc = send_wstat_fid(c, handle, "", 0, UINT64_MAX);
+    return rc ? rc : wstat_fid_end(c);
+}
+
+int sf_p9c_clunk_handle(SfP9Client *c, uint32_t handle)
+{
+    if (!held_valid(c, handle))
+        return -EBADF;
+    int rc = clunk_fid(c, handle);
+    if (c->fd >= 0)
+        c->held_mask &= ~(UINT64_C(1) << handle);
+    return rc;
+}
+
 static int check_path(const char *path)
 {
     if (!path || path[0] != '/')

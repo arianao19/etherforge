@@ -460,6 +460,7 @@ bool sf_wal_open(SfWal *wal, const char *path, bool create, bool repair_tail)
     wal->fd = fd;
     wal->next_seq = last_seq + 1;
     wal->valid_end = valid_end;
+    wal->synced_end = valid_end;
     held[held_count].dev = st.st_dev;
     held[held_count].ino = st.st_ino;
     held_count++;
@@ -643,6 +644,7 @@ bool sf_wal_truncate(SfWal *wal, uint64_t seq)
         !sf_wal_durable(wal->fd))
         return false;
     wal->valid_end = offset;
+    wal->synced_end = offset;
     wal->next_seq = seq;
     memset(wal->read_seq, 0, sizeof wal->read_seq);
     read_drop(wal);
@@ -797,7 +799,11 @@ bool sf_wal_replace(SfWal *wal, SfWal *out, const char *tmp, const char *path)
 
 bool sf_wal_sync(SfWal *wal)
 {
-    return wal && wal->fd >= 0 && sf_wal_durable(wal->fd);
+    if (!wal || wal->fd < 0 || !sf_wal_durable(wal->fd))
+        return false;
+    wal->synced_end = wal->valid_end;
+    wal->sync_count++;
+    return true;
 }
 
 bool sf_wal_close(SfWal *wal)
@@ -816,5 +822,6 @@ bool sf_wal_close(SfWal *wal)
     read_drop(wal);
     wal->next_seq = 1;
     wal->valid_end = 0;
+    wal->synced_end = 0;
     return ok;
 }

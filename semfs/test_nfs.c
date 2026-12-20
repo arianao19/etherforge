@@ -915,9 +915,9 @@ static void test_read_write(const Fh *root)
 {
     Fh fh;
     assert(make(root, "rw", 1, 0, -1, &fh) == OK);
-    // Every write is synced before the reply, whatever stable_how asked.
+    // UNSTABLE stages in the session; DATA_SYNC and FILE_SYNC commit.
     WriteResult w = write_at(&fh, 0, "hello", 5, 0);
-    assert(w.status == OK && w.count == 5 && w.committed == 2 &&
+    assert(w.status == OK && w.count == 5 && w.committed == 0 &&
            w.verf == VERF && w.size_before == 0 && w.size_after == 5);
     w = write_at(&fh, 5, " world", 6, 1);
     assert(w.status == OK && w.committed == 2 && w.size_after == 11);
@@ -947,7 +947,8 @@ static void test_read_write(const Fh *root)
     for (size_t i = 0; i < sizeof big; i++)
         big[i] = (uint8_t)(i * 7 + 1);
     w = write_at(&fh, 0, big, SF_NFS_IO_MAX, 0);
-    assert(w.status == OK && w.size_after == SF_WAL_VALUE_MAX);
+    assert(w.status == OK && w.committed == 0 &&
+           w.size_after == SF_WAL_VALUE_MAX);
     assert(read_at(&fh, 0, UINT32_MAX, buf, &eof, &status) == SF_NFS_IO_MAX &&
            eof && !memcmp(buf, big, SF_NFS_IO_MAX));
     assert(write_at(&fh, SF_WAL_VALUE_MAX, "x", 1, 2).status == FBIG);
@@ -1392,23 +1393,26 @@ static void test_commit(const Fh *root)
     assert(make(root, "c", 1, 0, -1, &fh) == OK);
     assert(commit(&fh) == OK);
     assert(commit(root) == OK);
-    // fsync failing must fail COMMIT and every WRITE, whatever stable_how:
-    // no reply may claim data is on disk when it is not. A pipe takes the
-    // records but refuses fsync.
+    // fsync failing must fail COMMIT and durable WRITEs: no reply may claim
+    // data is on disk when it is not. A pipe takes the records but refuses
+    // fsync. UNSTABLE stages without touching the WAL and replies UNSTABLE.
     int fds[2];
     assert(pipe(fds) == 0);
     assert(fcntl(fds[0], F_SETFL, O_NONBLOCK) == 0);
-    int saved = wal.fd;
+    SfWal before = wal;
     wal.fd = fds[1];
     assert(commit(&fh) == IO);
-    for (uint32_t stable = 0; stable <= 2; stable++) {
-        WriteResult w = write_at(&fh, 0, "x", 1, stable);
-        drain(fds[0]);
+    WriteResult w = write_at(&fh, 0, "x", 1, 0);
+    assert(w.status == OK && w.committed == 0);
+    for (uint32_t stable = 1; stable <= 2; stable++) {
+        w = write_at(&fh, 0, "x", 1, stable);
         assert(w.status == IO);
     }
-    wal.fd = saved;
+    drain(fds[0]);
+    close(wal.fd);
+    wal = before;
+    assert(sf_index_load(&index_store, &wal));
     close(fds[0]);
-    close(fds[1]);
 }
 
 // Deterministic fuzz: valid calls of every procedure, then truncated,

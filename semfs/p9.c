@@ -336,7 +336,14 @@ static bool handle_version(SfP9Session *session, Reader *r, uint8_t *out,
         return reply_error(out, cap, tag, "unknown version", out_len);
     if (msize < 256)
         return reply_error(out, cap, tag, "msize too small", out_len);
-    // Tversion starts a new session (version(5)): all fids are clunked.
+    // Tversion starts a new session (version(5)): all fids are clunked,
+    // and clunk commits any fid that wrote or truncated.
+    for (unsigned i = 0; i < SF_P9_MAX_FIDS; i++) {
+        SfP9Fid *f = &session->fids[i];
+        if (f->used && f->dirty &&
+            !sf_index_session_commit(session->index, session->wal, f->path))
+            return reply_error(out, cap, tag, "commit failed", out_len);
+    }
     memset(session->fids, 0, sizeof session->fids);
     session->msize = msize < SF_P9_MAX_MSG ? msize : SF_P9_MAX_MSG;
     size_t pos = 0;
@@ -445,12 +452,14 @@ static bool handle_open(SfP9Session *session, Reader *r, uint8_t *out,
     if ((mode & ~(3u | SF_P9_OTRUNC)) || access > 2 ||
         (is_dir && (access != 0 || trunc)) || (trunc && access == 0))
         return reply_error(out, cap, tag, "bad mode", out_len);
-    if (trunc && !sf_index_truncate(session->index, session->wal,
-                                    entry->path, 0, NULL))
+    if (trunc && (is_dir ||
+                  !sf_index_stage_truncate(session->index, session->wal,
+                                           entry->path, 0)))
         return reply_error(out, cap, tag, "truncate failed", out_len);
     entry->open = true;
     entry->is_dir = is_dir;
     entry->mode = access;
+    entry->dirty = trunc;
     size_t pos = 0;
     SfP9Qid qid = qid_make(entry->path, entry->path_len, is_dir);
     if (!reply_start(out, cap, SF_P9_ROPEN, tag, &pos) ||
@@ -596,12 +605,14 @@ static bool handle_write(SfP9Session *session, Reader *r, uint8_t *out,
         return reply_error(out, cap, tag, "bad fid", out_len);
     if (entry->is_dir || entry->mode == 0)
         return reply_error(out, cap, tag, "bad write target", out_len);
-    if (entry->path_len + 1 > SF_WAL_KEY_MAX || count > SF_WAL_VALUE_MAX)
+    if (entry->path_len + 1 > SF_WAL_KEY_MAX ||
+        offset > SF_WAL_VALUE_MAX || count > SF_WAL_VALUE_MAX - offset)
         return reply_error(out, cap, tag, "too large", out_len);
-    if (!sf_index_write(session->index, session->wal, entry->path, offset, data,
-                        count, NULL))
+    if (!sf_index_stage_write(session->index, session->wal, entry->path,
+                              offset, data, count))
         return reply_error(out, cap, tag, "write failed", out_len);
     entry->is_dir = false;
+    entry->dirty = true;
     size_t pos = 0;
     if (!reply_start(out, cap, SF_P9_RWRITE, tag, &pos) ||
         !put32(out, cap, &pos, count))
@@ -618,7 +629,12 @@ static bool handle_clunk(SfP9Session *session, Reader *r, uint8_t *out,
     SfP9Fid *entry = fid_find(session, fid);
     if (!entry)
         return reply_error(out, cap, tag, "bad fid", out_len);
+    bool committed = !entry->dirty ||
+                     sf_index_session_commit(session->index, session->wal,
+                                             entry->path);
     memset(entry, 0, sizeof *entry);
+    if (!committed)
+        return reply_error(out, cap, tag, "commit failed", out_len);
     size_t pos = 0;
     if (!reply_start(out, cap, SF_P9_RCLUNK, tag, &pos))
         return false;
@@ -761,21 +777,20 @@ static bool handle_wstat(SfP9Session *session, Reader *r, uint8_t *out,
     uint32_t fid = read32(r);
     (void)read16(r); // stat[n] byte count; fields are length-checked below
     (void)read16(r); // stat size
-    (void)read16(r); // type
-    (void)read32(r); // dev
-    (void)read8(r); // qid
-    (void)read32(r);
-    (void)read64(r);
+    uint16_t type = read16(r);
+    uint32_t dev = read32(r);
+    uint8_t qid_type = read8(r);
+    (void)read32(r); // qid version
+    uint64_t qid_path = read64(r);
     uint32_t mode = read32(r);
-    (void)read32(r); // atime
-    (void)read32(r); // mtime
+    uint32_t atime = read32(r);
+    uint32_t mtime = read32(r);
     uint64_t length = read64(r);
-    const uint8_t *name = NULL, *skip = NULL;
-    size_t name_len = 0, skip_len = 0;
+    const uint8_t *name = NULL, *uid = NULL, *gid = NULL, *muid = NULL;
+    size_t name_len = 0, uid_len = 0, gid_len = 0, muid_len = 0;
     if (!read_string(r, &name, &name_len) ||
-        !read_string(r, &skip, &skip_len) ||
-        !read_string(r, &skip, &skip_len) ||
-        !read_string(r, &skip, &skip_len))
+        !read_string(r, &uid, &uid_len) || !read_string(r, &gid, &gid_len) ||
+        !read_string(r, &muid, &muid_len))
         return reply_error(out, cap, tag, "bad wstat", out_len);
     SfP9Fid *entry = fid_find(session, fid);
     bool is_dir = false;
@@ -784,6 +799,24 @@ static bool handle_wstat(SfP9Session *session, Reader *r, uint8_t *out,
     if (mode != UINT32_MAX &&
         !(mode & UINT32_C(0x80000000)) != !is_dir)
         return reply_error(out, cap, tag, "cannot change type", out_len);
+    bool sync = type == 0xffff && dev == UINT32_MAX && qid_type == 0xff &&
+                qid_path == UINT64_MAX && mode == UINT32_MAX &&
+                atime == UINT32_MAX && mtime == UINT32_MAX &&
+                length == UINT64_MAX && !name_len && !uid_len && !gid_len &&
+                !muid_len;
+    if (sync) {
+        // stat(5) sync request: commit and flush the path's session.
+        bool had = sf_index_session_dirty(session->index, entry->path);
+        if (!sf_index_session_commit(session->index, session->wal,
+                                     entry->path) ||
+            (!had && !sf_wal_sync(session->wal)))
+            return reply_error(out, cap, tag, "commit failed", out_len);
+        entry->dirty = false;
+        size_t pos = 0;
+        if (!reply_start(out, cap, SF_P9_RWSTAT, tag, &pos))
+            return false;
+        return reply_done(out, &pos, out_len);
+    }
     // wstat is all or nothing (stat(5)): check the rename before truncating.
     char to[SF_P9_PATH_MAX];
     size_t to_len = 0;
@@ -793,16 +826,19 @@ static bool handle_wstat(SfP9Session *session, Reader *r, uint8_t *out,
         if (error)
             return reply_error(out, cap, tag, error, out_len);
     }
-    if (length != UINT64_MAX && (is_dir || !sf_index_truncate(
-                                               session->index, session->wal,
-                                               entry->path, length, NULL)))
-        return reply_error(out, cap, tag, "truncate failed", out_len);
+    if (length != UINT64_MAX) {
+        if (is_dir || !sf_index_stage_truncate(session->index, session->wal,
+                                               entry->path, length))
+            return reply_error(out, cap, tag, "truncate failed", out_len);
+        entry->dirty = true;
+    }
     if (name_len) {
         if (!sf_index_rename(session->index, session->wal, entry->path, to,
                              NULL, NULL))
             return reply_error(out, cap, tag, "rename failed", out_len);
         memcpy(entry->path, to, to_len + 1);
         entry->path_len = to_len;
+        entry->dirty = false; // rename committed the path's session
     }
     size_t pos = 0;
     if (!reply_start(out, cap, SF_P9_RWSTAT, tag, &pos))

@@ -13,6 +13,20 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "monotime.h"
+
+struct SfSession {
+    bool used, dirty;
+    char path[SF_WAL_KEY_MAX];
+    uint8_t *buf;
+    uint64_t size;
+    uint64_t lru, last_used_ms;
+    SfStamp base;
+    bool has_base;
+};
+typedef struct SfSession SfSession;
+
+
 #ifdef _WIN32
 #include "os.h"
 #else
@@ -244,6 +258,11 @@ void sf_index_free(SfIndex *index)
     free(index->read_buf);
     free(index->list);
     free(index->list_stage);
+    if (index->sessions) {
+        for (unsigned i = 0; i < SF_SESSIONS; i++)
+            free(index->sessions[i].buf);
+        free(index->sessions);
+    }
     memset(index, 0, sizeof *index);
     index->magic = SF_INDEX_MAGIC;
     index->mem_cap = cap;
@@ -542,6 +561,7 @@ static bool store_new(SfIndex *index, unsigned op, const uint8_t *key,
     slot->val_len = live ? (uint32_t)value_len : 0;
     slot->live = live;
     slot->origin = stamp->origin;
+    slot->oseq = stamp->oseq;
     slot->lamport = stamp->lamport;
     index->entry_count++;
     *hash_bucket(index, key, key_len) = index->entry_count;
@@ -563,6 +583,7 @@ static bool apply_data(SfIndex *index, unsigned op, uint64_t seq,
         return store_new(index, op, key, key_len, value_len, rec_off, rec_len,
                          seq, stamp);
     slot->origin = stamp->origin;
+    slot->oseq = stamp->oseq;
     slot->lamport = stamp->lamport;
     slot->rec_off = rec_off;
     slot->rec_len = rec_len;
@@ -1003,53 +1024,249 @@ static bool find_path_slot(SfIndex *index, const char *path,
     return slot != NULL;
 }
 
+
+uint64_t sf_index_now_ms(void)
+{
+    return wb_monotonic_ns() / 1000000u;
+}
+
+static bool session_commit_one(SfIndex *index, SfWal *wal, SfSession *s,
+                               uint64_t *seq_out);
+static SfSession *session_find(SfIndex *index, const char *path)
+{
+    if (!index->sessions || !path)
+        return NULL;
+    for (unsigned i = 0; i < SF_SESSIONS; i++)
+        if (index->sessions[i].used &&
+            !strcmp(index->sessions[i].path, path))
+            return &index->sessions[i];
+    return NULL;
+}
+
+static SfSession *session_open(SfIndex *index, SfWal *wal, const char *path)
+{
+    SfSession *existing = session_find(index, path);
+    if (existing)
+        return existing;
+    if (!index->sessions) {
+        index->sessions = calloc(SF_SESSIONS, sizeof *index->sessions);
+        if (!index->sessions)
+            return NULL;
+    }
+    SfSession *slot = NULL;
+    for (unsigned i = 0; i < SF_SESSIONS && !slot; i++)
+        if (!index->sessions[i].used)
+            slot = &index->sessions[i];
+    if (!slot) {
+        for (unsigned i = 0; i < SF_SESSIONS; i++) {
+            SfSession *s = &index->sessions[i];
+            if (!slot || s->lru < slot->lru)
+                slot = s;
+        }
+        if (!session_commit_one(index, wal, slot, NULL))
+            return NULL;
+    }
+    SfIndexSlot *key_slot = NULL;
+    bool exists = find_path_slot(index, path, &key_slot);
+    uint64_t size = 0;
+    const uint8_t *old = NULL;
+    size_t old_len = 0;
+    bool live = exists && key_slot->live;
+    if (live && key_slot->val_len &&
+        !slot_read(index, key_slot, &old, &old_len))
+        return NULL;
+    size = old_len;
+    uint8_t *buf = malloc(SF_WAL_VALUE_MAX);
+    if (!buf)
+        return NULL;
+    if (live && old_len)
+        memcpy(buf, old, old_len);
+    memset(slot, 0, sizeof *slot);
+    slot->used = true;
+    slot->dirty = true;
+    snprintf(slot->path, sizeof slot->path, "%s", path);
+    slot->buf = buf;
+    slot->size = size;
+    if (exists) {
+        slot->has_base = true;
+        slot->base.origin = key_slot->origin;
+        slot->base.oseq = key_slot->oseq;
+        slot->base.lamport = key_slot->lamport;
+    }
+    slot->lru = ++index->session_clock;
+    slot->last_used_ms = sf_index_now_ms();
+    return slot;
+}
+
+static bool session_commit_one(SfIndex *index, SfWal *wal, SfSession *s,
+                               uint64_t *seq_out)
+{
+    if (!s || !s->used)
+        return true;
+    if (!put_path(index, wal, s->path, s->buf, (size_t)s->size, seq_out))
+        return false;
+    free(s->buf);
+    memset(s, 0, sizeof *s);
+    return true;
+}
+
+bool sf_index_stage_write(SfIndex *index, SfWal *wal, const char *path,
+                          uint64_t offset, const void *data, size_t len)
+{
+    if (!index || !wal || !path || (len && !data) ||
+        offset > SF_WAL_VALUE_MAX || len > SF_WAL_VALUE_MAX - offset)
+        return false;
+    size_t path_len = strlen(path);
+    if (!valid_path((const uint8_t *)path, path_len) ||
+        path_len + 1 > SF_WAL_KEY_MAX)
+        return false;
+    if (index->frozen || sf_index_retired(index, index->self, NULL))
+        return false;
+    SfSession *s = session_open(index, wal, path);
+    if (!s)
+        return false;
+    uint64_t end = offset + len;
+    if (offset > s->size)
+        memset(s->buf + s->size, 0, (size_t)(offset - s->size));
+    if (len)
+        memcpy(s->buf + offset, data, len);
+    if (end > s->size)
+        s->size = end;
+    s->dirty = true;
+    s->lru = ++index->session_clock;
+    s->last_used_ms = sf_index_now_ms();
+    return true;
+}
+
+bool sf_index_stage_truncate(SfIndex *index, SfWal *wal, const char *path,
+                             uint64_t size)
+{
+    if (!index || !wal || !path || size > SF_WAL_VALUE_MAX)
+        return false;
+    size_t path_len = strlen(path);
+    if (!valid_path((const uint8_t *)path, path_len) ||
+        path_len + 1 > SF_WAL_KEY_MAX)
+        return false;
+    if (index->frozen || sf_index_retired(index, index->self, NULL))
+        return false;
+    SfSession *s = session_find(index, path);
+    if (!s) {
+        SfIndexSlot *slot = NULL;
+        if (!find_path_slot(index, path, &slot) || !slot->live)
+            return false;
+        s = session_open(index, wal, path);
+        if (!s)
+            return false;
+    }
+    if (size > s->size)
+        memset(s->buf + s->size, 0, (size_t)(size - s->size));
+    s->size = size;
+    s->dirty = true;
+    s->lru = ++index->session_clock;
+    s->last_used_ms = sf_index_now_ms();
+    return true;
+}
+
+bool sf_index_session_commit(SfIndex *index, SfWal *wal, const char *path)
+{
+    if (!index || !wal || !path)
+        return false;
+    return session_commit_one(index, wal, session_find(index, path), NULL);
+}
+
+bool sf_index_session_dirty(const SfIndex *index, const char *path)
+{
+    SfSession *s = session_find((SfIndex *)index, path);
+    return s && s->used && s->dirty;
+}
+
+bool sf_index_sessions_active(const SfIndex *index)
+{
+    if (!index || !index->sessions)
+        return false;
+    for (unsigned i = 0; i < SF_SESSIONS; i++)
+        if (index->sessions[i].used && index->sessions[i].dirty)
+            return true;
+    return false;
+}
+
+bool sf_index_sessions_commit_all(SfIndex *index, SfWal *wal)
+{
+    if (!index || !wal)
+        return false;
+    bool ok = true;
+    if (index->sessions)
+        for (unsigned i = 0; i < SF_SESSIONS; i++)
+            if (index->sessions[i].used &&
+                !session_commit_one(index, wal, &index->sessions[i], NULL))
+                ok = false;
+    return ok;
+}
+
+bool sf_index_sessions_tick(SfIndex *index, SfWal *wal, uint64_t now_ms)
+{
+    if (!index || !wal)
+        return false;
+    bool ok = true;
+    if (index->sessions)
+        for (unsigned i = 0; i < SF_SESSIONS; i++) {
+            SfSession *s = &index->sessions[i];
+            if (!s->used || !s->dirty ||
+                now_ms < s->last_used_ms ||
+                now_ms - s->last_used_ms < SF_SESSION_IDLE_MS)
+                continue;
+            if (!session_commit_one(index, wal, s, NULL))
+                ok = false;
+        }
+    return ok;
+}
+
+size_t sf_index_session_count(const SfIndex *index)
+{
+    size_t count = 0;
+    if (index && index->sessions)
+        for (unsigned i = 0; i < SF_SESSIONS; i++)
+            count += index->sessions[i].used;
+    return count;
+}
+
+static bool discard_new_session(SfIndex *index, const char *path, bool existed)
+{
+    if (existed)
+        return false;
+    SfSession *s = session_find(index, path);
+    if (s) {
+        free(s->buf);
+        memset(s, 0, sizeof *s);
+    }
+    return true;
+}
+
 bool sf_index_write(SfIndex *index, SfWal *wal, const char *path,
                     uint64_t offset, const void *data, size_t len,
                     uint64_t *seq_out)
 {
-    if (!index || !path || (len && !data) || offset > SF_WAL_VALUE_MAX ||
-        len > SF_WAL_VALUE_MAX - offset)
+    bool existed = session_find(index, path) != NULL;
+    if (!sf_index_stage_write(index, wal, path, offset, data, len))
         return false;
-    // pwrite semantics: overwrite in place, extend past the end, zero-fill holes.
-    SfIndexSlot *slot = NULL;
-    size_t old_len = 0;
-    const uint8_t *old = NULL;
-    if (find_path_slot(index, path, &slot) && slot->live) {
-        if (!slot_read(index, slot, &old, &old_len))
-            return false;
-    } else {
-        old_len = 0;
+    if (!session_commit_one(index, wal, session_find(index, path), seq_out)) {
+        discard_new_session(index, path, existed);
+        return false;
     }
-    size_t end = (size_t)(offset + len);
-    const uint8_t *value = data;
-    if (offset || len < old_len) {
-        if (old_len)
-            memcpy(joined, old, old_len);
-        if (offset > old_len)
-            memset(joined + old_len, 0, (size_t)offset - old_len);
-        if (len)
-            memcpy(joined + offset, data, len);
-        value = joined;
-    }
-    return put_path(index, wal, path, value, end > old_len ? end : old_len,
-                    seq_out);
+    return true;
 }
 
 bool sf_index_truncate(SfIndex *index, SfWal *wal, const char *path,
                        uint64_t size, uint64_t *seq_out)
 {
-    SfIndexSlot *slot = NULL;
-    size_t old_len = 0;
-    const uint8_t *old = NULL;
-    if (!index || !path || size > SF_WAL_VALUE_MAX ||
-        !find_path_slot(index, path, &slot) || !slot->live ||
-        !slot_read(index, slot, &old, &old_len))
+    bool existed = session_find(index, path) != NULL;
+    if (!sf_index_stage_truncate(index, wal, path, size))
         return false;
-    size_t keep = old_len < size ? old_len : (size_t)size;
-    if (keep)
-        memcpy(joined, old, keep);
-    memset(joined + keep, 0, (size_t)size - keep);
-    return put_path(index, wal, path, joined, (size_t)size, seq_out);
+    if (!session_commit_one(index, wal, session_find(index, path), seq_out)) {
+        discard_new_session(index, path, existed);
+        return false;
+    }
+    return true;
 }
 
 static bool path_key(uint8_t kind, const char *path, uint8_t *key,
@@ -1191,6 +1408,7 @@ bool sf_index_create(SfIndex *index, SfWal *wal, const char *path, bool dir,
     size_t key_len = 0;
     bool is_dir = false;
     if (!index || !path_key(dir ? 'd' : 'p', path, key, &key_len) ||
+        !sf_index_session_commit(index, wal, path) ||
         sf_index_exists(index, path, &is_dir))
         return false;
     return commit_synced(index, wal, SF_WAL_PUT, key, key_len, NULL, 0,
@@ -1203,6 +1421,7 @@ bool sf_index_remove(SfIndex *index, SfWal *wal, const char *path,
     uint8_t file[SF_WAL_KEY_MAX], dir[SF_WAL_KEY_MAX];
     size_t key_len = 0;
     if (!index || !path_key('p', path, file, &key_len) ||
+        !sf_index_session_commit(index, wal, path) ||
         has_children(index, path, key_len - 1))
         return false;
     memcpy(dir, file, key_len);
@@ -1262,6 +1481,10 @@ bool sf_index_rename(SfIndex *index, SfWal *wal, const char *from,
 {
     uint8_t src[SF_WAL_KEY_MAX], dst[SF_WAL_KEY_MAX];
     size_t src_len = 0, dst_len = 0;
+    if (!index || !wal ||
+        !sf_index_session_commit(index, wal, from) ||
+        !sf_index_session_commit(index, wal, to))
+        return false;
     int check = rename_check(index, from, to, src, &src_len, dst, &dst_len,
                              busy_dir);
     if (check <= 0)
@@ -1297,6 +1520,16 @@ bool sf_index_lookup(const SfIndex *index, const char *path,
     if (!valid_path((const uint8_t *)path, len) ||
         len + 1 > SF_WAL_KEY_MAX)
         return false;
+    SfSession *s = session_find((SfIndex *)index, path);
+    if (s) {
+        if (s->size > SF_WAL_VALUE_MAX || !ensure_read_buf((SfIndex *)index))
+            return false;
+        if (s->size)
+            memcpy(((SfIndex *)index)->read_buf, s->buf, (size_t)s->size);
+        *value = ((SfIndex *)index)->read_buf;
+        *value_len = (size_t)s->size;
+        return true;
+    }
     uint8_t key[SF_WAL_KEY_MAX];
     key[0] = 'p';
     memcpy(key + 1, path, len);
@@ -1323,6 +1556,20 @@ int sf_index_read(const SfIndex *index, const char *path, uint64_t offset,
     if (!valid_path((const uint8_t *)path, path_len) ||
         path_len + 1 > SF_WAL_KEY_MAX)
         return SF_INDEX_READ_MISSING;
+    SfSession *s =
+        session_find((SfIndex *)index, path);
+    if (s) {
+        size_t n = 0;
+        if (offset < s->size) {
+            uint64_t available = s->size - offset;
+            n = available < len ? (size_t)available : len;
+            if (n)
+                memcpy(buf, s->buf + (size_t)offset, n);
+        }
+        if (got)
+            *got = n;
+        return SF_INDEX_READ_OK;
+    }
     uint8_t key[SF_WAL_KEY_MAX];
     key[0] = 'p';
     memcpy(key + 1, path, path_len);
@@ -1354,6 +1601,11 @@ bool sf_index_size(const SfIndex *index, const char *path, uint64_t *size)
     if (!valid_path((const uint8_t *)path, len) ||
         len + 1 > SF_WAL_KEY_MAX)
         return false;
+    SfSession *s = session_find((SfIndex *)index, path);
+    if (s) {
+        *size = s->size;
+        return true;
+    }
     uint8_t key[SF_WAL_KEY_MAX];
     key[0] = 'p';
     memcpy(key + 1, path, len);

@@ -26,10 +26,11 @@ typedef struct {
     uint64_t rec_off;
     uint32_t rec_len, val_len;
     uint32_t origin;  // stamp of the record that last set this key
-    uint64_t lamport;
+    uint64_t oseq, lamport;
     bool live;
 } SfIndexSlot;
 
+struct SfSession;
 struct SfIndex {
     uint32_t magic;
     SfIndexSlot *slots;
@@ -38,10 +39,12 @@ struct SfIndex {
     uint8_t *read_buf; // one record, for lookups and reads
     SfIndexEntry *list; // scratch for sf_index_list_scratch
     SfIndexEntry *list_stage; // staging for sorting and de-duplicating
+    struct SfSession *sessions; // uncommitted staged writes per path
     uint32_t slot_cap, hash_cap, key_cap;
     uint32_t key_used, entry_count, list_cap, stage_cap;
     uint64_t mem_cap, mem_used;
     int alloc_fail_at; // test hook: fail the nth allocation, -1 off
+    uint64_t session_clock;
     SfWal *wal;
     uint64_t last_seq;
     // Replication state, rebuilt from the WAL on load.
@@ -120,6 +123,22 @@ bool sf_index_write(SfIndex *index, SfWal *wal, const char *path,
                     uint64_t *seq_out);
 bool sf_index_truncate(SfIndex *index, SfWal *wal, const char *path,
                        uint64_t size, uint64_t *seq_out);
+// Sessions: uncommitted writes per path, shared by all local clients.
+// Staging never syncs; commit appends one record and flushes once. At most
+// SF_SESSIONS (64) are open; opening one more commits the least recently
+// used, and an idle session (30 s) commits on tick or at shutdown.
+enum { SF_SESSIONS = 64, SF_SESSION_IDLE_MS = 30000 };
+bool sf_index_stage_write(SfIndex *index, SfWal *wal, const char *path,
+                          uint64_t offset, const void *data, size_t len);
+bool sf_index_stage_truncate(SfIndex *index, SfWal *wal, const char *path,
+                             uint64_t size);
+bool sf_index_session_commit(SfIndex *index, SfWal *wal, const char *path);
+bool sf_index_session_dirty(const SfIndex *index, const char *path);
+bool sf_index_sessions_active(const SfIndex *index);
+bool sf_index_sessions_commit_all(SfIndex *index, SfWal *wal);
+bool sf_index_sessions_tick(SfIndex *index, SfWal *wal, uint64_t now_ms);
+size_t sf_index_session_count(const SfIndex *index);
+uint64_t sf_index_now_ms(void);
 // Explicit create (fails if the path exists), remove (directories must be
 // empty) and rename (files and empty directories; non-empty -> *busy_dir).
 bool sf_index_create(SfIndex *index, SfWal *wal, const char *path, bool dir,

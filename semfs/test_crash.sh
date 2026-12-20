@@ -8,8 +8,9 @@
 # v9fs needs sudo for mount(8); the FUSE mount stays up across restarts and
 # reconnects. winfsp is semfs_fuse on native Windows (MSYS2 shell, WinFsp).
 # Not part of `make test`.
-# Usage: [MOUNT=v9fs|fuse|winfsp] sh test_crash.sh [CYCLES] [SEED]
+# Usage: [MOUNT=v9fs|fuse|nfs|winfsp] sh test_crash.sh [CYCLES] [SEED]
 # MOUNT defaults to v9fs on Linux, winfsp on Windows, fuse elsewhere.
+# Every acknowledged close logs the SHA-256 of its target in $tmp/hashes.
 # CACHE=SECONDS passes --cache-timeout to semfs_fuse (fuse, winfsp).
 set -eu
 cd "$(dirname "$0")"
@@ -21,9 +22,9 @@ MINGW* | MSYS*) method=${MOUNT:-winfsp} ;;
 *) method=${MOUNT:-fuse} ;;
 esac
 case $method in
-v9fs) make semfsd >/dev/null ;;
+v9fs | nfs) make semfsd >/dev/null ;;
 fuse | winfsp) make semfsd semfs_fuse >/dev/null ;;
-*) echo "MOUNT must be v9fs, fuse or winfsp" >&2; exit 2 ;;
+*) echo "MOUNT must be v9fs, fuse, nfs or winfsp" >&2; exit 2 ;;
 esac
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/semfs-crash.XXXXXX")
 mnt=$tmp/mnt ref=$tmp/ref
@@ -34,9 +35,17 @@ if test "$method" = winfsp; then
 else
     mkdir "$mnt"
 fi
+nfs_port=$((20000 + $$ % 20000))
 pid= writer= keep= fuse=
+unmount_nfs() {
+    case $(uname -s) in
+    Darwin) umount -f "$mnt" 2>/dev/null || true ;;
+    *) sudo umount -l "$mnt" 2>/dev/null || umount -l "$mnt" 2>/dev/null || true ;;
+    esac
+}
 cleanup() {
     set +e
+    test "$method" = nfs && unmount_nfs
     test -n "$writer" && kill "$writer" 2>/dev/null
     if test -n "$fuse" && test "$method" = winfsp; then
         kill "$fuse" 2>/dev/null
@@ -51,9 +60,36 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
+mount_nfs() {
+    tries=0
+    until
+        case $(uname -s) in
+        Darwin) mount_nfs -o vers=3,tcp,soft,timeo=2,retrans=1,port="$nfs_port",mountport="$nfs_port",locallocks,actimeo=0 127.0.0.1:/ "$mnt" ;;
+        Linux) mount -t nfs -o vers=3,proto=tcp,soft,timeo=2,retrans=1,port="$nfs_port",mountport="$nfs_port",mountproto=tcp,mountvers=3,nolock,actimeo=0 127.0.0.1:/ "$mnt" ;;
+        FreeBSD) mount_nfs -o nfsv3,tcp,soft,timeo=2,retrans=1,port="$nfs_port",mountport="$nfs_port",nolockd,actimeo=0 127.0.0.1:/ "$mnt" ;;
+        OpenBSD | NetBSD) mount_nfs -3 -T -o soft,timeo=2,retrans=1,port="$nfs_port",noac 127.0.0.1:/ "$mnt" ;;
+        esac
+    do
+        tries=$((tries + 1))
+        test "$tries" -lt 50 || { echo "nfs mount failed" >&2; exit 1; }
+        sleep 0.1
+    done
+}
+
+kill_tree() { # pid: terminate it and all descendants
+    for c in $(ps -axo pid=,ppid= 2>/dev/null | awk -v p="$1" '$2 == p { print $1 }'); do
+        kill_tree "$c"
+    done
+    kill -KILL "$1" 2>/dev/null || true
+}
+
 start() {
     rm -f "$tmp/sock" # left by the kill; semfsd would replace it anyway
-    ./semfsd --wal "$tmp/wal" --socket "$tmp/sock" 2>>"$tmp/semfsd.log" &
+    if test "$method" = nfs; then
+        ./semfsd --wal "$tmp/wal" --socket "$tmp/sock" --nfs-port "$nfs_port" 2>>"$tmp/semfsd.log" &
+    else
+        ./semfsd --wal "$tmp/wal" --socket "$tmp/sock" 2>>"$tmp/semfsd.log" &
+    fi
     pid=$!
     n=0
     # MSYS2 does not see a Windows AF_UNIX socket as one.
@@ -65,6 +101,8 @@ start() {
     if test "$method" = v9fs; then
         sudo mount -t 9p -o "trans=unix,version=9p2000,dfltuid=$(id -u),dfltgid=$(id -g)" \
             "$tmp/sock" "$mnt"
+    elif test "$method" = nfs; then
+        mount_nfs
     elif test -z "$fuse"; then
         ./semfs_fuse --socket "$tmp/sock" ${CACHE:+--cache-timeout "$CACHE"} \
             "$mnt_arg" -f 2>>"$tmp/fuse.log" &
@@ -115,6 +153,18 @@ op() {
     esac
 }
 
+sha256_file() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | awk '{print $1}'
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$1" | awk '{print $1}'
+    elif command -v sha256 >/dev/null 2>&1; then
+        sha256 -q "$1"
+    else
+        openssl dgst -sha256 "$1" | awk '{print $NF}'
+    fi
+}
+
 writer() {
     w=$1
     while :; do
@@ -122,6 +172,26 @@ writer() {
         # stdout too: bash's printf builtin keeps output a failed write could
         # not deliver and prints it once the redirection is undone.
         if (op "$w" "$mnt") >/dev/null 2>&1; then
+            t=$(target "$w")
+            # A read after the acknowledged close can hang on a dead NFS
+            # mount; bound it so the writer still exits after a kill.
+            ( if test -f "$mnt/$t"; then sha256_file "$mnt/$t"; else echo absent; fi ) > "$tmp/hsh.$$" 2>/dev/null &
+            hp=$!
+            n=0
+            while kill -0 "$hp" 2>/dev/null && test "$n" -lt 100; do
+                sleep 0.05
+                n=$((n + 1))
+            done
+            if kill -0 "$hp" 2>/dev/null; then
+                kill -KILL "$hp" 2>/dev/null || true
+                wait "$hp" 2>/dev/null || true
+                echo unreadable > "$tmp/hsh.$$"
+            else
+                wait "$hp" 2>/dev/null || true
+            fi
+            h=$(cat "$tmp/hsh.$$" 2>/dev/null || echo unreadable)
+            rm -f "$tmp/hsh.$$"
+            echo "H $w $t $h" >> "$tmp/hashes"
             echo "A $w" >> "$tmp/ops"
         else
             echo "F $w" >> "$tmp/ops"
@@ -152,14 +222,26 @@ for delay in $(awk -v s="$seed" -v n="$cycles" \
     wait "$pid" 2>/dev/null || true
     pid=
     n=0
+    limit=100
+    test "$method" = nfs && limit=10
     while kill -0 "$writer" 2>/dev/null; do
         n=$((n + 1))
-        test "$n" -lt 100 || { echo "writer hung on the dead mount" >&2; exit 1; }
+        if test "$n" -ge "$limit"; then
+            if test "$method" = nfs; then
+                # The soft NFS client can keep a read or write blocked for
+                # seconds on a dead server; its last closed op is in ops.
+                kill_tree "$writer"
+                break
+            fi
+            echo "writer hung on the dead mount" >&2
+            exit 1
+        fi
         sleep 0.1
     done
-    wait "$writer" || true
+    wait "$writer" 2>/dev/null || true
     writer=
     test "$method" = v9fs && sudo umount -l "$mnt"
+    test "$method" = nfs && unmount_nfs
     cp "$tmp/wal" "$tmp/wal.killed" # as the kill left it, before repair
     # Every third restart compacts the log first; every sixth kills the
     # compaction part way. Either way the checks below must hold.
@@ -187,6 +269,17 @@ for delay in $(awk -v s="$seed" -v n="$cycles" \
     if grep -qx "A $last" "$tmp/ops"; then
         acked=$((acked + 1))
         diff -r "$mnt" "$tmp/post" >/dev/null || fail "acknowledged state differs"
+        # The logged SHA-256 of the acknowledged close matches the reference.
+        want=$(awk -v w="$last" '$1 == "H" && $2 == w { print $3 " " $4 }' "$tmp/hashes" | tail -n 1)
+        test -n "$want" || fail "no hash logged for acknowledged close $last"
+        wt=${want% *}; wh=${want#* }
+        if test -f "$tmp/post/$wt"; then
+            have=$(sha256_file "$tmp/post/$wt")
+        else
+            have=absent
+        fi
+        test "$wh" = unreadable || test "$have" = "$wh" ||
+            fail "acknowledged close hash differs ($wt)"
         post=$((post + 1))
     elif diff -r "$mnt" "$ref" >/dev/null 2>&1; then
         pre=$((pre + 1))

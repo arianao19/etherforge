@@ -272,6 +272,13 @@ static void client_write(int fd, uint32_t fid, const char *text, uint16_t tag)
     assert(client_try_write(fd, fid, text, tag));
 }
 
+static void client_clunk(int fd, uint32_t fid, uint16_t tag)
+{
+    size_t pos = frame_begin(SF_P9_TCLUNK, tag);
+    w32(&pos, fid);
+    exchange(fd, frame_end(pos), SF_P9_RCLUNK, tag);
+}
+
 static int bind_tcp(uint16_t port)
 {
     int fd = socket(AF_INET, SOCK_STREAM, 0), on = 1;
@@ -843,6 +850,7 @@ static void write_named(const char *sock, const char *name, const char *text)
         if (!open)
             open = client_walk(fd, 1, 2, name, 0, 2) && client_open(fd, 2, 1, 3);
         if (open && client_try_write(fd, 2, text, 4)) {
+            client_clunk(fd, 2, 5); // Rclunk commits the session
             close(fd);
             return;
         }
@@ -2133,17 +2141,20 @@ static void test_capacity(const char *key_path)
     memset(other, 0x33, sizeof other);
     write_file(wrong_key, other, sizeof other, 0600);
     pid_t pid[2];
-    static char text[2][4][16];
+    static char text[2][5][24];
+    uint64_t index_cap = (uint64_t)4096 * sizeof(SfIndexSlot) +
+                         (uint64_t)8192 * sizeof(uint32_t) + 32768;
     char *args[2][18];
     for (unsigned i = 0; i < 2; i++) {
-        snprintf(text[i][0], 16, "%u", port[i]);
-        snprintf(text[i][1], 16, "127.0.0.1:%u", port[1 - i]);
-        snprintf(text[i][2], 16, "%u", 701 + i);
-        snprintf(text[i][3], 16, "%u", 702 - i);
+        snprintf(text[i][0], 24, "%u", port[i]);
+        snprintf(text[i][1], 24, "127.0.0.1:%u", port[1 - i]);
+        snprintf(text[i][2], 24, "%u", 701 + i);
+        snprintf(text[i][3], 24, "%u", 702 - i);
+        snprintf(text[i][4], 24, "%llu", (unsigned long long)index_cap);
         char *list[] = {"semfsd", "--wal", wal[i], "--socket", sock[i],
                         "--sync-port", text[i][0], "--sync-peer", text[i][1],
                         "--sync-session", text[i][2], "--sync-peer-session",
-                        text[i][3], "--index-mem", "262144", "--sync-key",
+                        text[i][3], "--index-mem", text[i][4], "--sync-key",
                         i ? wrong_key : (char *)key_path, NULL};
         memcpy(args[i], list, sizeof list);
         pid[i] = spawn_args(args[i], log[i]);
@@ -2471,6 +2482,7 @@ int main(int argc, char **argv)
     assert(client_open(client_write_one, 2, 1, 3));
     assert(client_open(client_read_two, 2, 0, 3));
     client_write(client_write_one, 2, "v2", 4);
+    client_clunk(client_write_one, 2, 6);
     const uint8_t *session_data = NULL;
     size_t session_len = 0;
     assert(client_read(client_read_one, 2, 32, &session_data,
@@ -2514,6 +2526,7 @@ int main(int argc, char **argv)
     assert(client_walk(client_c, 1, 2, "e2e", 0, 2));
     assert(client_open(client_c, 2, 1, 3));
     client_write(client_c, 2, "v4", 4);
+    client_clunk(client_c, 2, 6);
     close(client_c);
     bool resumed = false;
     for (unsigned attempt = 0; attempt < 400 && !resumed; attempt++) {

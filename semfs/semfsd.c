@@ -165,6 +165,7 @@ typedef struct {
     Member members[SF_INDEX_ORIGINS_MAX];
     unsigned member_count;
     uint64_t durable_seq; // WAL fsynced through here; peers see no more
+    uint64_t next_durable; // earliest next flush while sessions are staging
     bool auth_on;
     uint32_t epoch;  // ours, bumped and persisted at every start
     int epoch_fd;    // <wal>.epoch, fixed 22-byte lines rewritten in place
@@ -816,6 +817,8 @@ static void daemon_stop(Daemon *daemon)
         for (size_t j = 0; j < sizeof daemon->links[i].bulk_auth; j++)
             bytes[j] = 0;
     }
+    if (!sf_index_sessions_commit_all(&daemon->index, &daemon->wal))
+        fprintf(stderr, "semfsd: session commit failed at shutdown\n");
     (void)sf_wal_sync(&daemon->wal);
     if (daemon->listen_fd >= 0) {
         close(daemon->listen_fd);
@@ -1248,9 +1251,19 @@ static bool make_durable(Daemon *daemon)
     uint64_t last = daemon->wal.next_seq - 1;
     if (last <= daemon->durable_seq)
         return true;
+    if (daemon->wal.synced_end >= daemon->wal.valid_end) {
+        daemon->durable_seq = last; // a local commit just flushed it
+        return true;
+    }
+    bool staging = sf_index_sessions_active(&daemon->index);
+    uint64_t now = now_us();
+    if (staging && now < daemon->next_durable)
+        return false; // records wait at most 50 ms while a session stages
     if (!sf_wal_sync(&daemon->wal))
         return false;
     daemon->durable_seq = last;
+    if (staging)
+        daemon->next_durable = now + 50000;
     return true;
 }
 
@@ -1941,6 +1954,9 @@ static void handle_udp(Daemon *daemon)
 static void run_daemon(Daemon *daemon)
 {
     while (!stop_flag) {
+        if (sf_index_sessions_active(&daemon->index))
+            (void)sf_index_sessions_tick(&daemon->index, &daemon->wal,
+                                         sf_index_now_ms());
         sync_service(daemon);
         struct pollfd fds[SF_DAEMON_CLIENTS + SF_NFS_CLIENTS + 7];
         int kinds[SF_DAEMON_CLIENTS + SF_NFS_CLIENTS + 7];

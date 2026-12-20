@@ -25,6 +25,7 @@ typedef struct {
     int inflight;
     uint8_t tx[SF_P9_MAX_MSG];
     uint8_t rx[SF_P9_MAX_MSG];
+    uint64_t held_mask; // fids 2..31 kept open by handles (bit = fid)
 } SfP9Client;
 
 // Called per directory entry; nonzero stops the listing.
@@ -56,5 +57,16 @@ int sf_p9c_rmdir(SfP9Client *c, const char *path);
 // -EXDEV, so mv falls back to copy and delete.
 int sf_p9c_rename(SfP9Client *c, const char *from, const char *to,
                   bool noreplace);
+// One fid kept open per handle until clunk: open, read, write, truncate,
+// sync (blank Twstat) and clunk. The sync is the durable point for writes.
+int sf_p9c_open_handle(SfP9Client *c, const char *path, int flags,
+                       uint32_t *handle);
+int sf_p9c_read_handle(SfP9Client *c, uint32_t handle, uint64_t offset,
+                       void *buf, size_t len, size_t *got);
+int sf_p9c_write_handle(SfP9Client *c, uint32_t handle, uint64_t offset,
+                        const void *buf, size_t len);
+int sf_p9c_truncate_handle(SfP9Client *c, uint32_t handle, uint64_t size);
+int sf_p9c_sync_handle(SfP9Client *c, uint32_t handle);
+int sf_p9c_clunk_handle(SfP9Client *c, uint32_t handle);
 
 #endif

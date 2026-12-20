@@ -47,6 +47,8 @@ enum {
     NFS3ERR_TOOSMALL = 10005,
     NF3REG = 1,
     NF3DIR = 2,
+    UNSTABLE = 0,
+    DATA_SYNC = 1,
     FILE_SYNC = 2,
     CREATE_GUARDED = 1,
     CREATE_EXCLUSIVE = 2,
@@ -650,20 +652,28 @@ static int nfs_write(Call *c)
         status = NFS3ERR_ISDIR;
     else if (offset > SF_WAL_VALUE_MAX || len > SF_WAL_VALUE_MAX - offset)
         status = NFS3ERR_FBIG;
-    // sf_index_write fsyncs before it returns, so every reply is FILE_SYNC
-    // whatever stable_how asked: a record a peer may already hold is never
-    // lost locally (its dot would be reused after a crash).
-    else if (len && !sf_index_write(c->nfs->index, c->nfs->wal, obj.path,
-                                    offset, data, len, NULL))
-        status = write_error(c->nfs, obj.path,
-                             offset + len > pre.size ? (size_t)(offset + len)
-                                                     : (size_t)pre.size);
+    // UNSTABLE stages in the path's session and is made durable by COMMIT.
+    // DATA_SYNC and FILE_SYNC commit and flush before replying.
+    else if (len) {
+        uint64_t final_size = offset + len > pre.size ? offset + len
+                                                      : pre.size;
+        if (stable == UNSTABLE) {
+            if (!sf_index_stage_write(c->nfs->index, c->nfs->wal, obj.path,
+                                      offset, data, len))
+                status = write_error(c->nfs, obj.path, (size_t)final_size);
+        } else if (!sf_index_stage_write(c->nfs->index, c->nfs->wal, obj.path,
+                                         offset, data, len) ||
+                   !sf_index_session_commit(c->nfs->index, c->nfs->wal,
+                                            obj.path)) {
+            status = write_error(c->nfs, obj.path, (size_t)final_size);
+        }
+    }
     put32(c->o, status);
     put_wcc(c->o, c->nfs, &pre, obj.path);
     if (status)
         return ACCEPT_SUCCESS;
     put32(c->o, count);
-    put32(c->o, FILE_SYNC);
+    put32(c->o, stable == UNSTABLE ? UNSTABLE : FILE_SYNC);
     put64(c->o, c->nfs->write_verf);
     return ACCEPT_SUCCESS;
 }
@@ -1117,8 +1127,10 @@ static int nfs_commit(Call *c)
     }
     Attr pre;
     attr_get(c->nfs, obj.path, &pre);
-    // Writes are already synced; this covers any record not yet on disk.
-    if (!sf_wal_sync(c->nfs->wal))
+    bool dirty = sf_index_session_dirty(c->nfs->index, obj.path);
+    if (dirty ? !sf_index_session_commit(c->nfs->index, c->nfs->wal,
+                                         obj.path)
+              : !sf_wal_sync(c->nfs->wal))
         status = NFS3ERR_IO;
     put32(c->o, status);
     put_wcc(c->o, c->nfs, &pre, obj.path);

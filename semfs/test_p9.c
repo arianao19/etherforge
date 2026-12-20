@@ -506,7 +506,7 @@ int main(void)
     size_t value_len = 0;
     assert(sf_index_lookup(&index, "/docs/readme", &value, &value_len));
     assert(value_len == 7 && !memcmp(value, "updated", 7));
-    assert(index.last_seq == 5); // 3 seeded + IDENT (first local write) + write
+    assert(index.last_seq == 3); // Twrite stages; the commit is on clunk/sync
     stat_fid(4, "readme", false, 7, 0644u, 12);
     walk(1, 8, readme_path, 2, 2, 18);
     open_fid(8, 0, true);
@@ -604,7 +604,7 @@ int main(void)
     assert(sf_index_lookup(&index, "/projects/a", &value, &value_len));
     assert(value_len == 1 && value[0] == 'A');
     assert(sf_index_write(&index, &wal, "/projects/a", 0, "B", 1, &seq) &&
-           seq == 10);
+           seq == 7);
     assert(sf_index_lookup(&index, "/projects/a", &value, &value_len));
     assert(value_len == 1 && value[0] == 'B');
 
@@ -615,7 +615,7 @@ int main(void)
     assert(value_len == 7 && !memcmp(value, "updated", 7));
     assert(sf_index_lookup(&index, "/projects/a", &value, &value_len));
     assert(value_len == 1 && value[0] == 'B');
-    assert(index.last_seq == 10);
+    assert(index.last_seq == 7);
     // Directory entries of 64 + name bytes: names of 17+18+18 fill the
     // 245 data bytes of msize 256 exactly, and all three must be returned.
     const char *fit[] = {"/dfit/aaaaaaaaaaaaaaaaa", "/dfit/bbbbbbbbbbbbbbbbbb",

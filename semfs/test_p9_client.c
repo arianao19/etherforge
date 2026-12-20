@@ -893,6 +893,33 @@ static void test_semfsd(void)
     assert(file_is("/notes/a", "kept", 4));
 #endif
     put_file("/notes/b", "second");
+    // Held handles: open, write, read, truncate, sync and clunk on one fid.
+    assert(sf_p9c_create(&client, "/notes/h", false) == 0);
+    uint32_t handle = 0;
+    assert(sf_p9c_open_handle(&client, "/notes/h", O_RDWR, &handle) == 0);
+    assert(sf_p9c_write_handle(&client, handle, 0, "abc", 3) == 0);
+    assert(sf_p9c_write_handle(&client, handle, 3, "def", 3) == 0);
+    uint8_t hbuf[16];
+    size_t hgot = 0;
+    assert(sf_p9c_read_handle(&client, handle, 0, hbuf, sizeof hbuf,
+                              &hgot) == 0 &&
+           hgot == 6 && !memcmp(hbuf, "abcdef", 6));
+    assert(sf_p9c_truncate_handle(&client, handle, 4) == 0);
+    assert(sf_p9c_sync_handle(&client, handle) == 0);
+    assert(file_is("/notes/h", "abcd", 4));
+    assert(sf_p9c_clunk_handle(&client, handle) == 0);
+    assert(sf_p9c_clunk_handle(&client, handle) == -EBADF);
+    assert(file_is("/notes/h", "abcd", 4));
+    // All 30 held fids can be open at once; one more is refused.
+    uint32_t many[32];
+    for (unsigned i = 0; i < 30; i++) {
+        assert(sf_p9c_open_handle(&client, "/notes/h", O_RDONLY,
+                                  &many[i]) == 0);
+    }
+    assert(sf_p9c_open_handle(&client, "/notes/h", O_RDONLY, &handle) ==
+           -EMFILE);
+    for (unsigned i = 0; i < 30; i++)
+        assert(sf_p9c_clunk_handle(&client, many[i]) == 0);
     assert(kill(pid, SIGTERM) == 0 && waitpid(pid, NULL, 0) == pid);
     sf_p9c_close(&client);
 #ifndef _WIN32

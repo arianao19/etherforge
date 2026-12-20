@@ -245,6 +245,202 @@ static void test_million_churn(void)
     sf_index_init(&index_state);
 }
 
+static void test_sessions(void)
+{
+    char tmp[32];
+    fresh(tmp);
+    SfWal wal;
+    sf_index_init(&index_state);
+    assert(sf_wal_open(&wal, tmp, true, true) &&
+           sf_index_load(&index_state, &wal));
+    char path[32], val[32];
+    for (unsigned i = 0; i <= SF_SESSIONS; i++) {
+        snprintf(path, sizeof path, "/s%u", i);
+        snprintf(val, sizeof val, "v%u", i);
+        assert(sf_index_stage_write(&index_state, &wal, path, 0, val,
+                                    strlen(val)));
+    }
+    assert(sf_index_session_count(&index_state) == SF_SESSIONS);
+    assert(!sf_index_session_dirty(&index_state, "/s0")); // LRU committed
+    assert(sf_index_session_dirty(&index_state, "/s1"));
+    expect_value("/s0", "v0");
+    assert(sf_index_sessions_commit_all(&index_state, &wal));
+    assert(sf_index_session_count(&index_state) == 0);
+    expect_value("/s1", "v1");
+    expect_value("/s64", "v64");
+
+    // An idle session commits on tick after 30 s.
+    uint64_t now = sf_index_now_ms();
+    assert(sf_index_stage_write(&index_state, &wal, "/idle", 0, "idle", 4));
+    assert(sf_index_session_dirty(&index_state, "/idle"));
+    assert(sf_index_sessions_tick(&index_state, &wal,
+                                  now + SF_SESSION_IDLE_MS - 1));
+    assert(sf_index_session_dirty(&index_state, "/idle"));
+    assert(sf_index_sessions_tick(&index_state, &wal,
+                                  now + SF_SESSION_IDLE_MS + 1000));
+    assert(!sf_index_session_dirty(&index_state, "/idle"));
+    expect_value("/idle", "idle");
+
+    // A namespace operation commits the session first.
+    assert(sf_index_write(&index_state, &wal, "/r", 0, "abc", 3, NULL));
+    assert(sf_index_stage_write(&index_state, &wal, "/r", 1, "X", 1));
+    assert(sf_index_session_dirty(&index_state, "/r"));
+    assert(sf_index_rename(&index_state, &wal, "/r", "/r2", NULL, NULL));
+    assert(!sf_index_session_dirty(&index_state, "/r"));
+    expect_value("/r2", "aXc");
+    assert(sf_index_stage_truncate(&index_state, &wal, "/r2", 2));
+    assert(sf_index_session_commit(&index_state, &wal, "/r2"));
+    expect_value("/r2", "aX");
+    // A multi-write session makes one durable flush at commit, not one per write.
+    uint64_t syncs = wal.sync_count;
+    for (unsigned i = 0; i < 15; i++) {
+        char chunk[8];
+        memcpy(chunk, "abcdefgh", 8);
+        assert(sf_index_stage_write(&index_state, &wal, "/flush",
+                                    (uint64_t)i * 8, chunk, 8));
+    }
+    assert(wal.sync_count == syncs);
+    assert(sf_index_session_commit(&index_state, &wal, "/flush"));
+    assert(wal.sync_count == syncs + 1);
+    assert(sf_wal_close(&wal) && unlink(tmp) == 0);
+    sf_index_init(&index_state);
+}
+
+// Power-loss cut at every record boundary and inside each record of a script
+// of multi-write sessions: the visible state is the last committed state.
+static void test_session_powerloss(void)
+{
+    enum { FILES = 4, MAX_REC = 128, MAX_LEN = 64 };
+    char master[32], cut_path[32];
+    fresh(master);
+    fresh(cut_path);
+    SfWal wal;
+    sf_index_init(&index_state);
+    assert(sf_wal_open(&wal, master, true, true) &&
+           sf_index_load(&index_state, &wal));
+    static uint8_t cur[FILES][MAX_LEN];
+    static size_t cur_len[FILES];
+
+    for (unsigned step = 0; step < 20; step++) {
+        unsigned file = step % FILES;
+        char path[16];
+        snprintf(path, sizeof path, "/p%u", file);
+        uint8_t bytes[16];
+        size_t n = 1 + (step * 7) % 12;
+        for (size_t i = 0; i < n; i++)
+            bytes[i] = (uint8_t)('a' + (step + i) % 26);
+        uint64_t off = (step * 5) % 40;
+        assert(sf_index_stage_write(&index_state, &wal, path, off, bytes, n));
+        size_t end = (size_t)off + n;
+        if (end > cur_len[file]) {
+            memset(cur[file] + cur_len[file], 0, end - cur_len[file]);
+            cur_len[file] = end;
+        }
+        memcpy(cur[file] + off, bytes, n);
+        uint64_t trunc = (step % 5 == 4) ? (step % 19) : cur_len[file];
+        if (step % 5 == 4) {
+            assert(sf_index_stage_truncate(&index_state, &wal, path,
+                                           trunc));
+            cur_len[file] = (size_t)trunc;
+        }
+        assert(sf_index_session_commit(&index_state, &wal, path));
+    }
+    assert(sf_wal_close(&wal));
+    // Read the master records and build the expected state per boundary.
+    static uint8_t state[MAX_REC + 1][FILES][MAX_LEN];
+    static size_t state_len[MAX_REC + 1][FILES];
+    static bool state_present[MAX_REC + 1][FILES];
+    static uint64_t bound[MAX_REC + 1];
+    unsigned records = 0;
+    {
+        SfWal src;
+        assert(sf_wal_open(&src, master, false, false));
+        records = (unsigned)(src.next_seq - 1);
+        assert(records <= MAX_REC);
+        uint64_t off = 0;
+        bound[0] = 0;
+        memset(state[0], 0, sizeof state[0]);
+        memset(state_len[0], 0, sizeof state_len[0]);
+        memset(state_present[0], 0, sizeof state_present[0]);
+        for (unsigned r = 1; r <= records; r++) {
+            static uint8_t rec[SF_WAL_RECORD_MAX];
+            size_t len = 0;
+            assert(sf_wal_read(&src, r, rec, sizeof rec, &len));
+            unsigned op = 0;
+            const uint8_t *key = NULL, *val = NULL;
+            size_t kl = 0, vl = 0;
+            assert(sf_wal_parse_record(rec, len, &op, NULL, &key, &kl, &val,
+                                       &vl));
+            memcpy(state[r], state[r - 1], sizeof state[r]);
+            memcpy(state_len[r], state_len[r - 1], sizeof state_len[r]);
+            memcpy(state_present[r], state_present[r - 1],
+                   sizeof state_present[r]);
+            if (op == SF_WAL_PUT && kl == 4 && key[0] == 'p' &&
+                key[1] == '/' && key[2] == 'p' && key[3] >= '0' &&
+                key[3] < '0' + FILES) {
+                unsigned f = (unsigned)(key[3] - '0');
+                assert(vl <= MAX_LEN);
+                memcpy(state[r][f], val, vl);
+                state_len[r][f] = vl;
+                state_present[r][f] = true;
+            }
+            off += (uint64_t)(rec[4] == 1 ? SF_WAL_HEADER : SF_WAL_HEADER_V2) +
+                   kl + vl;
+            bound[r] = off;
+        }
+        assert(sf_wal_close(&src));
+    }
+    static uint8_t all[1024 * 1024];
+    size_t master_size = 0;
+    {
+        int fd = open(master, O_RDONLY);
+        assert(fd >= 0);
+        ssize_t got = read(fd, all, sizeof all);
+        assert(got >= 0);
+        master_size = (size_t)got;
+        close(fd);
+    }
+    assert(master_size == bound[records]);
+    SfIndex check;
+    static char cut[32];
+    for (int mid = 0; mid < 2; mid++) {
+        for (unsigned r = 0; r <= records; r++) {
+            uint64_t at = mid && r ? bound[r - 1] + (bound[r] - bound[r - 1]) / 2
+                                   : bound[r];
+            if (mid && !r)
+                continue;
+            if (at == 0)
+                continue;
+            strcpy(cut, cut_path);
+            int fd = open(cut, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+            assert(fd >= 0 && write(fd, all, (size_t)at) == (ssize_t)at &&
+                   close(fd) == 0);
+            SfWal w;
+            assert(sf_wal_open(&w, cut, false, true));
+            sf_index_init_mem(&check, 0);
+            assert(sf_index_load(&check, &w));
+            unsigned snap = mid ? r - 1 : r;
+            for (unsigned f = 0; f < FILES; f++) {
+                char path[16];
+                snprintf(path, sizeof path, "/p%u", f);
+                const uint8_t *v = NULL;
+                size_t vl = 0;
+                bool have = sf_index_lookup(&check, path, &v, &vl);
+                if (!state_present[snap][f]) {
+                    assert(!have);
+                    continue;
+                }
+                assert(have && vl == state_len[snap][f] &&
+                       (vl == 0 || !memcmp(v, state[snap][f], vl)));
+            }
+            assert(sf_wal_close(&w));
+            assert(unlink(cut) == 0);
+        }
+    }
+    assert(unlink(master) == 0);
+    sf_index_init(&index_state);
+}
+
 static void test_fs_ops(const char *tmp)
 {
     SfWal wal;
@@ -1044,6 +1240,8 @@ int main(int argc, char **argv)
     test_rename_args();
     test_read_checks();
     test_alloc_failure();
+    test_sessions();
+    test_session_powerloss();
     test_million_churn();
     char tmp[] = "/tmp/semfs-index-XXXXXX";
     int fd = mkstemp(tmp);

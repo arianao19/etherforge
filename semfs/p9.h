@@ -51,7 +51,7 @@ typedef struct {
 } SfP9Qid;
 
 typedef struct {
-    bool used, open, is_dir;
+    bool used, open, is_dir, dirty;
     uint32_t fid;
     uint8_t mode;
     char path[SF_P9_PATH_MAX];

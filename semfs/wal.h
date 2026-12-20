@@ -56,6 +56,8 @@ typedef struct {
     int fd;
     uint64_t next_seq;
     uint64_t valid_end;
+    uint64_t synced_end; // valid_end at the last successful sf_wal_sync/open
+    uint64_t sync_count; // successful sf_wal_sync calls (tests, benchmarks)
     uint64_t read_seq[SF_WAL_CURSORS], read_off[SF_WAL_CURSORS];
     unsigned read_next; // cursor slot to replace when none is behind seq
 } SfWal;

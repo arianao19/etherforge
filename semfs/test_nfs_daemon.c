@@ -216,7 +216,7 @@ static uint64_t nfs_write(int fd, const Fh *fh, const char *text,
     call(fd);
     assert(r32() == 0);
     skip_wcc();
-    assert(r32() == strlen(text) && r32() == 2); // FILE_SYNC
+    assert(r32() == strlen(text) && r32() == (stable == 0 ? 0 : 2));
     uint64_t verf = (uint64_t)r32() << 32;
     return verf | r32();
 }
@@ -478,6 +478,32 @@ int main(void)
     assert(lookup(fd, &root, "from9p", &other) == 0);
     assert(nfs_read(fd, &other, text, sizeof text) == 15 &&
            !memcmp(text, "written over 9p", 15));
+
+    // An NFS UNSTABLE write and a 9P write to one path share the node's
+    // session: each sees the other's staged bytes and one clunk commits both.
+    Fh both;
+    assert(create(fd, &root, "both.txt", &both) == 0);
+    (void)nfs_write(fd, &both, "hello", 0); // UNSTABLE, staged
+    p9_walk_open(p9fd, 4, "both.txt", 1);
+    size_t ppos = p9_head(SF_P9_TWRITE);
+    p9_put(&ppos, 4, 4);
+    p9_put(&ppos, 5, 8);
+    p9_put(&ppos, 6, 4);
+    memcpy(p9 + ppos, " world", 6);
+    ppos += 6;
+    p9_rpc(p9fd, ppos, SF_P9_RWRITE);
+    char both_text[32];
+    assert(nfs_read(fd, &both, both_text, sizeof both_text) == 11 &&
+           !memcmp(both_text, "hello world", 11));
+    p9_walk_open(p9fd, 5, "both.txt", 0);
+    n = p9_read(p9fd, 5, text, sizeof text);
+    assert(n == 11 && !memcmp(text, "hello world", 11));
+    ppos = p9_head(SF_P9_TCLUNK);
+    p9_put(&ppos, 4, 4);
+    p9_rpc(p9fd, ppos, SF_P9_RCLUNK); // commits the shared session
+    p9_walk_open(p9fd, 6, "both.txt", 0);
+    n = p9_read(p9fd, 6, text, sizeof text);
+    assert(n == 11 && !memcmp(text, "hello world", 11));
 
     // A call split over two fragments, sent with a second call in one go.
     begin(SF_RPC_PROG_NFS, 3, 3);

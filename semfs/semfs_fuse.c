@@ -15,6 +15,7 @@
 #include "p9_client.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <fuse.h>
 #include <limits.h>
 #include <stdio.h>
@@ -126,46 +127,84 @@ static int list_dir(const char *path, void *buf, SemfsFillDir filler)
 static int semfs_open(const char *path, struct fuse_file_info *fi)
 {
     fi->direct_io = 1; // WinFsp ignores fuse_config's
-    return sf_p9c_open(&client, fuse_path(path), fi->flags);
+    uint32_t handle = 0;
+    int rc = sf_p9c_open_handle(&client, fuse_path(path), fi->flags, &handle);
+    if (!rc)
+        fi->fh = handle;
+    return rc;
 }
 
 static int semfs_read(const char *path, char *buf, size_t size, off_t offset,
                       struct fuse_file_info *fi)
 {
-    (void)fi;
     if (offset < 0)
         return -EINVAL;
     if (size > INT_MAX)
         size = INT_MAX;
     size_t got = 0;
-    int rc = sf_p9c_read(&client, fuse_path(path), (uint64_t)offset, buf,
-                         size, &got);
+    int rc = fi && fi->fh
+                 ? sf_p9c_read_handle(&client, (uint32_t)fi->fh,
+                                      (uint64_t)offset, buf, size, &got)
+                 : sf_p9c_read(&client, fuse_path(path), (uint64_t)offset, buf,
+                               size, &got);
     return rc ? rc : (int)got;
 }
 
 static int semfs_write(const char *path, const char *buf, size_t size,
                        off_t offset, struct fuse_file_info *fi)
 {
-    (void)fi;
     if (offset < 0)
         return -EINVAL;
     if ((uint64_t)offset > SF_WAL_VALUE_MAX ||
         size > SF_WAL_VALUE_MAX - (size_t)offset)
         return -EFBIG;
-    int rc = sf_p9c_write(&client, fuse_path(path), (uint64_t)offset, buf,
-                          size);
+    int rc = fi && fi->fh
+                 ? sf_p9c_write_handle(&client, (uint32_t)fi->fh,
+                                       (uint64_t)offset, buf, size)
+                 : sf_p9c_write(&client, fuse_path(path), (uint64_t)offset,
+                                buf, size);
     return rc ? rc : (int)size;
 }
 
 static int semfs_truncate(const char *path, off_t size,
                           struct fuse_file_info *fi)
 {
-    (void)fi;
     if (size < 0)
         return -EINVAL;
     if ((uint64_t)size > SF_WAL_VALUE_MAX)
         return -EFBIG;
-    return sf_p9c_truncate(&client, fuse_path(path), (uint64_t)size);
+    return fi && fi->fh
+               ? sf_p9c_truncate_handle(&client, (uint32_t)fi->fh,
+                                        (uint64_t)size)
+               : sf_p9c_truncate(&client, fuse_path(path), (uint64_t)size);
+}
+
+static int semfs_flush(const char *path, struct fuse_file_info *fi)
+{
+    (void)path;
+    if (!fi || !fi->fh)
+        return 0;
+    return sf_p9c_sync_handle(&client, (uint32_t)fi->fh);
+}
+
+static int semfs_fsync(const char *path, int datasync,
+                       struct fuse_file_info *fi)
+{
+    (void)path;
+    (void)datasync;
+    if (!fi || !fi->fh)
+        return 0;
+    return sf_p9c_sync_handle(&client, (uint32_t)fi->fh);
+}
+
+static int semfs_release(const char *path, struct fuse_file_info *fi)
+{
+    (void)path;
+    if (!fi || !fi->fh)
+        return 0;
+    int rc = sf_p9c_clunk_handle(&client, (uint32_t)fi->fh);
+    fi->fh = 0;
+    return rc;
 }
 
 static int exists(const char *path)
@@ -217,7 +256,15 @@ static int semfs_create(const char *path, mode_t mode,
 {
     (void)mode;
     fi->direct_io = 1;
-    return sf_p9c_create(&client, fuse_path(path), false);
+    int rc = sf_p9c_create(&client, fuse_path(path), false);
+    if (rc)
+        return rc;
+    uint32_t handle = 0;
+    rc = sf_p9c_open_handle(&client, fuse_path(path),
+                            fi->flags ? fi->flags : O_WRONLY, &handle);
+    if (!rc)
+        fi->fh = handle;
+    return rc;
 }
 
 static int semfs_mkdir(const char *path, mode_t mode)
@@ -303,6 +350,9 @@ static const struct fuse_operations semfs_ops = {
     .open = semfs_open,
     .read = semfs_read,
     .write = semfs_write,
+    .flush = semfs_flush,
+    .fsync = semfs_fsync,
+    .release = semfs_release,
     .truncate = truncate26,
     .utimens = utimens26,
     .create = semfs_create,
@@ -350,6 +400,9 @@ static const struct fuse_operations semfs_ops = {
     .open = semfs_open,
     .read = semfs_read,
     .write = semfs_write,
+    .flush = semfs_flush,
+    .fsync = semfs_fsync,
+    .release = semfs_release,
     .truncate = semfs_truncate,
     .utimens = semfs_utimens,
     .create = semfs_create,
