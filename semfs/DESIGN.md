@@ -34,7 +34,7 @@ A WAL record is a big-endian header (28 bytes for v1, 48 bytes for v2) followed 
 | 6 | 2 | flags | must be `0` |
 | 8 | 8 | seq | starts at 1, always strictly increasing |
 | 16 | 4 | key_len | PUT/DELETE 1..1024; NOOP/IDENT/HORIZON/RETIRE 0 |
-| 20 | 4 | value_len | PUT 0..`SF_WAL_VALUE_MAX` (default 65536); v3 DELETE 0 or 20 (base stamp); RETIRE exactly 12 (`origin` u32 + `oseq` u64); others 0 |
+| 20 | 4 | value_len | PUT 0..`SF_WAL_VALUE_MAX` (default 65536); v3 DELETE 0, 20 (base stamp) or 40 (base then legacy kill stamp); RETIRE exactly 12 (`origin` u32 + `oseq` u64); others 0 |
 | 24 | 4 | crc32 | CRC-32 IEEE over the whole header except this field, the key, and the value |
 | 28 | 4 | origin | v2: id of the writing node (dot part 1) |
 | 32 | 8 | oseq | v2: per-origin write number, contiguous from 1 (dot part 2) |
@@ -77,6 +77,7 @@ Rules:
 
 - Paths must be absolute, with no NUL, no `//`, no `.`/`..` segments, and no trailing slash except `/`.
 - `PUT` creates or updates an entry; `DELETE` kills the slot. Dead slots (and their key bytes) are compacted when the slot table or key arena is full, so create/remove churn does not exhaust capacity.
+- Directories, tags and edges keep one last-writer-wins head: the highest `(lamport, origin)` stamp among their v2 and v3 records, live or tombstone. A v3 directory rename's old-name tombstone competes by the same stamp order, and replay recreates a slot dropped by compaction before applying it.
 - `seq` must be greater than `index.last_seq`; duplicate or out-of-order records are rejected without changing state.
 - Keys with an invalid namespace or format are rejected.
 - Virtual directories come from the path prefixes of live nodes and from `d` keys. Listing returns direct children, merges duplicate names into a directory when needed, and sorts lexicographically.

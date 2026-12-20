@@ -771,6 +771,177 @@ static void local_compact(unsigned ni)
     stats_compactions++;
 }
 
+typedef struct {
+    bool present, live, has_v2_kill, has_generation;
+    bool visible, visible_dir, gen_ok;
+    uint64_t gen;
+    SfStamp v2_kill, generation;
+    uint32_t head_count;
+    struct {
+        SfStamp stamp;
+        uint64_t size, mtime;
+        uint32_t val_len;
+        uint8_t kind;
+        bool live;
+    } heads[16];
+} DirState;
+
+static DirState dir_state(const SfIndex *index, const char *path)
+{
+    DirState st;
+    memset(&st, 0, sizeof st);
+    st.visible = sf_index_exists(index, path, &st.visible_dir);
+    st.gen_ok = sf_index_generation(index, path, &st.gen);
+    size_t plen = strlen(path);
+    for (uint32_t i = 0; i < index->entry_count; i++) {
+        const SfIndexSlot *s = &index->slots[i];
+        if (s->key_len != plen + 1 || index->keys[s->key_off] != 'd' ||
+            memcmp(index->keys + s->key_off + 1, path, plen))
+            continue;
+        st.present = true;
+        st.live = s->live;
+        st.has_v2_kill = s->has_v2_kill;
+        st.has_generation = s->has_generation;
+        st.v2_kill.origin = s->v2_kill.origin;
+        st.v2_kill.oseq = s->v2_kill.oseq;
+        st.v2_kill.lamport = s->v2_kill.lamport;
+        st.generation.origin = s->generation.origin;
+        st.generation.oseq = s->generation.oseq;
+        st.generation.lamport = s->generation.lamport;
+        st.head_count = s->head_count;
+        assert(st.head_count <= 16);
+        for (uint32_t h = 0; h < st.head_count; h++) {
+            const SfHead *rh = &s->heads[h];
+            st.heads[h].stamp.origin = rh->stamp.origin;
+            st.heads[h].stamp.oseq = rh->stamp.oseq;
+            st.heads[h].stamp.lamport = rh->stamp.lamport;
+            st.heads[h].size = rh->size;
+            st.heads[h].mtime = rh->mtime;
+            st.heads[h].val_len = rh->val_len;
+            st.heads[h].kind = rh->kind;
+            st.heads[h].live = rh->live;
+        }
+        break;
+    }
+    return st;
+}
+
+static void expect_same_root_listing(const SfIndex *a, const SfIndex *b)
+{
+    SfIndexEntry ea[32], eb[32];
+    size_t na = 0, nb = 0;
+    bool oka = sf_index_list(a, "/", ea, 32, &na);
+    bool okb = sf_index_list(b, "/", eb, 32, &nb);
+    assert(oka == okb && na == nb);
+    for (size_t i = 0; i < na; i++)
+        assert(ea[i].type == eb[i].type && ea[i].name_len == eb[i].name_len &&
+               !memcmp(ea[i].name, eb[i].name, ea[i].name_len));
+}
+
+typedef struct {
+    SfWal wal;
+    SfIndex index;
+    char file[64];
+} RaceNode;
+
+static void race_open(RaceNode *n, const char *tag, unsigned id)
+{
+    snprintf(n->file, sizeof n->file, "/tmp/semfs-race-%s-%u-XXXXXX", tag, id);
+    int fd = mkstemp(n->file);
+    assert(fd >= 0 && close(fd) == 0 && unlink(n->file) == 0);
+    assert(sf_wal_open(&n->wal, n->file, true, true));
+    sf_index_init(&n->index);
+    assert(sf_index_load(&n->index, &n->wal));
+}
+
+static void race_close(RaceNode *n)
+{
+    assert(sf_wal_close(&n->wal));
+    sf_index_free(&n->index);
+    assert(unlink(n->file) == 0);
+}
+
+static void race_copy(RaceNode *from, RaceNode *to, uint64_t start,
+                      uint64_t end)
+{
+    static uint8_t bytes[SF_WAL_RECORD_MAX];
+    for (uint64_t seq = start; seq < end; seq++) {
+        size_t len = 0;
+        assert(sf_wal_read(&from->wal, seq, bytes, sizeof bytes, &len));
+        enum SfIndexRemote r =
+            sf_index_commit_remote(&to->index, &to->wal, bytes, len);
+        assert(r != SF_INDEX_REMOTE_REJECTED);
+    }
+}
+
+static void race_reopen(RaceNode *n)
+{
+    assert(sf_wal_close(&n->wal));
+    sf_index_free(&n->index);
+    assert(sf_wal_open(&n->wal, n->file, false, false));
+    sf_index_init(&n->index);
+    assert(sf_index_load(&n->index, &n->wal));
+}
+
+static void expect_same_dir_state(RaceNode *a, RaceNode *b, const char *path)
+{
+    DirState sa = dir_state(&a->index, path);
+    DirState sb = dir_state(&b->index, path);
+    assert(!memcmp(&sa, &sb, sizeof sa));
+    expect_same_root_listing(&a->index, &b->index);
+}
+
+static void directory_race_once(unsigned kind)
+{
+    RaceNode base, a, b, ab, ba;
+    race_open(&base, "base", kind);
+    race_open(&a, "a", kind);
+    race_open(&b, "b", kind);
+    race_open(&ab, "ab", kind);
+    race_open(&ba, "ba", kind);
+    assert(sf_index_create(&base.index, &base.wal, "/d", true, NULL));
+    uint64_t base_end = base.wal.next_seq;
+    race_copy(&base, &a, 1, base_end);
+    race_copy(&base, &b, 1, base_end);
+    race_copy(&base, &ab, 1, base_end);
+    race_copy(&base, &ba, 1, base_end);
+    uint64_t a_start = a.wal.next_seq, b_start = b.wal.next_seq;
+    if (kind == 0) {
+        assert(sf_index_remove(&a.index, &a.wal, "/d", NULL));
+        assert(sf_index_rename(&b.index, &b.wal, "/d", "/e", NULL, NULL));
+    } else if (kind == 1) {
+        assert(sf_index_create(&a.index, &a.wal, "/n", true, NULL));
+        assert(sf_index_rename(&b.index, &b.wal, "/d", "/n", NULL, NULL));
+    } else {
+        assert(sf_index_remove(&a.index, &a.wal, "/d", NULL));
+        assert(sf_index_create(&a.index, &a.wal, "/d", true, NULL));
+        assert(sf_index_rename(&b.index, &b.wal, "/d", "/e", NULL, NULL));
+    }
+    uint64_t a_end = a.wal.next_seq, b_end = b.wal.next_seq;
+    race_copy(&a, &ab, a_start, a_end);
+    race_copy(&b, &ab, b_start, b_end);
+    race_copy(&b, &ba, b_start, b_end);
+    race_copy(&a, &ba, a_start, a_end);
+    static const char *paths[] = {"/d", "/e", "/n"};
+    for (size_t i = 0; i < sizeof paths / sizeof *paths; i++)
+        expect_same_dir_state(&ab, &ba, paths[i]);
+    race_reopen(&ab);
+    race_reopen(&ba);
+    for (size_t i = 0; i < sizeof paths / sizeof *paths; i++)
+        expect_same_dir_state(&ab, &ba, paths[i]);
+    race_close(&base);
+    race_close(&a);
+    race_close(&b);
+    race_close(&ab);
+    race_close(&ba);
+}
+
+static void test_directory_races(void)
+{
+    for (unsigned kind = 0; kind < 3; kind++)
+        directory_race_once(kind);
+}
+
 static void init_prefix_staples(void)
 {
     // Each node starts with its fixed origin id (IDENT). Node origins are
@@ -851,6 +1022,7 @@ int main(int argc, char **argv)
 {
     unsigned seeds = argc > 1 ? (unsigned)strtoul(argv[1], NULL, 10) : 20;
     unsigned steps = argc > 2 ? (unsigned)strtoul(argv[2], NULL, 10) : 120;
+    test_directory_races();
     for (unsigned seed = 1; seed <= seeds; seed++)
         run_seed(seed, steps);
     printf("model tests passed: %u seeds x %u steps; sessions %u commits %u "

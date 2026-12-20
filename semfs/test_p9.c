@@ -636,6 +636,38 @@ static void test_stale_fids(void)
     assert(value_is("/y", "src"));
 }
 
+// Tremove of a file that has v2 history and a v3 write must delete it and
+// survive replay of the extended delete record.
+static void test_remove_v2_history(void)
+{
+    char tmp[] = "/tmp/semfs-p9-remove-XXXXXX";
+    int fd = mkstemp(tmp);
+    assert(fd >= 0 && close(fd) == 0 && unlink(tmp) == 0);
+    SfWal wal;
+    static SfIndex index;
+    SfP9Session saved = session;
+    assert(sf_wal_open(&wal, tmp, true, true));
+    uint64_t seq = 0;
+    assert(sf_wal_append(&wal, SF_WAL_PUT, "p/legacy", 8, "old", 3, &seq) &&
+           seq == 1);
+    assert(sf_index_load(&index, &wal));
+    assert(sf_p9_init(&session, &wal, &index));
+    send_version();
+    attach_fid(1);
+    const char *legacy_path[] = {"legacy"};
+    walk(1, 70, legacy_path, 1, 1, 500);
+    open_fid(70, 2, true);
+    write_fid(70, 0, "new", 3, true, 501);
+    remove_fid(70, true, 502);
+    bool is_dir = false;
+    assert(!sf_index_exists(&index, "/legacy", &is_dir));
+    assert(sf_wal_close(&wal) && sf_wal_open(&wal, tmp, false, false) &&
+           sf_index_load(&index, &wal));
+    assert(!sf_index_exists(&index, "/legacy", &is_dir));
+    assert(sf_wal_close(&wal) && unlink(tmp) == 0);
+    session = saved;
+}
+
 int main(void)
 {
     char tmp[] = "/tmp/semfs-p9-XXXXXX";
@@ -962,6 +994,7 @@ int main(void)
     test_request_edges();
     test_sequences();
     test_stale_fids();
+    test_remove_v2_history();
     assert(sf_wal_close(&wal));
     assert(unlink(tmp) == 0);
     puts("p9 tests passed");

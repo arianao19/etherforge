@@ -144,8 +144,9 @@ static bool head_parse(const uint8_t *h, Head *out)
         ((op == SF_WAL_PUT || op == SF_WAL_DELETE) && !key_len) ||
         ((meta || v3noop) && (key_len || value_len)) ||
         (op == SF_WAL_RETIRE && (version != 2 || key_len || value_len != 12)) ||
-        (op == SF_WAL_DELETE && (v3 ? (value_len != 0 && value_len != 20)
-                                    : value_len != 0)) ||
+        (op == SF_WAL_DELETE &&
+         (v3 ? (value_len != 0 && value_len != 20 && value_len != 40)
+             : value_len != 0)) ||
         !get64(h + 8))
         return false;
     out->op = op;

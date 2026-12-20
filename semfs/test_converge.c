@@ -21,7 +21,7 @@
 #include <unistd.h>
 #endif
 
-enum { NODES = 4, KEYS = 24 };
+enum { NODES = 4, KEYS = 24, DIRS = 8 };
 
 typedef struct {
     char path[64];
@@ -39,8 +39,8 @@ static Node nodes[NODES];
 static uint64_t cursor[NODES][NODES]; // next seq of j's WAL to deliver to i
 static Truth truth[KEYS];
 static uint64_t rng;
-static unsigned stats_writes, stats_deletes, stats_merged, stats_noops,
-    stats_restarts, stats_gc, stats_compactions;
+static unsigned stats_writes, stats_deletes, stats_dirs, stats_merged,
+    stats_noops, stats_restarts, stats_gc, stats_compactions;
 
 static uint64_t next_random(void)
 {
@@ -53,6 +53,86 @@ static uint64_t next_random(void)
 static void key_path(unsigned k, char *out)
 {
     snprintf(out, 16, "/k%u", k);
+}
+
+static void dir_path(unsigned k, char *out)
+{
+    snprintf(out, 16, "/d%u", k);
+}
+
+typedef struct {
+    bool present, live, has_v2_kill, has_generation;
+    bool visible, visible_dir, gen_ok;
+    uint64_t gen;
+    SfStamp v2_kill, generation;
+    uint32_t head_count;
+    struct {
+        SfStamp stamp;
+        uint64_t size, mtime;
+        uint32_t val_len;
+        uint8_t kind;
+        bool live;
+    } heads[16];
+} DirState;
+
+static DirState dir_state(const SfIndex *index, const char *path)
+{
+    DirState st;
+    memset(&st, 0, sizeof st);
+    st.visible = sf_index_exists(index, path, &st.visible_dir);
+    st.gen_ok = sf_index_generation(index, path, &st.gen);
+    size_t plen = strlen(path);
+    for (uint32_t i = 0; i < index->entry_count; i++) {
+        const SfIndexSlot *s = &index->slots[i];
+        if (s->key_len != plen + 1 || index->keys[s->key_off] != 'd' ||
+            memcmp(index->keys + s->key_off + 1, path, plen))
+            continue;
+        st.present = true;
+        st.live = s->live;
+        st.has_v2_kill = s->has_v2_kill;
+        st.has_generation = s->has_generation;
+        st.v2_kill.origin = s->v2_kill.origin;
+        st.v2_kill.oseq = s->v2_kill.oseq;
+        st.v2_kill.lamport = s->v2_kill.lamport;
+        st.generation.origin = s->generation.origin;
+        st.generation.oseq = s->generation.oseq;
+        st.generation.lamport = s->generation.lamport;
+        st.head_count = s->head_count;
+        assert(st.head_count <= 16);
+        for (uint32_t h = 0; h < st.head_count; h++) {
+            const SfHead *rh = &s->heads[h];
+            st.heads[h].stamp.origin = rh->stamp.origin;
+            st.heads[h].stamp.oseq = rh->stamp.oseq;
+            st.heads[h].stamp.lamport = rh->stamp.lamport;
+            st.heads[h].size = rh->size;
+            st.heads[h].mtime = rh->mtime;
+            st.heads[h].val_len = rh->val_len;
+            st.heads[h].kind = rh->kind;
+            st.heads[h].live = rh->live;
+        }
+        break;
+    }
+    return st;
+}
+
+static void capture_dirs(const SfIndex *index, DirState out[DIRS])
+{
+    for (unsigned k = 0; k < DIRS; k++) {
+        char path[16];
+        dir_path(k, path);
+        out[k] = dir_state(index, path);
+    }
+}
+
+static void check_dirs_converged(void)
+{
+    static DirState first[DIRS], other[DIRS];
+    capture_dirs(&nodes[0].index, first);
+    for (unsigned i = 1; i < NODES; i++) {
+        capture_dirs(&nodes[i].index, other);
+        for (unsigned k = 0; k < DIRS; k++)
+            assert(!memcmp(&first[k], &other[k], sizeof first[k]));
+    }
 }
 
 static void last_stamp(Node *n, SfStamp *stamp)
@@ -118,6 +198,33 @@ static void local_write(unsigned i, unsigned step)
     last_stamp(n, &stamp);
     observe(k, false, value, &stamp);
     stats_writes++;
+}
+
+static void local_dir_op(unsigned i)
+{
+    Node *n = &nodes[i];
+    unsigned k = (unsigned)(next_random() % DIRS);
+    char path[16];
+    dir_path(k, path);
+    bool is_dir = false;
+    bool exists = sf_index_exists(&n->index, path, &is_dir);
+    unsigned op = (unsigned)(next_random() % 3);
+    if (op == 0 && !exists) {
+        if (sf_index_create(&n->index, &n->wal, path, true, NULL))
+            stats_dirs++;
+    } else if (op == 1 && exists && is_dir) {
+        if (sf_index_remove(&n->index, &n->wal, path, NULL))
+            stats_dirs++;
+    } else if (op == 2 && exists && is_dir) {
+        unsigned k2 = (unsigned)(next_random() % DIRS);
+        char to[16];
+        dir_path(k2, to);
+        if (!strcmp(path, to))
+            return;
+        bool busy = false;
+        if (sf_index_rename(&n->index, &n->wal, path, to, &busy, NULL))
+            stats_dirs++;
+    }
 }
 
 static void local_delete(unsigned i)
@@ -220,8 +327,10 @@ static void restart(unsigned i)
 {
     static char before[KEYS][32], after[KEYS][32];
     bool had[KEYS], has[KEYS];
+    static DirState dirs_before[DIRS], dirs_after[DIRS];
     Node *n = &nodes[i];
     snapshot(n, before, had);
+    capture_dirs(&n->index, dirs_before);
     uint64_t lamport = n->index.lamport, candidate = n->index.gc_candidate;
     uint32_t self = n->index.self;
     // Half the restarts compact first: peers then read NOOPs for dropped data.
@@ -236,8 +345,11 @@ static void restart(unsigned i)
     open_node(i);
     n->index.gc_candidate = candidate;
     snapshot(n, after, has);
+    capture_dirs(&n->index, dirs_after);
     // Replay (including logged GC horizons) rebuilds exactly the live state.
     assert(!memcmp(had, has, sizeof had) && !memcmp(before, after, sizeof before));
+    for (unsigned k = 0; k < DIRS; k++)
+        assert(!memcmp(&dirs_before[k], &dirs_after[k], sizeof dirs_before[k]));
     assert(n->index.lamport == lamport && n->index.self == self);
     stats_restarts++;
 }
@@ -374,10 +486,12 @@ static void run_seed(uint64_t seed, unsigned steps)
     for (unsigned step = 0; step < steps; step++) {
         unsigned i = (unsigned)(next_random() % NODES);
         unsigned r = (unsigned)(next_random() % 100);
-        if (r < 30) {
+        if (r < 25) {
             local_write(i, step);
-        } else if (r < 45) {
+        } else if (r < 38) {
             local_delete(i);
+        } else if (r < 50) {
+            local_dir_op(i);
         } else if (r < 93) {
             unsigned j = (unsigned)(next_random() % NODES);
             if (j != i)
@@ -390,6 +504,7 @@ static void run_seed(uint64_t seed, unsigned steps)
     }
     quiesce();
     check_converged();
+    check_dirs_converged();
     for (unsigned i = 0; i < NODES; i++) {
         restart(i);
         assert(sf_wal_close(&nodes[i].wal) && unlink(nodes[i].path) == 0);
@@ -404,9 +519,10 @@ int main(int argc, char **argv)
     for (unsigned seed = 1; seed <= seeds; seed++)
         run_seed(seed, steps);
     printf("converge tests passed: %u seeds x %u steps, %u nodes; "
-           "writes %u deletes %u merged %u (noop %u) restarts %u gc %u "
-           "compactions %u\n",
-           seeds, steps, NODES, stats_writes, stats_deletes, stats_merged,
-           stats_noops, stats_restarts, stats_gc, stats_compactions);
+           "writes %u deletes %u dirs %u merged %u (noop %u) restarts %u "
+           "gc %u compactions %u\n",
+           seeds, steps, NODES, stats_writes, stats_deletes, stats_dirs,
+           stats_merged, stats_noops, stats_restarts, stats_gc,
+           stats_compactions);
     return 0;
 }

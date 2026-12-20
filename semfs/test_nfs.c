@@ -1662,6 +1662,40 @@ static void test_fuzz(const Fh *root, unsigned rounds)
     assert(sf_index_load(&index_store, &wal));
 }
 
+// REMOVE of a file with v2 history and a v3 write must delete it and replay.
+static void test_remove_v2_history(const Fh *root, const char *wal_path)
+{
+    char scratch[64];
+    snprintf(scratch, sizeof scratch, "/tmp/semfs-nfs-peer-XXXXXX");
+    int fd = mkstemp(scratch);
+    assert(fd >= 0 && close(fd) == 0 && unlink(scratch) == 0);
+    SfWal peer;
+    assert(sf_wal_open(&peer, scratch, true, true));
+    uint8_t key[SF_WAL_KEY_MAX];
+    size_t plen = strlen("/legacy");
+    key[0] = 'p';
+    memcpy(key + 1, "/legacy", plen);
+    SfStamp stamp = {78, 1, 1};
+    assert(sf_wal_append_stamped(&peer, &stamp, SF_WAL_PUT, key, plen + 1,
+                                 "old", 3, NULL));
+    static uint8_t record[SF_WAL_RECORD_MAX];
+    size_t rlen = 0;
+    assert(sf_wal_read(&peer, 1, record, sizeof record, &rlen));
+    assert(sf_index_commit_remote(&index_store, &wal, record, rlen) ==
+           SF_INDEX_REMOTE_APPLIED);
+    assert(sf_wal_close(&peer) && unlink(scratch) == 0);
+    Fh fh;
+    assert(lookup(root, "legacy", 6, &fh) == OK);
+    WriteResult w = write_at(&fh, 0, "new", 3, 2);
+    assert(w.status == OK && w.committed == 2);
+    assert(unlink_name(root, "legacy", false) == OK);
+    assert(lookup(root, "legacy", 6, NULL) == NOENT);
+    assert(sf_wal_close(&wal));
+    assert(sf_wal_open(&wal, wal_path, false, true));
+    assert(sf_index_load(&index_store, &wal));
+    assert(lookup(root, "legacy", 6, NULL) == NOENT);
+}
+
 // A change stamp past 2^32 (a peer's lamport clock can get there) keeps its
 // low 32 bits as the seconds of mtime/ctime; the guard of SETATTR must match.
 static void test_big_stamp(const Fh *root)
@@ -1722,6 +1756,7 @@ int main(int argc, char **argv)
     Fattr a;
     assert(getattr(&fh, &a) == OK && a.size == SF_INLINE_MAX + 1);
 
+    test_remove_v2_history(&root, tmp);
     test_commit(&root);
     test_fuzz(&root, rounds);
     test_big_stamp(&root);

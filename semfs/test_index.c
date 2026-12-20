@@ -475,6 +475,31 @@ static void test_legacy_kill_reclaim(void)
     sf_index_init(&index_state);
 }
 
+// A file with v2 history keeps a legacy kill after its first v3 write, so
+// removing it emits a 40-byte delete record that must validate and replay.
+static void test_delete_v2_history(void)
+{
+    char tmp[32];
+    fresh(tmp);
+    SfWal wal;
+    sf_index_init(&index_state);
+    assert(sf_wal_open(&wal, tmp, true, true) &&
+           sf_index_load(&index_state, &wal));
+    remote_v2(&wal, 101, 1, 1, "/upgraded", "old", 3);
+    assert(sf_index_write(&index_state, &wal, "/upgraded", 0, "new", 3, NULL));
+    assert(sf_index_remove(&index_state, &wal, "/upgraded", NULL));
+    bool is_dir = false;
+    assert(!sf_index_exists(&index_state, "/upgraded", &is_dir));
+    assert(sf_wal_close(&wal) && sf_wal_open(&wal, tmp, false, false) &&
+           sf_index_load(&index_state, &wal));
+    const uint8_t *value = NULL;
+    size_t value_len = 0;
+    assert(!sf_index_lookup(&index_state, "/upgraded", &value, &value_len));
+    assert(!sf_index_exists(&index_state, "/upgraded", &is_dir));
+    assert(sf_wal_close(&wal) && unlink(tmp) == 0);
+    sf_index_init(&index_state);
+}
+
 // Edits descended from a legacy v2 file keep only the current head across
 // reclaim, not the replacement chain; dead intermediate chunks are dropped.
 static void test_legacy_chain_reclaim(void)
@@ -2333,6 +2358,7 @@ int main(int argc, char **argv)
     test_conflicts();
     test_conflict_name_edges();
     test_legacy_kill_reclaim();
+    test_delete_v2_history();
     test_legacy_chain_reclaim();
     test_conflict_saturated_mtime();
     test_conflict_rename_oseq();
