@@ -1553,7 +1553,10 @@ static void proxy_run(uint16_t face_a, uint16_t face_b, uint16_t port_a,
 #else
     signal(SIGPIPE, SIG_IGN);
     signal(SIGTERM, proxy_signal);
-    alarm(120);
+    const char *limit = getenv("SEMFS_PROXY_SECONDS");
+    unsigned seconds = limit ? (unsigned)strtoul(limit, NULL, 10) : 120;
+    if (seconds)
+        alarm(seconds);
 #endif
     int udp[2] = {proxy_udp(face_b), proxy_udp(face_a)};
     uint16_t udp_to[2] = {port_b, port_a};
@@ -2625,8 +2628,7 @@ static void test_restore_backup(void)
 
 int main(int argc, char **argv)
 {
-#ifdef _WIN32
-    if (argc == 10 && !strcmp(argv[1], "--proxy")) { // started by test_faults
+    if (argc == 10 && !strcmp(argv[1], "--proxy")) { // soak and test_faults
         int plan[4];
         for (unsigned i = 0; i < 4; i++)
             plan[i] = atoi(argv[6 + i]);
@@ -2634,7 +2636,6 @@ int main(int argc, char **argv)
                   (uint16_t)atoi(argv[4]), (uint16_t)atoi(argv[5]), plan, 4,
                   STDOUT_FILENO);
     }
-#endif
     const char *chrono_path = argc > 1 ? argv[1] : "../chrono/chrono";
     char wal_a[] = "/tmp/semfsd-a-XXXXXX";
     char wal_b[] = "/tmp/semfsd-b-XXXXXX";

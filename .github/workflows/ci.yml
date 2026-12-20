@@ -25,6 +25,49 @@ jobs:
             sanitize) make test CC="cc -fsanitize=address,undefined -fno-sanitize-recover=all -g" ;;
           esac
 
+  fuzz:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: fuzz
+        run: make -C semfs fuzz-run FUZZ_TIME=60
+      - name: keep the crash
+        if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: semfs-fuzz-crash
+          path: semfs/fuzz/crash-*
+          if-no-files-found: ignore
+
+  linux32:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: gcc multilib
+        run: sudo apt-get update && sudo apt-get install -y gcc-multilib
+      - name: test
+        run: |
+          cd semfs
+          make test_index test_file test_model CC="gcc -m32" WERROR=-Werror
+          ./test_index
+          ./test_file
+          ./test_model
+
+  big-endian:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-qemu-action@v3
+      - name: test on s390x
+        run: |
+          docker run --rm --platform linux/s390x -v "$PWD":/src -w /src \
+            debian:trixie sh -c '
+              apt-get update &&
+              apt-get install -y --no-install-recommends make gcc libc6-dev &&
+              cd semfs &&
+              make test_index test_file test_model WERROR=-Werror &&
+              ./test_index && ./test_file && ./test_model'
+
   freebsd:
     runs-on: ubuntu-latest
     steps:

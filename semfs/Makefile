@@ -66,6 +66,15 @@ test_fuzz: test_fuzz.c auth.c sync.c p9.c index.c wal.c auth.h sync.h p9.h index
 test_gc: test_gc.c index.c wal.c index.h wal.h $(WB_DIR)/os_win.c $(WB_DIR)/os.h
 	$(CC) $(CFLAGS) -o $@ test_gc.c index.c wal.c $(WB_DIR)/os_win.c $(LDLIBS)
 
+# libFuzzer harnesses: corpus replay under any compiler, fuzz-run under clang.
+FUZZ = record commit replay
+FUZZ_CC ?= clang
+FUZZ_FLAGS ?= -g -O1 -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all
+FUZZ_TIME ?= 60
+FUZZ_SRCS_record = $(WB_DIR)/os_win.c
+FUZZ_SRCS_commit = wal.c $(WB_DIR)/os_win.c
+FUZZ_SRCS_replay = wal.c $(WB_DIR)/os_win.c
+
 bench: bench.c auth.c auth.h index.c wal.c index.h wal.h $(WB_DIR)/monotime.h $(WB_DIR)/os_win.c $(WB_DIR)/os.h
 	$(CC) $(CFLAGS) -o $@ bench.c auth.c index.c wal.c $(WB_DIR)/os_win.c $(LDLIBS)
 
@@ -98,8 +107,8 @@ semfs_fuse: semfs_fuse.c p9_client.c p9_client.h p9.h
 		echo "fuse3 development files not found (skip semfs_fuse)"; exit 1; \
 	fi
 
-.PHONY: test stress benchmark
-test: test_auth test_wal test_index test_gc test_converge test_model test_reclaim test_file test_p9 test_p9_server test_sync test_daemon test_nfs test_nfs_daemon test_p9_client test_fuzz chrono
+.PHONY: test stress benchmark fuzz fuzz-run fuzz-replay
+test: test_auth test_wal test_index test_gc test_converge test_model test_reclaim test_file test_p9 test_p9_server test_sync test_daemon test_nfs test_nfs_daemon test_p9_client test_fuzz fuzz-replay chrono
 	./test_auth
 	./test_wal
 	./test_index
@@ -125,8 +134,43 @@ benchmark: bench
 	./bench 4000 256
 	./bench 900 4096
 
+# Each harness as a plain program that replays its corpus: any compiler.
+fuzz-replay:
+	for h in $(FUZZ); do \
+		case $$h in \
+			record) srcs="$(FUZZ_SRCS_record)";; \
+			commit) srcs="$(FUZZ_SRCS_commit)";; \
+			replay) srcs="$(FUZZ_SRCS_replay)";; \
+		esac; \
+		$(CC) $(CFLAGS) -o fuzz/replay_$$h fuzz/standalone.c fuzz/fuzz_$$h.c \
+			$$srcs $(LDLIBS) && \
+		./fuzz/replay_$$h fuzz/corpus/$$h/* || exit 1; \
+	done
+
+fuzz:
+	for h in $(FUZZ); do \
+		case $$h in \
+			record) srcs="$(FUZZ_SRCS_record)";; \
+			commit) srcs="$(FUZZ_SRCS_commit)";; \
+			replay) srcs="$(FUZZ_SRCS_replay)";; \
+		esac; \
+		$(FUZZ_CC) $(FUZZ_FLAGS) $(STD) -Wall -Wextra $(WERROR) -pedantic \
+			-D_FILE_OFFSET_BITS=64 -I$(WB_DIR) -o fuzz/fuzz_$$h \
+			fuzz/fuzz_$$h.c $$srcs || exit 1; \
+	done
+
+fuzz-run: fuzz
+	for h in $(FUZZ); do \
+		rm -rf fuzz/work/$$h && mkdir -p fuzz/work/$$h && \
+		./fuzz/fuzz_$$h -max_total_time=$(FUZZ_TIME) -max_len=10000 \
+			-print_final_stats=1 -artifact_prefix=fuzz/crash-$$h- \
+			fuzz/work/$$h fuzz/corpus/$$h || exit 1; \
+	done
+
 .PHONY: clean
 clean:
 	rm -f test_auth test_wal test_index test_reclaim test_p9 test_p9_server test_sync test_daemon test_p9_client test_gc test_converge test_model test_file test_nfs test_nfs_daemon test_fuzz test_powerloss bench bench_large bench_mount semfsd semfs_fuse
-	rm -f *.exe
+	rm -f *.exe fuzz/*.exe fuzz/crash-*
+	for h in $(FUZZ); do rm -f fuzz/fuzz_$$h fuzz/replay_$$h; done
+	rm -rf fuzz/work
 	rm -rf *.dSYM
