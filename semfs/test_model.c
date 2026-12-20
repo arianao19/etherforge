@@ -279,6 +279,12 @@ static unsigned path_heads(const Node *n, const char *path, int *heads)
     return count;
 }
 
+static void format_digits(char *out, unsigned value)
+{
+    out[0] = (char)('0' + value / 10 % 10);
+    out[1] = (char)('0' + value % 10);
+}
+
 static void format_utc(uint64_t mtime, char out[16])
 {
     uint64_t days = mtime / 86400u;
@@ -297,10 +303,23 @@ static void format_utc(uint64_t mtime, char out[16])
     unsigned day = doy - (153 * mp + 2) / 5 + 1;
     unsigned month = mp < 10 ? mp + 3 : mp - 9;
     year += month <= 2;
+    if (year > 9999) {
+        memcpy(out, "99991231-235959", 16);
+        return;
+    }
     unsigned hour = (unsigned)(sod / 3600), min = (unsigned)(sod / 60 % 60),
              sec = (unsigned)(sod % 60);
-    snprintf(out, 16, "%04u%02u%02u-%02u%02u%02u", year, month, day, hour,
-             min, sec);
+    out[0] = (char)('0' + year / 1000 % 10);
+    out[1] = (char)('0' + year / 100 % 10);
+    out[2] = (char)('0' + year / 10 % 10);
+    out[3] = (char)('0' + year % 10);
+    format_digits(out + 4, month);
+    format_digits(out + 6, day);
+    out[8] = '-';
+    format_digits(out + 9, hour);
+    format_digits(out + 11, min);
+    format_digits(out + 13, sec);
+    out[15] = 0;
 }
 
 static bool conflict_name(const Node *n, const char *path, const int *heads,

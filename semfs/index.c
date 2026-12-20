@@ -657,7 +657,7 @@ static int version_read_slice(SfIndex *index, const SfIndexSlot *slot,
             if (n > len)
                 n = len;
             if (n)
-                memcpy(buf, content + offset, n);
+                memmove(buf, content + offset, n);
         }
         if (got)
             *got = n;
@@ -961,8 +961,11 @@ static bool dot_reserve(SfIndex *index, int oi, uint64_t oseq)
     if (cap == index->dot_cap[oi])
         return true;
     uint64_t delta = (uint64_t)(cap - index->dot_cap[oi]) * sizeof(uint64_t);
-    if ((uint64_t)cap > SIZE_MAX / sizeof(uint64_t) ||
-        index->mem_used + delta > index->mem_cap)
+#if SIZE_MAX <= UINT32_MAX
+    if ((uint64_t)cap > SIZE_MAX / sizeof(uint64_t))
+        return false;
+#endif
+    if (index->mem_used + delta > index->mem_cap)
         return false;
     uint64_t *grown = index_alloc(index, (size_t)cap * sizeof *grown);
     if (!grown)
@@ -989,8 +992,11 @@ static bool heads_reserve(SfIndex *index, SfIndexSlot *slot, uint32_t need)
         cap = cap ? cap * 2 : 2;
     }
     uint64_t delta = (uint64_t)(cap - slot->head_cap) * sizeof(SfHead);
-    if ((uint64_t)cap > SIZE_MAX / sizeof(SfHead) ||
-        index->mem_used + delta > index->mem_cap)
+#if SIZE_MAX <= UINT32_MAX
+    if ((uint64_t)cap > SIZE_MAX / sizeof(SfHead))
+        return false;
+#endif
+    if (index->mem_used + delta > index->mem_cap)
         return false;
     SfHead *grown = index_alloc(index, (size_t)cap * sizeof *grown);
     if (!grown)
@@ -1021,9 +1027,12 @@ static bool index_reserve(SfIndex *index, uint32_t need_slots,
     if (!slots_grow && key_cap == index->key_cap)
         return true;
     uint64_t other = index_other_mem(index);
+#if SIZE_MAX <= UINT32_MAX
     if ((uint64_t)slot_cap > SIZE_MAX / sizeof(SfIndexSlot) ||
-        (uint64_t)hash_cap > SIZE_MAX / sizeof(uint32_t) ||
-        index_mem_for(slot_cap, hash_cap, key_cap) + other > index->mem_cap)
+        (uint64_t)hash_cap > SIZE_MAX / sizeof(uint32_t))
+        return false;
+#endif
+    if (index_mem_for(slot_cap, hash_cap, key_cap) + other > index->mem_cap)
         return false;
     SfIndexSlot *new_slots = NULL;
     uint32_t *new_hash = NULL;
@@ -1040,8 +1049,9 @@ static bool index_reserve(SfIndex *index, uint32_t need_slots,
             goto fail;
     }
     if (slots_grow) {
-        memcpy(new_slots, index->slots,
-               (size_t)index->entry_count * sizeof *new_slots);
+        if (index->entry_count)
+            memcpy(new_slots, index->slots,
+                   (size_t)index->entry_count * sizeof *new_slots);
         memset(new_hash, 0, (size_t)hash_cap * sizeof *new_hash);
         free(index->slots);
         free(index->hash);
@@ -1058,7 +1068,8 @@ static bool index_reserve(SfIndex *index, uint32_t need_slots,
         }
     }
     if (new_keys) {
-        memcpy(new_keys, index->keys, index->key_used);
+        if (index->key_used)
+            memcpy(new_keys, index->keys, index->key_used);
         free(index->keys);
         index->keys = new_keys;
         index->key_cap = key_cap;
@@ -2245,6 +2256,12 @@ uint64_t sf_index_now_ms(void)
     return wb_monotonic_ns() / 1000000u;
 }
 
+static void format_digits(char *out, unsigned value)
+{
+    out[0] = (char)('0' + value / 10 % 10);
+    out[1] = (char)('0' + value % 10);
+}
+
 static void format_utc(uint64_t mtime, char out[16])
 {
     uint64_t days = mtime / 86400u;
@@ -2263,10 +2280,23 @@ static void format_utc(uint64_t mtime, char out[16])
     unsigned day = doy - (153 * mp + 2) / 5 + 1;
     unsigned month = mp < 10 ? mp + 3 : mp - 9;
     year += month <= 2;
+    if (year > 9999) {
+        memcpy(out, "99991231-235959", 16);
+        return;
+    }
     unsigned hour = (unsigned)(sod / 3600), min = (unsigned)(sod / 60 % 60),
              sec = (unsigned)(sod % 60);
-    snprintf(out, 16, "%04u%02u%02u-%02u%02u%02u", year, month, day, hour,
-             min, sec);
+    out[0] = (char)('0' + year / 1000 % 10);
+    out[1] = (char)('0' + year / 100 % 10);
+    out[2] = (char)('0' + year / 10 % 10);
+    out[3] = (char)('0' + year % 10);
+    format_digits(out + 4, month);
+    format_digits(out + 6, day);
+    out[8] = '-';
+    format_digits(out + 9, hour);
+    format_digits(out + 11, min);
+    format_digits(out + 13, sec);
+    out[15] = 0;
 }
 
 static bool slot_conflict_oseq(const SfIndexSlot *slot)
@@ -3065,8 +3095,10 @@ static void session_invalidate_appended(SfSession *s, uint8_t level,
 
 static bool session_dirty_rehash(SfIndex *index, SfSession *s, uint32_t cap)
 {
+#if SIZE_MAX <= UINT32_MAX
     if ((uint64_t)cap > SIZE_MAX / sizeof(uint32_t))
         return false;
+#endif
     uint64_t old_bytes = (uint64_t)s->hash_cap * sizeof(uint32_t);
     uint64_t new_bytes = (uint64_t)cap * sizeof(uint32_t);
     if (!index_charge(index, new_bytes - old_bytes))
@@ -3094,8 +3126,10 @@ static SfDirtyPage *session_dirty_create(SfIndex *index, SfSession *s,
 {
     if (s->page_count == s->page_cap) {
         uint32_t cap = s->page_cap ? s->page_cap * 2 : 8;
+#if SIZE_MAX <= UINT32_MAX
         if ((uint64_t)cap > SIZE_MAX / sizeof(SfDirtyPage *))
             return NULL;
+#endif
         uint64_t old_bytes = (uint64_t)s->page_cap * sizeof(SfDirtyPage *);
         uint64_t new_bytes = (uint64_t)cap * sizeof(SfDirtyPage *);
         if (!index_charge(index, new_bytes - old_bytes))
@@ -3303,7 +3337,7 @@ static int session_read_slice(SfIndex *index, SfSession *s, uint64_t offset,
     size_t want = len < remaining ? len : (size_t)remaining;
     uint8_t *out = buf;
     if (!s->large) {
-        memcpy(out, s->buf + offset, want);
+        memmove(out, s->buf + offset, want);
         if (got)
             *got = want;
         return SF_INDEX_READ_OK;
