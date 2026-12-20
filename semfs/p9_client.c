@@ -597,19 +597,21 @@ int sf_p9c_write_handle(SfP9Client *c, uint32_t handle, uint64_t offset,
         if (!put32(c, &pos, fid) || !put64(c, &pos, offset + done) ||
             !put32(c, &pos, (uint32_t)chunk) ||
             !put(c, &pos, (const uint8_t *)buf + done, chunk))
-            return broken(c);
+            return done ? (int)done : broken(c);
         Body b;
         int rc = rpc(c, pos, SF_P9_RWRITE, &b);
         if (rc)
-            return rc;
+            return done ? (int)done : rc;
         uint32_t n = get32(&b);
-        if (!body_done(&b) || n > chunk)
-            return broken(c);
+        if (!body_done(&b) || n > chunk) {
+            int failed = broken(c);
+            return done ? (int)done : failed;
+        }
         if (!n)
-            return -EIO;
+            return done ? (int)done : -EIO;
         done += n;
     }
-    return 0;
+    return (int)done;
 }
 
 static int send_wstat_fid(SfP9Client *c, uint32_t fid, const char *name,
@@ -1047,7 +1049,8 @@ int sf_p9c_write(SfP9Client *c, const char *path, uint64_t offset,
     if (rc)
         return rc;
     // Each piece is walk, open, write and clunk in one round trip; a short
-    // Rwrite (legal) sends the rest as another.
+    // Rwrite (legal) sends the rest as another. A failure after a piece was
+    // staged returns that count, as write(2) does.
     size_t done = 0;
     do {
         size_t chunk = len - done < c->msize - 23 ? len - done
@@ -1057,7 +1060,7 @@ int sf_p9c_write(SfP9Client *c, const char *path, uint64_t offset,
             (chunk && (rc = send_write(c, offset + done,
                                        (const uint8_t *)buf + done, chunk))) ||
             (rc = send_clunk(c)) || (rc = walk_end(c, &w, chunk ? 3 : 2)))
-            return rc;
+            return done ? (int)done : rc;
         rc = open_end(c);
         uint32_t n = 0;
         if (chunk) {
@@ -1065,8 +1068,10 @@ int sf_p9c_write(SfP9Client *c, const char *path, uint64_t offset,
             int wrc = reply(c, SF_P9_RWRITE, &b);
             if (!wrc) {
                 n = get32(&b);
-                if (!body_done(&b) || n > chunk)
-                    return broken(c);
+                if (!body_done(&b) || n > chunk) {
+                    int failed = broken(c);
+                    return done ? (int)done : failed;
+                }
                 if (!n) // no progress: report it instead of looping
                     wrc = -EIO;
             }
@@ -1075,10 +1080,10 @@ int sf_p9c_write(SfP9Client *c, const char *path, uint64_t offset,
         if (w.is_dir)
             rc = -EISDIR; // semfsd refused the open: nothing was written
         if ((rc = clunk_end(c, rc)))
-            return rc;
+            return done ? (int)done : rc;
         done += n;
     } while (done < len);
-    return 0;
+    return (int)done;
 }
 
 static int send_wstat(SfP9Client *c, const char *name, size_t name_len,

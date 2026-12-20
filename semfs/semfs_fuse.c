@@ -158,12 +158,11 @@ static int semfs_write(const char *path, const char *buf, size_t size,
     if ((uint64_t)offset > SF_FILE_MAX ||
         size > SF_FILE_MAX - (uint64_t)offset)
         return -EFBIG;
-    int rc = fi && fi->fh
-                 ? sf_p9c_write_handle(&client, (uint32_t)fi->fh,
-                                       (uint64_t)offset, buf, size)
-                 : sf_p9c_write(&client, fuse_path(path), (uint64_t)offset,
-                                buf, size);
-    return rc ? rc : (int)size;
+    return fi && fi->fh
+               ? sf_p9c_write_handle(&client, (uint32_t)fi->fh,
+                                     (uint64_t)offset, buf, size)
+               : sf_p9c_write(&client, fuse_path(path), (uint64_t)offset,
+                              buf, size);
 }
 
 static int semfs_truncate(const char *path, off_t size,

@@ -141,6 +141,12 @@ static void check(const char *what, int rc)
         die(what, -rc);
 }
 
+static void check_write(const char *what, int rc, size_t len)
+{
+    if (rc != (int)len)
+        die(what, rc < 0 ? -rc : EIO);
+}
+
 static int count_one(void *arg, const char *name, bool is_dir, uint64_t size)
 {
     (void)name;
@@ -169,8 +175,10 @@ static void bench_p9(void)
     for (int r = 0; r < ROUNDS; r++) {
         check("truncate", sf_p9c_truncate(&client, "/bench9p/big", 0));
         for (size_t off = 0; off < BIG; off += CHUNK)
-            check("write", sf_p9c_write(&client, "/bench9p/big", off,
-                                        block + off, CHUNK));
+            check_write("write",
+                        sf_p9c_write(&client, "/bench9p/big", off,
+                                     block + off, CHUNK),
+                        CHUNK);
     }
     lap("write 16 x 64 KiB, 4 KiB writes");
     start();
@@ -188,7 +196,8 @@ static void bench_p9(void)
     for (int i = 0; i < FILES; i++) {
         snprintf(path, sizeof path, "/bench9p/f%04d", i);
         check("create", sf_p9c_create(&client, path, false));
-        check("write", sf_p9c_write(&client, path, 0, block, CHUNK));
+        check_write("write", sf_p9c_write(&client, path, 0, block, CHUNK),
+                    CHUNK);
     }
     lap("create+write 1000 x 4 KiB");
     start();

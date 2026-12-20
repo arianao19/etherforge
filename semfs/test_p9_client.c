@@ -49,7 +49,8 @@ enum {
     M_FLIP, // flip one bit of the reply
     M_STAT_TRAILING, // Rstat entry one byte longer, every size agrees
     M_QID_TYPE, // Rattach root qid of type 0x01, not a directory
-    M_TRICKLE // the reply one byte per 100 ms
+    M_TRICKLE, // the reply one byte per 100 ms
+    M_WRITE_ERROR // Rerror without applying the Twrite
 };
 
 typedef struct {
@@ -250,6 +251,20 @@ static void serve(int fd, const Script *s)
             wr32(request + 19, half);
             wr32(request, size - (count - half));
         }
+        if (hit && s->mode == M_WRITE_ERROR) {
+            const char *text = "write failed";
+            size_t text_len = strlen(text);
+            response[4] = SF_P9_RERROR;
+            response[5] = request[5];
+            response[6] = request[6];
+            response[7] = (uint8_t)text_len;
+            response[8] = (uint8_t)(text_len >> 8);
+            memcpy(response + 9, text, text_len);
+            wr32(response, (uint32_t)(9 + text_len));
+            if (!io_all(fd, response, 9 + text_len, true))
+                _exit(0);
+            continue;
+        }
         size_t len = 0;
         if (!sf_p9_handle(&child_session, request, size, response,
                           sizeof response, &len))
@@ -366,7 +381,8 @@ static void put_file(const char *path, const char *text)
     int rc = sf_p9c_create(&client, path, false);
     assert(rc == 0 || rc == -EEXIST);
     assert(sf_p9c_open(&client, path, O_WRONLY | O_TRUNC) == 0);
-    assert(sf_p9c_write(&client, path, 0, text, strlen(text)) == 0);
+    assert(sf_p9c_write(&client, path, 0, text, strlen(text)) ==
+           (int)strlen(text));
 }
 
 static bool file_is(const char *path, const void *want, size_t len)
@@ -425,10 +441,10 @@ static void test_operations(uint32_t msize)
            !is_dir && size == 0);
 
     // write is pwrite: overwrite in place, extend, zero-fill a hole
-    assert(sf_p9c_write(&client, "/d/f", 0, "hello", 5) == 0);
-    assert(sf_p9c_write(&client, "/d/f", 1, "X", 1) == 0);
+    assert(sf_p9c_write(&client, "/d/f", 0, "hello", 5) == 5);
+    assert(sf_p9c_write(&client, "/d/f", 1, "X", 1) == 1);
     assert(file_is("/d/f", "hXllo", 5));
-    assert(sf_p9c_write(&client, "/d/f", 7, "Z", 1) == 0);
+    assert(sf_p9c_write(&client, "/d/f", 7, "Z", 1) == 1);
     assert(file_is("/d/f", "hXllo\0\0Z", 8));
     assert(sf_p9c_write(&client, "/d", 0, "x", 1) == -EISDIR);
     assert(sf_p9c_write(&client, "/none", 0, "x", 1) == -ENOENT);
@@ -467,7 +483,8 @@ static void test_operations(uint32_t msize)
     static uint8_t big[SF_INLINE_MAX];
     for (size_t i = 0; i < sizeof big; i++)
         big[i] = (uint8_t)(i * 31 + i / 251);
-    assert(sf_p9c_write(&client, "/d/f", 0, big, sizeof big) == 0);
+    assert(sf_p9c_write(&client, "/d/f", 0, big, sizeof big) ==
+           (int)sizeof big);
     assert(file_is("/d/f", big, sizeof big));
     static uint8_t back[SF_INLINE_MAX];
     assert(sf_p9c_read(&client, "/d/f", 1000, back, sizeof back, &got) == 0 &&
@@ -572,7 +589,7 @@ static void expect_broken(Script s, int (*op)(void))
 {
     pid_t pid = start(s, 2000, NULL);
     assert(sf_p9c_create(&client, "/f", false) == 0);
-    assert(sf_p9c_write(&client, "/f", 0, "data", 4) == 0);
+    assert(sf_p9c_write(&client, "/f", 0, "data", 4) == 4);
     assert(sf_p9c_create(&client, "/dir", true) == 0);
     assert(sf_p9c_create(&client, "/dir/x", false) == 0);
     int rc = op();
@@ -753,7 +770,7 @@ static void test_short_write(void)
 
     pid_t pid = start(at(SF_P9_TWRITE, 0, M_HALF_WRITE), 2000, NULL);
     assert(sf_p9c_create(&client, "/f", false) == 0);
-    assert(sf_p9c_write(&client, "/f", 0, "abcdefgh", 8) == 0);
+    assert(sf_p9c_write(&client, "/f", 0, "abcdefgh", 8) == 8);
     assert(file_is("/f", "abcdefgh", 8));
     stop(pid);
 }
@@ -865,6 +882,32 @@ static void test_full_backlog(void)
 #endif
 }
 
+// A write whose later fragment fails reports the bytes already staged.
+static void test_partial_write(void)
+{
+    size_t max = SF_P9_MAX_MSG - 23;
+    size_t len = max + 100;
+    static uint8_t data[SF_P9_MAX_MSG + 100];
+    for (size_t i = 0; i < sizeof data; i++)
+        data[i] = (uint8_t)(i % 251);
+
+    pid_t pid = start(at(SF_P9_TWRITE, 1, M_WRITE_ERROR), 2000, NULL);
+    assert(sf_p9c_create(&client, "/f", false) == 0);
+    uint32_t handle = 0;
+    assert(sf_p9c_open_handle(&client, "/f", O_RDWR, &handle) == 0);
+    assert(sf_p9c_write_handle(&client, handle, 0, data, len) == (int)max);
+    assert(sf_p9c_sync_handle(&client, handle) == 0);
+    assert(file_is("/f", data, max));
+    assert(sf_p9c_clunk_handle(&client, handle) == 0);
+    stop(pid);
+
+    pid = start(at(SF_P9_TWRITE, 1, M_WRITE_ERROR), 2000, NULL);
+    assert(sf_p9c_create(&client, "/p", false) == 0);
+    assert(sf_p9c_write(&client, "/p", 0, data, len) == (int)max);
+    assert(file_is("/p", data, max));
+    stop(pid);
+}
+
 // The real daemon: one writer, survives client loss, client reconnects.
 static void test_semfsd(void)
 {
@@ -897,8 +940,8 @@ static void test_semfsd(void)
     assert(sf_p9c_create(&client, "/notes/h", false) == 0);
     uint32_t handle = 0;
     assert(sf_p9c_open_handle(&client, "/notes/h", O_RDWR, &handle) == 0);
-    assert(sf_p9c_write_handle(&client, handle, 0, "abc", 3) == 0);
-    assert(sf_p9c_write_handle(&client, handle, 3, "def", 3) == 0);
+    assert(sf_p9c_write_handle(&client, handle, 0, "abc", 3) == 3);
+    assert(sf_p9c_write_handle(&client, handle, 3, "def", 3) == 3);
     uint8_t hbuf[16];
     size_t hgot = 0;
     assert(sf_p9c_read_handle(&client, handle, 0, hbuf, sizeof hbuf,
@@ -910,6 +953,25 @@ static void test_semfsd(void)
     assert(sf_p9c_clunk_handle(&client, handle) == 0);
     assert(sf_p9c_clunk_handle(&client, handle) == -EBADF);
     assert(file_is("/notes/h", "abcd", 4));
+    // A rename retargets a held handle on the source; a handle on the
+    // displaced target is invalidated and cannot overwrite the new file.
+    put_file("/notes/src", "AA");
+    uint32_t moved = 0;
+    assert(sf_p9c_open_handle(&client, "/notes/src", O_RDWR, &moved) == 0);
+    assert(sf_p9c_rename(&client, "/notes/src", "/notes/dst", false) == 0);
+    put_file("/notes/src", "NEW");
+    assert(sf_p9c_write_handle(&client, moved, 0, "ZZ", 2) == 2);
+    assert(sf_p9c_clunk_handle(&client, moved) == 0);
+    assert(file_is("/notes/dst", "ZZ", 2));
+    assert(file_is("/notes/src", "NEW", 3));
+    put_file("/notes/tgt", "TT");
+    uint32_t displaced = 0;
+    assert(sf_p9c_open_handle(&client, "/notes/tgt", O_RDWR, &displaced) == 0);
+    put_file("/notes/src2", "SS");
+    assert(sf_p9c_rename(&client, "/notes/src2", "/notes/tgt", false) == 0);
+    assert(sf_p9c_write_handle(&client, displaced, 0, "XX", 2) < 0);
+    assert(file_is("/notes/tgt", "SS", 2));
+    assert(sf_p9c_clunk_handle(&client, displaced) == 0);
     // All 30 held fids can be open at once; one more is refused.
     uint32_t many[32];
     for (unsigned i = 0; i < 30; i++) {
@@ -967,6 +1029,7 @@ int main(int argc, char **argv)
     test_peer_close();
     test_full_backlog();
     test_fuzz(132); // every type, at several positions and both msizes
+    test_partial_write();
     test_semfsd();
     puts("p9 client tests passed");
     return 0;

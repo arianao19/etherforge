@@ -439,6 +439,88 @@ static void test_request_edges(void)
             clunk(fid, 87);
 }
 
+// Twstat/Topen, walk and rename edge cases on held fids.
+static void test_sequences(void)
+{
+    bool is_dir = false;
+    const uint8_t *value = NULL;
+    size_t vlen = 0;
+
+    // A truncate staged through Twstat survives an ordinary Topen so the
+    // successful Tclunk commits it.
+    assert(sf_index_write(session.index, session.wal, "/seqtrunc", 0,
+                          "hello", 5, NULL));
+    const char *trunc_path[] = {"seqtrunc"};
+    walk(1, 50, trunc_path, 1, 1, 300);
+    wstat_fid(50, "", 2, true, 301);
+    assert(sf_index_lookup(session.index, "/seqtrunc", &value, &vlen) &&
+           vlen == 2 && !memcmp(value, "he", 2));
+    open_fid(50, 0, true);
+    clunk(50, 302);
+    assert(!sf_index_session_dirty(session.index, "/seqtrunc"));
+    assert(sf_index_lookup(session.index, "/seqtrunc", &value, &vlen) &&
+           vlen == 2 && !memcmp(value, "he", 2));
+
+    // Walking an open fid is refused, both in place and onto a new fid.
+    assert(sf_index_write(session.index, session.wal, "/seqwalk1", 0,
+                          "one", 3, NULL));
+    assert(sf_index_write(session.index, session.wal, "/seqwalk2", 0,
+                          "two", 3, NULL));
+    const char *walk1[] = {"seqwalk1"}, *walk2[] = {"seqwalk2"};
+    walk(1, 51, walk1, 1, 1, 303);
+    open_fid(51, 1, true);
+    write_fid(51, 0, "X", 1, true, 304);
+    walk(51, 51, walk2, 1, 0, 305);
+    walk(51, 52, walk2, 1, 0, 306);
+    clunk(51, 307);
+    assert(value_is("/seqwalk1", "Xne"));
+    assert(value_is("/seqwalk2", "two"));
+
+    // Rename retargets other fids on the source and invalidates fids on the
+    // displaced target.
+    assert(sf_index_write(session.index, session.wal, "/seqsrc", 0, "old",
+                          3, NULL));
+    const char *src_path[] = {"seqsrc"};
+    walk(1, 53, src_path, 1, 1, 310);
+    open_fid(53, 1, true);
+    walk(1, 54, src_path, 1, 1, 311);
+    wstat_fid(54, "/seqdst", UINT64_MAX, true, 312);
+    assert(sf_index_write(session.index, session.wal, "/seqsrc", 0, "NEW",
+                          3, NULL));
+    write_fid(53, 0, "ZZ", 2, true, 313);
+    clunk(53, 314);
+    clunk(54, 315);
+    assert(value_is("/seqdst", "ZZd"));
+    assert(value_is("/seqsrc", "NEW"));
+
+    assert(sf_index_write(session.index, session.wal, "/seqtgt", 0, "TGT",
+                          3, NULL));
+    assert(sf_index_write(session.index, session.wal, "/seqs2", 0, "S2",
+                          2, NULL));
+    const char *tgt_path[] = {"seqtgt"}, *s2_path[] = {"seqs2"};
+    walk(1, 55, tgt_path, 1, 1, 320);
+    open_fid(55, 1, true);
+    walk(1, 56, s2_path, 1, 1, 321);
+    wstat_fid(56, "/seqtgt", UINT64_MAX, true, 322);
+    write_fid(55, 0, "XX", 2, false, 323);
+    assert(value_is("/seqtgt", "S2"));
+    clunk(55, 324);
+    clunk(56, 325);
+
+    // A zero-length write past EOF returns success and leaves the size as is.
+    assert(sf_index_write(session.index, session.wal, "/seqzero", 0, "abc",
+                          3, NULL));
+    const char *zero_path[] = {"seqzero"};
+    walk(1, 57, zero_path, 1, 1, 330);
+    open_fid(57, 1, true);
+    write_fid(57, 1000000, "", 0, true, 331);
+    stat_fid(57, "seqzero", false, 3, 0644u, 332);
+    assert(value_is("/seqzero", "abc"));
+    clunk(57, 333);
+
+    assert(!sf_index_exists(session.index, "/seqmissing", &is_dir));
+}
+
 int main(void)
 {
     char tmp[] = "/tmp/semfs-p9-XXXXXX";
@@ -763,6 +845,7 @@ int main(void)
     assert(len == 1 && data[0] == 'z');
     clunk(23, 273);
     test_request_edges();
+    test_sequences();
     assert(sf_wal_close(&wal));
     assert(unlink(tmp) == 0);
     puts("p9 tests passed");

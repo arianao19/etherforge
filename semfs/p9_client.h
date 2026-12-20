@@ -11,7 +11,8 @@
 // (walk, the operation, clunk) together and then reads the replies in order,
 // so most calls take one round trip. Calls take absolute paths, walk from
 // the root fid and clunk their fid before returning, so no fid outlives a
-// call and a reconnect re-walks nothing. Calls return 0 or a negative errno. A broken or malformed
+// call and a reconnect re-walks nothing. Calls return 0 or a negative errno,
+// except writes which return the bytes staged. A broken or malformed
 // exchange drops the connection and fails the call with -EIO; the next call
 // reconnects once (when a socket path is set) or fails with -ENOTCONN. A
 // failed call is never retried: it may have been applied.
@@ -46,7 +47,8 @@ int sf_p9c_readdir(SfP9Client *c, const char *path, SfP9Fill fill,
 int sf_p9c_open(SfP9Client *c, const char *path, int flags);
 int sf_p9c_read(SfP9Client *c, const char *path, uint64_t offset, void *buf,
                 size_t len, size_t *got);
-// pwrite semantics; 0 only after every Rwrite and the Rclunk arrived.
+// pwrite semantics; returns the bytes staged (len on success) or a negative
+// errno. A failure after some fragments returns their staged count.
 int sf_p9c_write(SfP9Client *c, const char *path, uint64_t offset,
                  const void *buf, size_t len);
 int sf_p9c_truncate(SfP9Client *c, const char *path, uint64_t size);
@@ -66,6 +68,7 @@ int sf_p9c_open_handle(SfP9Client *c, const char *path, int flags,
                        uint32_t *handle);
 int sf_p9c_read_handle(SfP9Client *c, uint32_t handle, uint64_t offset,
                        void *buf, size_t len, size_t *got);
+// Same return convention as sf_p9c_write.
 int sf_p9c_write_handle(SfP9Client *c, uint32_t handle, uint64_t offset,
                         const void *buf, size_t len);
 int sf_p9c_truncate_handle(SfP9Client *c, uint32_t handle, uint64_t size);

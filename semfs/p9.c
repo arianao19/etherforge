@@ -397,7 +397,8 @@ static bool handle_walk(SfP9Session *session, Reader *r, uint8_t *out,
     if (count > 16) // MAXWELEM, walk(5)
         return reply_error(out, cap, tag, "too many names", out_len);
     SfP9Fid *base = fid_find(session, fid);
-    if (!base || (newfid != fid && fid_find(session, newfid)))
+    if (!base || base->open || !base->path_len ||
+        (newfid != fid && fid_find(session, newfid)))
         return reply_error(out, cap, tag, "bad fid", out_len);
     char path[SF_P9_PATH_MAX];
     size_t path_len = base->path_len;
@@ -467,7 +468,8 @@ static bool handle_open(SfP9Session *session, Reader *r, uint8_t *out,
     entry->open = true;
     entry->is_dir = is_dir;
     entry->mode = access;
-    entry->dirty = trunc;
+    if (trunc)
+        entry->dirty = true;
     size_t pos = 0;
     SfP9Qid qid = qid_make(entry->path, entry->path_len, is_dir);
     if (!reply_start(out, cap, SF_P9_ROPEN, tag, &pos) ||
@@ -616,11 +618,13 @@ static bool handle_write(SfP9Session *session, Reader *r, uint8_t *out,
     if (entry->path_len + 1 > SF_WAL_KEY_MAX ||
         offset > SF_FILE_MAX || count > SF_FILE_MAX - offset)
         return reply_error(out, cap, tag, "too large", out_len);
-    if (!sf_index_stage_write(session->index, session->wal, entry->path,
-                              offset, data, count))
-        return reply_error(out, cap, tag, "write failed", out_len);
-    entry->is_dir = false;
-    entry->dirty = true;
+    if (count) {
+        if (!sf_index_stage_write(session->index, session->wal, entry->path,
+                                  offset, data, count))
+            return reply_error(out, cap, tag, "write failed", out_len);
+        entry->is_dir = false;
+        entry->dirty = true;
+    }
     size_t pos = 0;
     if (!reply_start(out, cap, SF_P9_RWRITE, tag, &pos) ||
         !put32(out, cap, &pos, count))
@@ -777,6 +781,36 @@ static const char *rename_target(SfP9Session *session, const SfP9Fid *entry,
     return NULL;
 }
 
+// Keeps a clunkable fid slot with no path after its file was replaced.
+static void invalidate_fid(SfP9Fid *entry)
+{
+    uint32_t fid = entry->fid;
+    memset(entry, 0, sizeof *entry);
+    entry->used = true;
+    entry->fid = fid;
+}
+
+// Moves every fid naming from to to; fids naming the displaced target die.
+static void rename_fids(SfP9Session *session, const char *from,
+                        size_t from_len, const char *to, size_t to_len)
+{
+    for (unsigned i = 0; i < SF_P9_MAX_FIDS; i++) {
+        SfP9Fid *entry = &session->fids[i];
+        if (!entry->used || !entry->path_len)
+            continue;
+        if (entry->path_len == from_len &&
+            !memcmp(entry->path, from, from_len)) {
+            memcpy(entry->path, to, to_len);
+            entry->path[to_len] = 0;
+            entry->path_len = to_len;
+            entry->dirty = false;
+        } else if (entry->path_len == to_len &&
+                   !memcmp(entry->path, to, to_len)) {
+            invalidate_fid(entry);
+        }
+    }
+}
+
 // Supports rename and length changes; mode/time changes are accepted and
 // ignored (semfs keeps no such metadata).
 static bool handle_wstat(SfP9Session *session, Reader *r, uint8_t *out,
@@ -841,12 +875,14 @@ static bool handle_wstat(SfP9Session *session, Reader *r, uint8_t *out,
         entry->dirty = true;
     }
     if (name_len) {
-        if (!sf_index_rename(session->index, session->wal, entry->path, to,
-                             NULL, NULL))
+        char old[SF_P9_PATH_MAX];
+        size_t old_len = entry->path_len;
+        memcpy(old, entry->path, old_len + 1);
+        if (!sf_index_rename(session->index, session->wal, old, to, NULL,
+                             NULL))
             return reply_error(out, cap, tag, "rename failed", out_len);
-        memcpy(entry->path, to, to_len + 1);
-        entry->path_len = to_len;
-        entry->dirty = false; // rename committed the path's session
+        // rename committed the path's session
+        rename_fids(session, old, old_len, to, to_len);
     }
     size_t pos = 0;
     if (!reply_start(out, cap, SF_P9_RWSTAT, tag, &pos))
