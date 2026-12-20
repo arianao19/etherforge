@@ -30,7 +30,6 @@ _Static_assert(SF_WAL_VALUE_MAX >= 4096 && SF_WAL_VALUE_MAX <= 16777216,
 enum {
     SF_WAL_HEADER = 28,
     SF_WAL_HEADER_V2 = 48,
-    SF_WAL_VERSION3 = 3,
     SF_WAL_KEY_MAX = 1024,
     SF_WAL_RECORD_MAX = SF_WAL_HEADER_V2 + SF_WAL_KEY_MAX + SF_WAL_VALUE_MAX,
     SF_WAL_CURSORS = 16 // sf_wal_read positions kept: sync links + resends

@@ -2968,6 +2968,47 @@ static void apply_reserve_undo(SfIndex *index, ApplyReserve *r)
     reserve_origin_undo(index, r);
 }
 
+static bool reserve_version(SfIndex *index, unsigned version, unsigned op,
+                            const uint8_t *key, size_t key_len,
+                            const uint8_t *value, size_t value_len,
+                            SfVersion *ver)
+{
+    memset(ver, 0, sizeof *ver);
+    if (version != 3)
+        return !(value_len && !value) && valid_key(key, key_len);
+    if (!key || !key_len)
+        return false;
+    if (op == SF_WAL_PUT && key_len == 1 && key[0] == 'c')
+        return value_len <= SF_CHUNK_SIZE && (value_len == 0 || value);
+    bool dir_key = key[0] == 'd';
+    if ((!dir_key && key[0] != 'p') || (op == SF_WAL_DELETE && dir_key) ||
+        !valid_key(key, key_len))
+        return false;
+    unsigned fmt = 0;
+    if (op == SF_WAL_PUT) {
+        if (!value || !decode_version(value, value_len, ver) ||
+            (dir_key ? ver->size || ver->depth
+                     : !validate_version_tree(index, ver)) ||
+            (ver->has_base && !dot_lookup(index, &ver->base, &fmt, NULL)))
+            return false;
+        for (uint8_t i = 0; i < ver->kill_count; i++)
+            if (!dot_lookup(index, &ver->kills[i].base, &fmt, NULL))
+                return false;
+        return true;
+    }
+    if (value_len == 40 && value) {
+        SfStamp base = {get_be32(value), get_be64(value + 4),
+                        get_be64(value + 12)};
+        return dot_lookup(index, &base, &fmt, NULL);
+    }
+    if (value_len == 20 && value) {
+        SfStamp base = {get_be32(value), get_be64(value + 4),
+                        get_be64(value + 12)};
+        return dot_lookup(index, &base, &fmt, NULL);
+    }
+    return value_len == 0;
+}
+
 // Everything apply_internal needs to allocate is reserved here, before the
 // record is written to the WAL.
 static bool apply_reserve(SfIndex *index, unsigned version,
@@ -3010,62 +3051,13 @@ static bool apply_reserve(SfIndex *index, unsigned version,
     if (op == SF_WAL_RETIRE || op == SF_WAL_NOOP)
         return true;
     SfVersion ver;
-    memset(&ver, 0, sizeof ver);
-    if (version == 3) {
-        if (!key || !key_len) {
-            apply_reserve_undo(index, r);
-            return false;
-        }
-        if (op == SF_WAL_PUT && key_len == 1 && key[0] == 'c') {
-            if (value_len > SF_CHUNK_SIZE || (value_len && !value)) {
-                apply_reserve_undo(index, r);
-                return false;
-            }
-            return true;
-        }
-        bool dir_key = key[0] == 'd';
-        if ((!dir_key && key[0] != 'p') ||
-            (op == SF_WAL_DELETE && dir_key) || !valid_key(key, key_len)) {
-            apply_reserve_undo(index, r);
-            return false;
-        }
-        unsigned fmt = 0;
-        if (op == SF_WAL_PUT) {
-            if (!value || !decode_version(value, value_len, &ver) ||
-                (dir_key ? ver.size || ver.depth
-                         : !validate_version_tree(index, &ver)) ||
-                (ver.has_base &&
-                 !dot_lookup(index, &ver.base, &fmt, NULL))) {
-                apply_reserve_undo(index, r);
-                return false;
-            }
-            for (uint8_t i = 0; i < ver.kill_count; i++)
-                if (!dot_lookup(index, &ver.kills[i].base, &fmt, NULL)) {
-                    apply_reserve_undo(index, r);
-                    return false;
-                }
-        } else if (value_len == 40 && value) {
-            SfStamp base = {get_be32(value), get_be64(value + 4),
-                            get_be64(value + 12)};
-            if (!dot_lookup(index, &base, &fmt, NULL)) {
-                apply_reserve_undo(index, r);
-                return false;
-            }
-        } else if (value_len == 20 && value) {
-            SfStamp base = {get_be32(value), get_be64(value + 4),
-                            get_be64(value + 12)};
-            if (!dot_lookup(index, &base, &fmt, NULL)) {
-                apply_reserve_undo(index, r);
-                return false;
-            }
-        } else if (value_len != 0) {
-            apply_reserve_undo(index, r);
-            return false;
-        }
-    } else if ((value_len && !value) || !valid_key(key, key_len)) {
+    if (!reserve_version(index, version, op, key, key_len, value, value_len,
+                         &ver)) {
         apply_reserve_undo(index, r);
         return false;
     }
+    if (version == 3 && op == SF_WAL_PUT && key_len == 1 && key[0] == 'c')
+        return true;
     uint64_t reserved_heads = 0;
     if (version == 3 && op == SF_WAL_PUT) {
         for (uint8_t i = 0; i < ver.kill_count; i++) {
@@ -4341,6 +4333,19 @@ static bool materialize_conflict(SfIndex *index, SfWal *wal, const char *path)
                            NULL);
 }
 
+static void session_write_restore(SfIndex *index, SfSession *s,
+                                  const char *path, bool fresh,
+                                  uint64_t old_size, bool old_dirty,
+                                  uint64_t old_lru, uint64_t old_last)
+{
+    s->size = old_size;
+    s->dirty = old_dirty;
+    s->lru = old_lru;
+    s->last_used_ms = old_last;
+    if (fresh)
+        (void)discard_new_session(index, path, false);
+}
+
 bool sf_index_stage_write(SfIndex *index, SfWal *wal, const char *path,
                           uint64_t offset, const void *data, size_t len)
 {
@@ -4401,8 +4406,8 @@ bool sf_index_stage_write(SfIndex *index, SfWal *wal, const char *path,
     bool old_dirty = s->dirty;
     uint64_t old_lru = s->lru, old_last = s->last_used_ms;
     if (!s->large && !session_switch_large(index, s, end)) {
-        if (fresh)
-            (void)discard_new_session(index, path, false);
+        session_write_restore(index, s, path, fresh, old_size, old_dirty,
+                              old_lru, old_last);
         return false;
     }
     uint64_t first = offset / SF_CHUNK_SIZE;
@@ -4410,8 +4415,8 @@ bool sf_index_stage_write(SfIndex *index, SfWal *wal, const char *path,
     if (first == last && s->buf_dirty && s->buf_chunk == first) {
         uint8_t nd = file_depth(end);
         if (nd > s->depth && !session_grow_depth(index, s, nd)) {
-            if (fresh)
-                (void)discard_new_session(index, path, false);
+            session_write_restore(index, s, path, fresh, old_size, old_dirty,
+                                  old_lru, old_last);
             return false;
         }
         uint64_t chunk_start = first * SF_CHUNK_SIZE;
@@ -4430,56 +4435,36 @@ bool sf_index_stage_write(SfIndex *index, SfWal *wal, const char *path,
     // Flush the one buffered chunk first: it keeps the old bytes in the
     // tree, so rollback only has to restore ids.
     if (!flush_chunk_buffer(index, wal, s)) {
-        s->size = old_size;
-        s->dirty = old_dirty;
-        s->lru = old_lru;
-        s->last_used_ms = old_last;
-        if (fresh)
-            (void)discard_new_session(index, path, false);
+        session_write_restore(index, s, path, fresh, old_size, old_dirty,
+                              old_lru, old_last);
         return false;
     }
     SfId *old_ids = NULL;
     if (last - first + 1 > SIZE_MAX / sizeof(SfId)) {
-        s->size = old_size;
-        s->dirty = old_dirty;
-        s->lru = old_lru;
-        s->last_used_ms = old_last;
-        if (fresh)
-            (void)discard_new_session(index, path, false);
+        session_write_restore(index, s, path, fresh, old_size, old_dirty,
+                              old_lru, old_last);
         return false;
     }
     size_t nchunks = (size_t)(last - first + 1);
     uint64_t old_bytes = (uint64_t)nchunks * sizeof *old_ids;
     if (!index_charge(index, old_bytes)) {
-        s->size = old_size;
-        s->dirty = old_dirty;
-        s->lru = old_lru;
-        s->last_used_ms = old_last;
-        if (fresh)
-            (void)discard_new_session(index, path, false);
+        session_write_restore(index, s, path, fresh, old_size, old_dirty,
+                              old_lru, old_last);
         return false;
     }
     old_ids = index_alloc(index, nchunks * sizeof *old_ids);
     if (!old_ids) {
         index_uncharge(index, old_bytes);
-        s->size = old_size;
-        s->dirty = old_dirty;
-        s->lru = old_lru;
-        s->last_used_ms = old_last;
-        if (fresh)
-            (void)discard_new_session(index, path, false);
+        session_write_restore(index, s, path, fresh, old_size, old_dirty,
+                              old_lru, old_last);
         return false;
     }
     for (size_t i = 0; i < nchunks; i++) {
         if (!session_chunk_id(index, s, first + i, &old_ids[i])) {
             free(old_ids);
             index_uncharge(index, old_bytes);
-            s->size = old_size;
-            s->dirty = old_dirty;
-            s->lru = old_lru;
-            s->last_used_ms = old_last;
-            if (fresh)
-                (void)discard_new_session(index, path, false);
+            session_write_restore(index, s, path, fresh, old_size, old_dirty,
+                                  old_lru, old_last);
             return false;
         }
     }
@@ -4540,14 +4525,10 @@ rollback:
     s->buf_dirty = false;
     s->buf_chunk = UINT64_MAX;
     s->buf_len = 0;
-    s->size = old_size;
-    s->dirty = old_dirty;
-    s->lru = old_lru;
-    s->last_used_ms = old_last;
     free(old_ids);
     index_uncharge(index, old_bytes);
-    if (fresh)
-        (void)discard_new_session(index, path, false);
+    session_write_restore(index, s, path, fresh, old_size, old_dirty, old_lru,
+                          old_last);
     return false;
 }
 
