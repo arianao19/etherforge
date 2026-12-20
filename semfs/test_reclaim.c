@@ -182,11 +182,23 @@ static uint64_t file_size(const char *path)
 }
 
 // Runs semfsd --members and copies the cut digest into out.
+// cmd.exe reads "./" as a switch and has no WIFEXITED; the paths hold no spaces.
+#ifdef _WIN32
+#define SEMFSD ".\\semfsd"
+#define popen _popen
+#define pclose _pclose
+#define EXIT_CODE(st) (st)
+#define OS_NULL "NUL"
+#else
+#define SEMFSD "./semfsd"
+#define EXIT_CODE(st) (WIFEXITED(st) ? WEXITSTATUS(st) : -1)
+#define OS_NULL "/dev/null"
+#endif
+
 static void members_cut(const char *path, char out[65])
 {
-#ifndef _WIN32
     char cmd[300];
-    snprintf(cmd, sizeof cmd, "./semfsd --wal '%.63s' --members", path);
+    snprintf(cmd, sizeof cmd, SEMFSD " --wal %.63s --members", path);
     FILE *p = popen(cmd, "r");
     assert(p);
     char line[256];
@@ -198,28 +210,16 @@ static void members_cut(const char *path, char out[65])
             out[64] = 0;
         }
     int st = pclose(p);
-    assert(WIFEXITED(st) && WEXITSTATUS(st) == 0 && strlen(out) == 64);
-#else
-    (void)path;
-    memset(out, '0', 64);
-    out[64] = 0;
-#endif
+    assert(EXIT_CODE(st) == 0 && strlen(out) == 64);
 }
 
 static int reclaim_cmd(const char *path, const char *cut)
 {
-#ifndef _WIN32
     char cmd[400];
     snprintf(cmd, sizeof cmd,
-             "./semfsd --wal '%.63s' --reclaim %.64s >/dev/null 2>&1", path,
-             cut);
+             SEMFSD " --wal %.63s --reclaim %.64s >" OS_NULL " 2>&1", path, cut);
     int st = system(cmd);
-    return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
-#else
-    (void)path;
-    (void)cut;
-    return 0;
-#endif
+    return EXIT_CODE(st);
 }
 
 static void test_horizon_compaction(void)
