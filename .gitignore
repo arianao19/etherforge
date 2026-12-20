@@ -7,9 +7,11 @@
 /semfs/semfsd
 /semfs/semfs_fuse
 /semfs/bench
+/semfs/bench_large
 /semfs/test_auth
 /semfs/test_converge
 /semfs/test_model
+/semfs/test_file
 /semfs/test_fuzz
 /semfs/test_daemon
 /semfs/test_gc

@@ -40,14 +40,7 @@ static void put_be32(uint8_t *p, uint32_t v)
     p[3] = (uint8_t)v;
 }
 
-typedef struct {
-    uint32_t h[8];
-    uint8_t block[64];
-    size_t used;
-    uint64_t total;
-} Sha256;
-
-static void sha_compress(Sha256 *s, const uint8_t *p)
+static void sha_compress(SfSha256 *s, const uint8_t *p)
 {
     uint32_t w[64];
     for (int i = 0; i < 16; i++)
@@ -83,7 +76,7 @@ static void sha_compress(Sha256 *s, const uint8_t *p)
     s->h[7] += h;
 }
 
-static void sha_init(Sha256 *s)
+void sf_sha256_init(SfSha256 *s)
 {
     static const uint32_t iv[8] = {
         0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
@@ -94,7 +87,7 @@ static void sha_init(Sha256 *s)
     s->total = 0;
 }
 
-static void sha_update(Sha256 *s, const void *data, size_t len)
+void sf_sha256_update(SfSha256 *s, const void *data, size_t len)
 {
     const uint8_t *p = data;
     s->total += len;
@@ -111,7 +104,7 @@ static void sha_update(Sha256 *s, const void *data, size_t len)
     }
 }
 
-static void sha_final(Sha256 *s, uint8_t out[32])
+void sf_sha256_final(SfSha256 *s, uint8_t out[32])
 {
     uint64_t bits = s->total * 8;
     s->block[s->used++] = 0x80; // used < 64 here: update compresses full blocks
@@ -130,10 +123,10 @@ static void sha_final(Sha256 *s, uint8_t out[32])
 
 void sf_sha256(const void *data, size_t len, uint8_t out[32])
 {
-    Sha256 s;
-    sha_init(&s);
-    sha_update(&s, data, len);
-    sha_final(&s, out);
+    SfSha256 state;
+    sf_sha256_init(&state);
+    sf_sha256_update(&state, data, len);
+    sf_sha256_final(&state, out);
 }
 
 void sf_hmac_sha256(const uint8_t *key, size_t key_len, const void *msg,
@@ -144,19 +137,19 @@ void sf_hmac_sha256(const uint8_t *key, size_t key_len, const void *msg,
         sf_sha256(key, key_len, block);
     else if (key_len)
         memcpy(block, key, key_len);
-    Sha256 s;
+    SfSha256 s;
     for (int i = 0; i < 64; i++)
         pad[i] = block[i] ^ 0x36;
-    sha_init(&s);
-    sha_update(&s, pad, 64);
-    sha_update(&s, msg, len);
-    sha_final(&s, inner);
+    sf_sha256_init(&s);
+    sf_sha256_update(&s, pad, 64);
+    sf_sha256_update(&s, msg, len);
+    sf_sha256_final(&s, inner);
     for (int i = 0; i < 64; i++)
         pad[i] = block[i] ^ 0x5c;
-    sha_init(&s);
-    sha_update(&s, pad, 64);
-    sha_update(&s, inner, 32);
-    sha_final(&s, out);
+    sf_sha256_init(&s);
+    sf_sha256_update(&s, pad, 64);
+    sf_sha256_update(&s, inner, 32);
+    sf_sha256_final(&s, out);
 }
 
 static uint32_t le32(const uint8_t *p)

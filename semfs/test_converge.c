@@ -263,6 +263,100 @@ static void check_converged(void)
     }
 }
 
+// Concurrent edits of different chunks of one multi-MiB file: both versions
+// survive as heads, one as a conflict copy, and neither is a byte mix.
+static void test_multichunk_conflict(void)
+{
+    const uint64_t size = UINT64_C(2) * 1024 * 1024;
+    uint8_t *base = malloc((size_t)size);
+    uint8_t *va = malloc((size_t)size);
+    uint8_t *vb = malloc((size_t)size);
+    uint8_t *got = malloc((size_t)size);
+    assert(base && va && vb && got);
+    for (size_t i = 0; i < size; i++)
+        base[i] = (uint8_t)(i * 13 + 1);
+    memcpy(va, base, (size_t)size);
+    memcpy(vb, base, (size_t)size);
+    memset(va + 100, 'A', 200);
+    uint64_t boff = (UINT64_C(1) << 20) + 77; // chunk 16, far from chunk 0
+    memset(vb + boff, 'B', 200);
+    for (unsigned i = 0; i < 2; i++) {
+        Node *n = &nodes[i];
+        snprintf(n->path, sizeof n->path, "/tmp/semfs-conv2-%u-XXXXXX", i);
+        int fd = mkstemp(n->path);
+        assert(fd >= 0 && close(fd) == 0 && unlink(n->path) == 0);
+        assert(sf_wal_open(&n->wal, n->path, true, true));
+        SfStamp ident = {(uint32_t)(900 + i), 0, 0};
+        assert(sf_wal_append_stamped(&n->wal, &ident, SF_WAL_IDENT, NULL, 0,
+                                     NULL, 0, NULL));
+        assert(sf_index_load(&n->index, &n->wal));
+        n->index.gc_candidate = 0;
+    }
+    assert(sf_index_write(&nodes[0].index, &nodes[0].wal, "/big", 0, base,
+                          (size_t)size, NULL));
+    // Sync the base version to node 1.
+    static uint8_t rec[SF_WAL_RECORD_MAX];
+    for (uint64_t seq = 1; seq < nodes[0].wal.next_seq; seq++) {
+        size_t len = 0;
+        assert(sf_wal_read(&nodes[0].wal, seq, rec, sizeof rec, &len));
+        enum SfIndexRemote r = sf_index_commit_remote(
+            &nodes[1].index, &nodes[1].wal, rec, len);
+        assert(r == SF_INDEX_REMOTE_APPLIED ||
+               r == SF_INDEX_REMOTE_DUPLICATE);
+    }
+    uint64_t start[2] = {nodes[0].wal.next_seq, nodes[1].wal.next_seq};
+    // Two sessions pin the same base and edit different chunks.
+    assert(sf_index_stage_write(&nodes[0].index, &nodes[0].wal, "/big", 100,
+                                va + 100, 200));
+    assert(sf_index_stage_write(&nodes[1].index, &nodes[1].wal, "/big", boff,
+                                vb + boff, 200));
+    assert(sf_index_session_commit(&nodes[0].index, &nodes[0].wal, "/big"));
+    assert(sf_index_session_commit(&nodes[1].index, &nodes[1].wal, "/big"));
+    // Exchange logs in both directions, in order.
+    for (unsigned from = 0; from < 2; from++) {
+        unsigned to = 1 - from;
+        for (uint64_t seq = start[from];
+             seq < nodes[from].wal.next_seq; seq++) {
+            size_t len = 0;
+            assert(sf_wal_read(&nodes[from].wal, seq, rec, sizeof rec, &len));
+            enum SfIndexRemote r = sf_index_commit_remote(
+                &nodes[to].index, &nodes[to].wal, rec, len);
+            assert(r == SF_INDEX_REMOTE_APPLIED ||
+                   r == SF_INDEX_REMOTE_DUPLICATE);
+        }
+    }
+    for (unsigned i = 0; i < 2; i++) {
+        Node *n = &nodes[i];
+        size_t count = 0;
+        assert(sf_index_list_scratch(&n->index, "/", &count));
+        assert(count == 2);
+        int seen_a = 0, seen_b = 0;
+        for (size_t f = 0; f < count; f++) {
+            char path[256];
+            const SfIndexEntry *e = &n->index.list[f];
+            assert(e->name_len < 200);
+            snprintf(path, sizeof path, "/%.*s", (int)e->name_len,
+                     (const char *)e->name);
+            size_t got_len = 0;
+            assert(sf_index_read(&n->index, path, 0, got, (size_t)size,
+                                 &got_len) == SF_INDEX_READ_OK &&
+                   got_len == size);
+            if (!memcmp(got, va, (size_t)size))
+                seen_a = 1;
+            else if (!memcmp(got, vb, (size_t)size))
+                seen_b = 1;
+            else
+                assert(!"mixed file version");
+        }
+        assert(seen_a && seen_b);
+        assert(sf_wal_close(&n->wal) && unlink(n->path) == 0);
+    }
+    free(base);
+    free(va);
+    free(vb);
+    free(got);
+}
+
 static void run_seed(uint64_t seed, unsigned steps)
 {
     rng = seed * UINT64_C(0x9e3779b97f4a7c15) | 1;
@@ -306,6 +400,7 @@ int main(int argc, char **argv)
 {
     unsigned seeds = argc > 1 ? (unsigned)strtoul(argv[1], NULL, 10) : 25;
     unsigned steps = argc > 2 ? (unsigned)strtoul(argv[2], NULL, 10) : 300;
+    test_multichunk_conflict();
     for (unsigned seed = 1; seed <= seeds; seed++)
         run_seed(seed, steps);
     printf("converge tests passed: %u seeds x %u steps, %u nodes; "

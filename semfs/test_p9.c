@@ -521,7 +521,7 @@ int main(void)
 
     pos = frame_begin(SF_P9_TWRITE, 23);
     w32(&pos, 7);
-    w64(&pos, SF_INLINE_MAX);
+    w64(&pos, SF_FILE_MAX);
     w32(&pos, 1);
     request[pos++] = 'x';
     exchange(frame_end(pos), SF_P9_RERROR, 23);
@@ -708,6 +708,45 @@ int main(void)
     assert(value_is("/rc", "CCCC") && value_is("/back", "A"));
     rename_case("rc", NULL, "/dz/c", 2, NULL); // both in one wstat
     assert(value_is("/dz/c", "CC"));
+    // A 180 KB file goes through the chunk tree: staged reads, clunk commit,
+    // committed reads across chunk boundaries.
+    send_version();
+    attach_fid(1);
+    walk(1, 20, NULL, 0, 0, 200);
+    create_fid(20, "large", 0644, 1, true, 201);
+    static uint8_t large_data[180000], large_got[180000];
+    for (size_t i = 0; i < sizeof large_data; i++)
+        large_data[i] = (uint8_t)(i * 17 + 3);
+    for (size_t at = 0; at < sizeof large_data; at += 8000) {
+        size_t n = sizeof large_data - at < 8000 ? sizeof large_data - at
+                                                 : 8000;
+        write_fid(20, at, large_data + at, (uint32_t)n, true,
+                  (uint16_t)(202 + at / 8000));
+    }
+    const char *large_path[] = {"large"};
+    walk(1, 21, large_path, 1, 1, 205);
+    open_fid(21, 0, true);
+    for (size_t at = 0; at < sizeof large_data; at += 8000) {
+        size_t want = sizeof large_data - at < 8000 ? sizeof large_data - at
+                                                    : 8000;
+        read_fid(21, at, (uint32_t)want, &data, &len,
+                 (uint16_t)(206 + at / 8000));
+        assert(len == want && !memcmp(data, large_data + at, want));
+    }
+    clunk(20, 230); // commits the session
+    memset(large_got, 0, sizeof large_got);
+    for (size_t at = 0; at < sizeof large_got; at += 8000) {
+        size_t want = sizeof large_got - at < 8000 ? sizeof large_got - at
+                                                   : 8000;
+        read_fid(21, at, (uint32_t)want, &data, &len,
+                 (uint16_t)(231 + at / 8000));
+        assert(len == want);
+        memcpy(large_got + at, data, len);
+    }
+    assert(!memcmp(large_got, large_data, sizeof large_data));
+    read_fid(21, 59990, 20, &data, &len, 260);
+    assert(len == 20 && !memcmp(data, large_data + 59990, 20));
+    clunk(21, 261);
     test_request_edges();
     assert(sf_wal_close(&wal));
     assert(unlink(tmp) == 0);

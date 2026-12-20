@@ -22,6 +22,15 @@ typedef struct {
     uint64_t window;         // bit i: peer_max - i seen (0: nothing yet)
 } SfAuth;
 
+typedef struct {
+    uint32_t h[8];
+    uint8_t block[64];
+    size_t used;
+    uint64_t total;
+} SfSha256;
+void sf_sha256_init(SfSha256 *state);
+void sf_sha256_update(SfSha256 *state, const void *data, size_t len);
+void sf_sha256_final(SfSha256 *state, uint8_t out[32]);
 void sf_sha256(const void *data, size_t len, uint8_t out[32]);
 void sf_hmac_sha256(const uint8_t *key, size_t key_len, const void *msg,
                     size_t len, uint8_t out[32]);

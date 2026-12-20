@@ -882,7 +882,7 @@ static void test_create_modes(const Fh *root)
     uint32_t status = 1;
     assert(read_at(&fh, 0, 8, buf, &eof, &status) == 3 &&
            !memcmp(buf, "\0\0\0", 3));
-    assert(make(root, "huge", 1, 0, SF_INLINE_MAX + 1, NULL) == FBIG);
+    assert(make(root, "huge", 1, 0, SF_FILE_MAX + 1, NULL) == FBIG);
     // EXCLUSIVE: a replay with the same verifier succeeds, others fail.
     assert(make(root, "x", 2, 77, -1, &fh) == OK);
     assert(make(root, "x", 2, 77, -1, &again) == OK && same_fh(&fh, &again));
@@ -951,7 +951,9 @@ static void test_read_write(const Fh *root)
            w.size_after == SF_INLINE_MAX);
     assert(read_at(&fh, 0, UINT32_MAX, buf, &eof, &status) == SF_INLINE_MAX &&
            eof && !memcmp(buf, big, SF_INLINE_MAX));
-    assert(write_at(&fh, SF_INLINE_MAX, "x", 1, 2).status == FBIG);
+    // Past the inline size still works; past SF_FILE_MAX is EFBIG.
+    assert(write_at(&fh, SF_INLINE_MAX, "x", 1, 2).status == OK);
+    assert(write_at(&fh, SF_FILE_MAX, "x", 1, 2).status == FBIG);
     assert(write_at(&fh, UINT64_MAX, "x", 1, 2).status == FBIG);
     assert(write_at(&fh, SF_INLINE_MAX - 1, "x", 1, 2).status == OK);
     // Reads shrink to fit the reply buffer.
@@ -1047,7 +1049,7 @@ static void test_setattr(const Fh *root)
     assert(getattr(&fh, &b) == OK && b.size == 5);
     assert(setattr_size(&fh, 1, true, a.mtime) == OK);
     expect_content(&fh, "1");
-    assert(setattr_size(&fh, SF_INLINE_MAX + 1, false, 0) == FBIG);
+    assert(setattr_size(&fh, SF_FILE_MAX + 1, false, 0) == FBIG);
     assert(setattr_size(root, 0, false, 0) == INVAL);
     // A bad time_how is garbage.
     begin(NFS, 3, 2);
@@ -1604,7 +1606,7 @@ int main(int argc, char **argv)
     Fh fh;
     assert(lookup(&root, "rw", 2, &fh) == OK);
     Fattr a;
-    assert(getattr(&fh, &a) == OK && a.size == SF_INLINE_MAX);
+    assert(getattr(&fh, &a) == OK && a.size == SF_INLINE_MAX + 1);
 
     test_commit(&root);
     test_fuzz(&root, rounds);

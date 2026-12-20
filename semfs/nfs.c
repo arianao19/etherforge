@@ -517,12 +517,12 @@ static int nfs_setattr(Call *c)
         status = NFS3ERR_NOT_SYNC;
     else if (sattr.set_size && pre.is_dir)
         status = NFS3ERR_INVAL;
-    else if (sattr.set_size && sattr.size > SF_INLINE_MAX)
+    else if (sattr.set_size && sattr.size > SF_FILE_MAX)
         status = NFS3ERR_FBIG;
     else if (sattr.set_size &&
              !sf_index_truncate(c->nfs->index, c->nfs->wal, obj.path,
                                 sattr.size, NULL))
-        status = write_error(c->nfs, obj.path, (size_t)sattr.size);
+        status = write_error(c->nfs, obj.path, 0);
     put32(c->o, status);
     put_wcc(c->o, c->nfs, &pre, obj.path);
     return ACCEPT_SUCCESS;
@@ -657,22 +657,20 @@ static int nfs_write(Call *c)
     attr_get(c->nfs, obj.path, &pre);
     if (obj.is_dir)
         status = NFS3ERR_ISDIR;
-    else if (offset > SF_INLINE_MAX || len > SF_INLINE_MAX - offset)
+    else if (offset > SF_FILE_MAX || len > SF_FILE_MAX - offset)
         status = NFS3ERR_FBIG;
     // UNSTABLE stages in the path's session and is made durable by COMMIT.
     // DATA_SYNC and FILE_SYNC commit and flush before replying.
     else if (len) {
-        uint64_t final_size = offset + len > pre.size ? offset + len
-                                                      : pre.size;
         if (stable == UNSTABLE) {
             if (!sf_index_stage_write(c->nfs->index, c->nfs->wal, obj.path,
                                       offset, data, len))
-                status = write_error(c->nfs, obj.path, (size_t)final_size);
+                status = write_error(c->nfs, obj.path, 0);
         } else if (!sf_index_stage_write(c->nfs->index, c->nfs->wal, obj.path,
                                          offset, data, len) ||
                    !sf_index_session_commit(c->nfs->index, c->nfs->wal,
                                             obj.path)) {
-            status = write_error(c->nfs, obj.path, (size_t)final_size);
+            status = write_error(c->nfs, obj.path, 0);
         }
     }
     put32(c->o, status);
@@ -757,11 +755,11 @@ static int make_node(Call *c, bool mkdir)
         excl_remember(c->nfs, &obj, verf);
     }
     if (!status && sattr.set_size) {
-        if (sattr.size > SF_INLINE_MAX)
+        if (sattr.size > SF_FILE_MAX)
             status = NFS3ERR_FBIG;
         else if (!sf_index_truncate(c->nfs->index, c->nfs->wal, obj.path,
                                     sattr.size, NULL))
-            status = write_error(c->nfs, obj.path, (size_t)sattr.size);
+            status = write_error(c->nfs, obj.path, 0);
     }
     put32(c->o, status);
     if (!status) {

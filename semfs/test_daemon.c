@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #define _XOPEN_SOURCE 700 // glibc < 2.12 shows pread/mkstemp only with XSI
+#include "auth.h"
 #include "index.h"
 #include "p9.h"
 #include "wal.h"
@@ -2033,6 +2034,146 @@ static void test_conflicts_cli(void)
     assert(unlink(wal) == 0);
 }
 
+static uint8_t large_pattern(uint64_t pos)
+{
+    return (uint8_t)((pos / SF_CHUNK_SIZE) * 17 + (pos % SF_CHUNK_SIZE) * 3);
+}
+
+static void seed_large_file(const char *wal_path, uint64_t size)
+{
+    SfWal w;
+    static SfIndex idx;
+    assert(sf_wal_open(&w, wal_path, true, true) && sf_index_load(&idx, &w));
+    static uint8_t buf[SF_CHUNK_SIZE];
+    for (uint64_t at = 0; at < size; at += SF_CHUNK_SIZE) {
+        size_t len = size - at < SF_CHUNK_SIZE ? (size_t)(size - at)
+                                               : SF_CHUNK_SIZE;
+        for (size_t i = 0; i < len; i++)
+            buf[i] = large_pattern(at + i);
+        assert(sf_index_stage_write(&idx, &w, "/big", at, buf, len));
+    }
+    assert(sf_index_session_commit(&idx, &w, "/big"));
+    assert(sf_wal_close(&w));
+}
+
+static bool large_prefix_ready(const char *sock, uint64_t size)
+{
+    int fd = connect_once(sock);
+    if (fd < 0)
+        return false;
+    size_t pos = frame_begin(SF_P9_TVERSION, SF_P9_NOTAG);
+    w32(&pos, 8192);
+    wstr(&pos, "9P2000");
+    if (response[4] != SF_P9_RVERSION) {
+        /* version exchange below */
+    }
+    roundtrip(fd, frame_end(pos));
+    if (response[4] != SF_P9_RVERSION) {
+        close(fd);
+        return false;
+    }
+    pos = frame_begin(SF_P9_TATTACH, 1);
+    w32(&pos, 1);
+    w32(&pos, SF_P9_NOFID);
+    wstr(&pos, "semfs");
+    wstr(&pos, "");
+    roundtrip(fd, frame_end(pos));
+    if (response[4] != SF_P9_RATTACH || !client_walk(fd, 1, 2, "big", 0, 2) ||
+        !client_open(fd, 2, 0, 3)) {
+        close(fd);
+        return false;
+    }
+    const uint8_t *data = NULL;
+    size_t len = 0;
+    (void)size;
+    bool ok = client_read(fd, 2, 32, &data, &len, 4) && len > 0 &&
+              data[0] == large_pattern(0) &&
+              data[len - 1] == large_pattern(len - 1);
+    close(fd);
+    return ok;
+}
+
+static void hash_large_file(const char *wal_path, uint8_t out[32])
+{
+    SfWal w;
+    static SfIndex idx;
+    assert(sf_wal_open(&w, wal_path, false, false) &&
+           sf_index_load(&idx, &w));
+    uint64_t size = 0;
+    assert(sf_index_size(&idx, "/big", &size));
+    SfSha256 sha;
+    sf_sha256_init(&sha);
+    uint8_t buf[SF_CHUNK_SIZE];
+    for (uint64_t at = 0; at < size; at += SF_CHUNK_SIZE) {
+        size_t want = size - at < SF_CHUNK_SIZE ? (size_t)(size - at)
+                                                : SF_CHUNK_SIZE;
+        size_t got = 0;
+        assert(sf_index_read(&idx, "/big", at, buf, want, &got) ==
+                   SF_INDEX_READ_OK &&
+               got == want);
+        sf_sha256_update(&sha, buf, want);
+    }
+    sf_sha256_final(&sha, out);
+    assert(sf_wal_close(&w));
+}
+
+// A large file over sync: chunk/page records and the final commit reach the
+// peer in order; both WALs hold the same SHA-256. With no key, wirebus only.
+static void test_large_sync(uint64_t size, const char *key_path)
+{
+    char wal_a[48], wal_b[48], sock_a[64], sock_b[64];
+    temp_name(wal_a, sizeof wal_a, "la");
+    temp_name(wal_b, sizeof wal_b, "lb");
+    snprintf(sock_a, sizeof sock_a, "%s.sock", wal_a);
+    snprintf(sock_b, sizeof sock_b, "%s.sock", wal_b);
+    seed_large_file(wal_a, size);
+    uint16_t port_a = free_port(), port_b = free_port();
+    while (port_b == port_a)
+        port_b = free_port();
+    const char *saved_key = sync_key;
+    sync_key = key_path;
+    pid_t pid_b = spawn_daemon(wal_b, sock_b, port_b, port_a, 402, 401);
+    int ready = connect_retry(sock_b);
+    close(ready);
+    pid_t pid_a = spawn_daemon(wal_a, sock_a, port_a, port_b, 401, 402);
+    ready = connect_retry(sock_a);
+    close(ready);
+    bool synced = false;
+    unsigned limit = key_path ? 12000 : 1000;
+    for (unsigned tries = 0; tries < limit && !synced; tries++) {
+        synced = large_prefix_ready(sock_b, size);
+        if (!synced)
+            sleep_ms(10);
+    }
+    assert(synced);
+    stop_daemon(pid_a);
+    stop_daemon(pid_b);
+    sync_key = saved_key;
+    uint8_t ha[32], hb[32], want[32];
+    hash_large_file(wal_a, ha);
+    hash_large_file(wal_b, hb);
+    SfSha256 sha;
+    sf_sha256_init(&sha);
+    uint8_t buf[SF_CHUNK_SIZE];
+    for (uint64_t at = 0; at < size; at += SF_CHUNK_SIZE) {
+        size_t len = size - at < SF_CHUNK_SIZE ? (size_t)(size - at)
+                                               : SF_CHUNK_SIZE;
+        for (size_t i = 0; i < len; i++)
+            buf[i] = large_pattern(at + i);
+        sf_sha256_update(&sha, buf, len);
+    }
+    sf_sha256_final(&sha, want);
+    assert(!memcmp(ha, hb, 32) && !memcmp(ha, want, 32));
+    assert(unlink(wal_a) == 0 && unlink(wal_b) == 0);
+    char ep[80];
+    snprintf(ep, sizeof ep, "%s.epoch", wal_a);
+    (void)unlink(ep);
+    snprintf(ep, sizeof ep, "%s.epoch", wal_b);
+    (void)unlink(ep);
+    (void)unlink(sock_a);
+    (void)unlink(sock_b);
+}
+
 // A fake peer (raw wirebus DATA packets): the daemon sends FM = format in its
 // heartbeats; a peer with another format gets one log line per run and no
 // record of its log is merged. An unparseable record is logged once per link.
@@ -2620,6 +2761,7 @@ int main(int argc, char **argv)
     test_startup();
     test_format_handshake();
     test_conflicts_cli();
+    test_large_sync(150 * 1024, NULL);
     char key_path[] = "/tmp/semfsd-fkey-XXXXXX";
     int key_fd = mkstemp(key_path); // 0600
     uint8_t key[32];
@@ -2627,6 +2769,8 @@ int main(int argc, char **argv)
         key[i] = (uint8_t)(i * 71 + 3);
     assert(key_fd >= 0 && write(key_fd, key, sizeof key) == (ssize_t)sizeof key &&
            close(key_fd) == 0);
+    if (getenv("SEMFS_LARGE"))
+        test_large_sync(UINT64_C(1) << 30, key_path);
     test_faults(key_path);
     test_capacity(key_path);
     test_peer_restart(NULL);

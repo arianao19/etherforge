@@ -924,15 +924,18 @@ static void test_edges_of_limits(void)
     memset(big, 'b', sizeof big);
     assert(sf_index_write(&index_state, &wal, "/max", 0, big, sizeof big,
                           NULL));
-    assert(!sf_index_write(&index_state, &wal, "/max", 1, big, sizeof big,
+    // A write past the inline size uses the chunk tree.
+    assert(sf_index_write(&index_state, &wal, "/max", 1, big, sizeof big,
+                          NULL));
+    // Sparse writes up to SF_FILE_MAX work; past it is refused.
+    assert(sf_index_write(&index_state, &wal, "/max", SF_FILE_MAX - 1, "z", 1,
+                          NULL));
+    assert(!sf_index_write(&index_state, &wal, "/max", SF_FILE_MAX, "x", 1,
                            NULL));
-    // An offset past the largest value is refused even with nothing to write.
-    assert(!sf_index_write(&index_state, &wal, "/max", SF_INLINE_MAX + 1,
-                           NULL, 0, NULL));
-    assert(!sf_index_write(&index_state, &wal, "/max", UINT64_C(1) << 40, NULL,
+    assert(!sf_index_write(&index_state, &wal, "/max", SF_FILE_MAX + 1, NULL,
                            0, NULL));
-    assert(!sf_index_truncate(&index_state, &wal, "/max",
-                              SF_INLINE_MAX + 1, NULL));
+    assert(!sf_index_truncate(&index_state, &wal, "/max", SF_FILE_MAX + 1,
+                              NULL));
     assert(sf_index_truncate(&index_state, &wal, "/max", 2, NULL));
     expect_value("/max", "bb");
 
@@ -1589,8 +1592,8 @@ int main(int argc, char **argv)
     assert(sf_index_truncate(&index_state, &wal, "/grow", 1, NULL));
     assert(sf_index_write(&index_state, &wal, "/grow", 0, "s", 1, NULL));
     assert(!sf_index_truncate(&index_state, &wal, "/nope", 0, NULL));
-    assert(!sf_index_write(&index_state, &wal, "/grow", SF_INLINE_MAX, "z",
-                           1, NULL));
+    assert(!sf_index_write(&index_state, &wal, "/grow", SF_FILE_MAX, "z", 1,
+                           NULL));
 
     // A second process cannot open a WAL that is already held, and its
     // refused open closes the fd it opened.

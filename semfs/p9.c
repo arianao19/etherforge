@@ -614,7 +614,7 @@ static bool handle_write(SfP9Session *session, Reader *r, uint8_t *out,
     if (entry->is_dir || entry->mode == 0)
         return reply_error(out, cap, tag, "bad write target", out_len);
     if (entry->path_len + 1 > SF_WAL_KEY_MAX ||
-        offset > SF_INLINE_MAX || count > SF_INLINE_MAX - offset)
+        offset > SF_FILE_MAX || count > SF_FILE_MAX - offset)
         return reply_error(out, cap, tag, "too large", out_len);
     if (!sf_index_stage_write(session->index, session->wal, entry->path,
                               offset, data, count))

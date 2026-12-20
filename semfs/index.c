@@ -15,17 +15,44 @@
 
 #include "monotime.h"
 
+typedef struct {
+    uint32_t origin;
+    uint64_t oseq;
+} SfId;
+
+typedef struct {
+    uint8_t level;
+    uint32_t index;
+    bool appended;
+    SfId ids[SF_PAGE_IDS];
+} SfDirtyPage;
+
 struct SfSession {
-    bool used, dirty;
+    bool used, dirty, large;
     char path[SF_WAL_KEY_MAX];
-    uint8_t *buf;
+    uint8_t *buf; // inline content (small) or one 64 KiB chunk (large)
     uint64_t size;
     uint64_t lru, last_used_ms;
     SfStamp base;
     bool has_base;
+    uint8_t depth;
+    SfId *top; // 1024 ids when large
+    SfDirtyPage **pages;
+    uint32_t page_count, page_cap;
+    uint32_t *page_hash; // SfDirtyPage index + 1; 0 empty
+    uint32_t hash_cap;
+    uint64_t buf_chunk;
+    uint32_t buf_len;
+    bool buf_dirty;
 };
 typedef struct SfSession SfSession;
 typedef struct SfVersion SfVersion;
+#define SF_SESSION_BUF (SF_WAL_VALUE_MAX > SF_CHUNK_SIZE ? SF_WAL_VALUE_MAX \
+                                                       : SF_CHUNK_SIZE)
+
+#define SF_DOT_V3 (UINT64_C(1) << 63)
+#define SF_DOT_CHUNK (UINT64_C(1) << 62)
+#define SF_DOT_OFFSET_MASK (~(SF_DOT_V3 | SF_DOT_CHUNK))
 
 static int origin_slot(const SfIndex *index, uint32_t origin);
 static uint32_t get_be32(const uint8_t *p);
@@ -277,8 +304,8 @@ struct SfVersion {
     size_t payload_len;
 };
 
-static bool dot_lookup(const SfIndex *index, const SfStamp *stamp,
-                       unsigned *version, uint64_t *offset)
+static bool dot_lookup_kind(const SfIndex *index, const SfStamp *stamp,
+                            unsigned *version, uint64_t *offset, bool *chunk)
 {
     int i = origin_slot(index, stamp->origin);
     if (i < 0 || !stamp->oseq || stamp->oseq > index->vv[i] ||
@@ -286,10 +313,18 @@ static bool dot_lookup(const SfIndex *index, const SfStamp *stamp,
         return false;
     uint64_t entry = index->dots[i][stamp->oseq - 1];
     if (version)
-        *version = (entry & (UINT64_C(1) << 63)) ? 3 : 2;
+        *version = (entry & SF_DOT_V3) ? 3 : 2;
     if (offset)
-        *offset = entry & ~(UINT64_C(1) << 63);
+        *offset = entry & SF_DOT_OFFSET_MASK;
+    if (chunk)
+        *chunk = (entry & SF_DOT_CHUNK) != 0;
     return true;
+}
+
+static bool dot_lookup(const SfIndex *index, const SfStamp *stamp,
+                       unsigned *version, uint64_t *offset)
+{
+    return dot_lookup_kind(index, stamp, version, offset, NULL);
 }
 
 static bool decode_version(const uint8_t *value, size_t len, SfVersion *out)
@@ -332,35 +367,248 @@ static bool decode_version(const uint8_t *value, size_t len, SfVersion *out)
     return true;
 }
 
-// Reads the WAL record of one head and returns its file content (live heads).
-static bool load_head(SfIndex *index, const SfIndexSlot *slot,
-                      const SfHead *head, const uint8_t **content,
-                      size_t *content_len)
+static uint8_t file_depth(uint64_t size)
 {
-    if (!head->live || !index->wal || index->wal->fd < 0 || !head->rec_len ||
+    if (size <= SF_INLINE_MAX)
+        return 0;
+    uint8_t depth = 1;
+    while (depth < SF_DEPTH_MAX && size > (UINT64_C(1) << (16 + 10 * depth)))
+        depth++;
+    return depth;
+}
+
+static SfId id_decode(const uint8_t *p)
+{
+    SfId id;
+    id.origin = get_be32(p);
+    id.oseq = get_be64(p + 4);
+    return id;
+}
+
+static void id_encode(uint8_t *p, SfId id)
+{
+    put_be32(p, id.origin);
+    put_be64(p + 4, id.oseq);
+}
+
+static bool id_hole(SfId id)
+{
+    return id.origin == 0 && id.oseq == 0;
+}
+
+static uint8_t dot_record_buf[SF_WAL_RECORD_MAX];
+
+// Reads a chunk record by its dot id, checking its CRC, key (`c`), version
+// and stamp. Returns a pointer into dot_record_buf.
+static bool read_dot_chunk(SfIndex *index, SfId id, const uint8_t **value,
+                           size_t *value_len)
+{
+    if (!index || !index->wal || index->wal->fd < 0 || id_hole(id))
+        return false;
+    int oi = origin_slot(index, id.origin);
+    if (oi < 0 || !id.oseq || id.oseq > index->vv[oi] ||
+        id.oseq > index->dot_cap[oi])
+        return false;
+    uint64_t entry = index->dots[oi][id.oseq - 1];
+    if ((entry & SF_DOT_V3) == 0 || (entry & SF_DOT_CHUNK) == 0)
+        return false;
+    uint64_t off = entry & SF_DOT_OFFSET_MASK;
+    if (!pread_all(index->wal->fd, dot_record_buf, SF_WAL_HEADER_V2,
+                   off))
+        return false;
+    uint32_t key_len = get_be32(dot_record_buf + 16);
+    uint32_t val_len = get_be32(dot_record_buf + 20);
+    if (key_len != 1 || val_len > SF_CHUNK_SIZE)
+        return false;
+    size_t total = SF_WAL_HEADER_V2 + 1 + val_len;
+    if (total > sizeof dot_record_buf ||
+        !pread_all(index->wal->fd, dot_record_buf, total, off))
+        return false;
+    unsigned op = 0;
+    const uint8_t *key = NULL, *val = NULL;
+    size_t kl = 0, vl = 0;
+    if (!sf_wal_parse_record(dot_record_buf, total, &op, NULL, &key, &kl,
+                             &val, &vl) ||
+        op != SF_WAL_PUT || kl != 1 || key[0] != 'c' ||
+        dot_record_buf[4] != 3)
+        return false;
+    SfStamp stamp;
+    sf_wal_record_stamp(dot_record_buf, &stamp);
+    if (stamp.origin != id.origin || stamp.oseq != id.oseq)
+        return false;
+    if (value)
+        *value = val;
+    if (value_len)
+        *value_len = vl;
+    return true;
+}
+
+static bool read_page_ids(SfIndex *index, SfId id, SfId *ids)
+{
+    const uint8_t *v = NULL;
+    size_t vl = 0;
+    if (!read_dot_chunk(index, id, &v, &vl) || vl != SF_PAGE_IDS * 12)
+        return false;
+    for (unsigned i = 0; i < SF_PAGE_IDS; i++)
+        ids[i] = id_decode(v + i * 12);
+    return true;
+}
+
+static long dot_value_len(SfIndex *index, SfId id)
+{
+    if (!index || !index->wal || index->wal->fd < 0 || id_hole(id))
+        return -1;
+    int oi = origin_slot(index, id.origin);
+    if (oi < 0 || !id.oseq || id.oseq > index->vv[oi] ||
+        id.oseq > index->dot_cap[oi])
+        return -1;
+    uint64_t entry = index->dots[oi][id.oseq - 1];
+    if ((entry & SF_DOT_V3) == 0 || (entry & SF_DOT_CHUNK) == 0)
+        return -1;
+    uint8_t header[24];
+    if (!pread_all(index->wal->fd, header, sizeof header,
+                   entry & SF_DOT_OFFSET_MASK) ||
+        memcmp(header, "SFW1", 4) || header[4] != 3)
+        return -1;
+    return (long)get_be32(header + 20);
+}
+
+static SfId validate_levels[SF_DEPTH_MAX + 1][SF_PAGE_IDS];
+
+static bool validate_data_id(SfIndex *index, SfId id, uint64_t bound)
+{
+    if (id_hole(id))
+        return true;
+    unsigned version = 0;
+    bool chunk = false;
+    if (!dot_lookup_kind(index, &(SfStamp){id.origin, id.oseq, 0}, &version,
+                         NULL, &chunk) ||
+        version != 3 || !chunk)
+        return false;
+    long len = dot_value_len(index, id);
+    if (len < 0 || (uint64_t)len > bound)
+        return false;
+    return true;
+}
+
+static bool validate_page(SfIndex *index, SfId id, unsigned level,
+                          uint64_t remaining)
+{
+    if (id_hole(id))
+        return true;
+    SfId *ids = validate_levels[level];
+    if (!read_page_ids(index, id, ids))
+        return false;
+    if (level == 1) {
+        uint64_t needed = (remaining + SF_CHUNK_SIZE - 1) / SF_CHUNK_SIZE;
+        if (needed > SF_PAGE_IDS)
+            return false;
+        for (uint32_t j = 0; j < SF_PAGE_IDS; j++) {
+            if (j < needed) {
+                uint64_t rem = remaining - (uint64_t)j * SF_CHUNK_SIZE;
+                if (rem > SF_CHUNK_SIZE)
+                    rem = SF_CHUNK_SIZE;
+                if (!validate_data_id(index, ids[j], rem))
+                    return false;
+            } else if (!id_hole(ids[j])) {
+                return false;
+            }
+        }
+        return true;
+    }
+    uint64_t child_cap = UINT64_C(1) << (16 + 10 * (level - 1));
+    uint64_t needed = (remaining + child_cap - 1) / child_cap;
+    if (needed > SF_PAGE_IDS)
+        return false;
+    for (uint32_t j = 0; j < SF_PAGE_IDS; j++) {
+        if (j < needed) {
+            uint64_t rem = remaining - (uint64_t)j * child_cap;
+            if (rem > child_cap)
+                rem = child_cap;
+            if (!validate_page(index, ids[j], level - 1, rem))
+                return false;
+        } else if (!id_hole(ids[j])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool validate_version_tree(SfIndex *index, const SfVersion *ver)
+{
+    if (ver->depth == 0)
+        return true;
+    if (ver->size > SF_FILE_MAX || file_depth(ver->size) != ver->depth)
+        return false;
+    uint64_t cap_top =
+        UINT64_C(1) << (16 + 10 * (ver->depth - 1));
+    uint64_t top_count = (ver->size + cap_top - 1) / cap_top;
+    if (!top_count || top_count > SF_PAGE_IDS ||
+        ver->payload_len != top_count * 12)
+        return false;
+    for (uint64_t i = 0; i < top_count; i++) {
+        SfId id = id_decode(ver->payload + i * 12);
+        uint64_t rem = ver->size - i * cap_top;
+        if (rem > cap_top)
+            rem = cap_top;
+        if (ver->depth == 1) {
+            uint64_t bound = rem > SF_CHUNK_SIZE ? SF_CHUNK_SIZE : rem;
+            if (!validate_data_id(index, id, bound))
+                return false;
+        } else if (!validate_page(index, id, ver->depth - 1, rem)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Reads and validates the WAL record of one head into buf.
+static bool read_head_record(SfIndex *index, const SfIndexSlot *slot,
+                             const SfHead *head, uint8_t *buf, size_t cap,
+                             const uint8_t **value, size_t *value_len)
+{
+    if (!index->wal || index->wal->fd < 0 || !head->rec_len ||
         head->rec_len < SF_WAL_HEADER ||
-        head->rec_len > SF_WAL_RECORD_MAX || !ensure_read_buf(index) ||
-        !pread_all(index->wal->fd, index->read_buf, head->rec_len,
-                   head->rec_off))
+        head->rec_len > SF_WAL_RECORD_MAX || head->rec_len > cap ||
+        !pread_all(index->wal->fd, buf, head->rec_len, head->rec_off))
         return false;
     unsigned op = 0;
     uint64_t seq = 0;
     const uint8_t *key = NULL, *val = NULL;
     size_t key_len = 0, val_len = 0;
-    if (!sf_wal_parse_record(index->read_buf, head->rec_len, &op, &seq, &key,
-                             &key_len, &val, &val_len) ||
-        op != SF_WAL_PUT)
+    if (!sf_wal_parse_record(buf, head->rec_len, &op, &seq, &key, &key_len,
+                             &val, &val_len))
         return false;
     SfStamp stamp;
-    sf_wal_record_stamp(index->read_buf, &stamp);
+    sf_wal_record_stamp(buf, &stamp);
     if (key_len != slot->key_len || val_len != head->val_len ||
         memcmp(key, slot_key(index, slot), key_len) ||
         stamp.origin != head->stamp.origin ||
         stamp.oseq != head->stamp.oseq ||
         stamp.lamport != head->stamp.lamport ||
-        (head->kind == 3 ? index->read_buf[4] != 3
-                         : index->read_buf[4] != 1 &&
-                               index->read_buf[4] != 2))
+        (head->kind == 3 ? buf[4] != 3 : buf[4] != 1 && buf[4] != 2))
+        return false;
+    if (op != SF_WAL_PUT)
+        return false;
+    if (value)
+        *value = val;
+    if (value_len)
+        *value_len = val_len;
+    return true;
+}
+
+// Reads the WAL record of one head and returns its file content (live heads,
+// inline or legacy); large chunk trees are read by version_read_slice.
+static bool load_head(SfIndex *index, const SfIndexSlot *slot,
+                      const SfHead *head, const uint8_t **content,
+                      size_t *content_len)
+{
+    if (!head->live || !ensure_read_buf(index))
+        return false;
+    const uint8_t *val = NULL;
+    size_t val_len = 0;
+    if (!read_head_record(index, slot, head, index->read_buf,
+                          SF_WAL_RECORD_MAX, &val, &val_len))
         return false;
     if (head->kind == 2) {
         if (val_len != head->size)
@@ -374,13 +622,115 @@ static bool load_head(SfIndex *index, const SfIndexSlot *slot,
     if (head->kind != 3)
         return false;
     SfVersion ver;
-    if (!decode_version(val, val_len, &ver) || ver.size != head->size)
+    if (!decode_version(val, val_len, &ver) || ver.size != head->size ||
+        ver.depth != 0)
         return false;
     if (content)
         *content = ver.payload;
     if (content_len)
         *content_len = ver.payload_len;
     return true;
+}
+
+static uint8_t version_buf[SF_WAL_RECORD_MAX];
+
+// Reads a slice of a committed version (legacy inline, v3 inline or v3 chunk
+// tree), checking every record it touches.
+static int version_read_slice(SfIndex *index, const SfIndexSlot *slot,
+                              const SfHead *head, uint64_t offset, void *buf,
+                              size_t len, size_t *got)
+{
+    if (got)
+        *got = 0;
+    if (!head->live)
+        return SF_INDEX_READ_MISSING;
+    if (head->kind == 2) {
+        const uint8_t *content = NULL;
+        size_t clen = 0;
+        if (!load_head(index, slot, head, &content, &clen))
+            return SF_INDEX_READ_IO;
+        size_t n = 0;
+        if (offset < clen) {
+            n = clen - (size_t)offset;
+            if (n > len)
+                n = len;
+            if (n)
+                memcpy(buf, content + offset, n);
+        }
+        if (got)
+            *got = n;
+        return SF_INDEX_READ_OK;
+    }
+    if (head->kind != 3)
+        return SF_INDEX_READ_IO;
+    const uint8_t *val = NULL;
+    size_t val_len = 0;
+    if (!read_head_record(index, slot, head, version_buf, sizeof version_buf,
+                          &val, &val_len))
+        return SF_INDEX_READ_IO;
+    SfVersion ver;
+    if (!decode_version(val, val_len, &ver) || ver.size != head->size)
+        return SF_INDEX_READ_IO;
+    if (offset >= ver.size || len == 0) {
+        return SF_INDEX_READ_OK;
+    }
+    uint64_t remaining = ver.size - offset;
+    size_t want = len < remaining ? len : (size_t)remaining;
+    size_t done = 0;
+    uint8_t *out = buf;
+    while (done < want) {
+        uint64_t pos = offset + done;
+        uint64_t ci = pos / SF_CHUNK_SIZE;
+        size_t in_chunk = (size_t)(pos % SF_CHUNK_SIZE);
+        size_t take = SF_CHUNK_SIZE - in_chunk;
+        if (take > want - done)
+            take = want - done;
+        if (ver.depth == 0) {
+            memcpy(out + done, ver.payload + pos, take);
+            done += take;
+            continue;
+        }
+        SfId id = {0, 0};
+        uint64_t top_count = ver.payload_len / 12;
+        if (ver.depth == 1) {
+            if (ci < top_count)
+                id = id_decode(ver.payload + ci * 12);
+        } else {
+            uint64_t top_idx = ci >> (10 * (ver.depth - 1));
+            if (top_idx < top_count) {
+                SfId cur = id_decode(ver.payload + top_idx * 12);
+                unsigned level = ver.depth - 1;
+                SfId ids[SF_PAGE_IDS];
+                while (level > 1 && !id_hole(cur)) {
+                    if (!read_page_ids(index, cur, ids))
+                        return SF_INDEX_READ_IO;
+                    cur = ids[(ci >> (10 * (level - 1))) % SF_PAGE_IDS];
+                    level--;
+                }
+                if (!id_hole(cur)) {
+                    if (!read_page_ids(index, cur, ids))
+                        return SF_INDEX_READ_IO;
+                    id = ids[ci % SF_PAGE_IDS];
+                }
+            }
+        }
+        if (id_hole(id)) {
+            memset(out + done, 0, take);
+        } else {
+            const uint8_t *cv = NULL;
+            size_t cvl = 0;
+            if (!read_dot_chunk(index, id, &cv, &cvl))
+                return SF_INDEX_READ_IO;
+            for (size_t i = 0; i < take; i++) {
+                size_t at = in_chunk + i;
+                out[done + i] = at < cvl ? cv[at] : 0;
+            }
+        }
+        done += take;
+    }
+    if (got)
+        *got = done;
+    return SF_INDEX_READ_OK;
 }
 
 // Reads the main head's record, checks CRC, key and stamp; value is the
@@ -497,8 +847,15 @@ void sf_index_free(SfIndex *index)
     for (uint32_t i = 0; i < SF_INDEX_ORIGINS_MAX; i++)
         free(index->dots[i]);
     if (index->sessions) {
-        for (unsigned i = 0; i < SF_SESSIONS; i++)
-            free(index->sessions[i].buf);
+        for (unsigned i = 0; i < SF_SESSIONS; i++) {
+            SfSession *ss = &index->sessions[i];
+            free(ss->buf);
+            free(ss->top);
+            for (uint32_t p = 0; p < ss->page_count; p++)
+                free(ss->pages[p]);
+            free(ss->pages);
+            free(ss->page_hash);
+        }
         free(index->sessions);
     }
     memset(index, 0, sizeof *index);
@@ -1096,8 +1453,15 @@ static bool apply_v3(SfIndex *index, unsigned op, uint64_t seq,
                      const uint8_t *value, size_t value_len, uint64_t rec_off,
                      uint32_t rec_len)
 {
-    if ((op != SF_WAL_PUT && op != SF_WAL_DELETE) || !key_len ||
-        key[0] != 'p' || !valid_key(key, key_len))
+    if ((op != SF_WAL_PUT && op != SF_WAL_DELETE) || !key_len)
+        return false;
+    if (op == SF_WAL_PUT && key_len == 1 && key[0] == 'c') {
+        if (value_len > SF_CHUNK_SIZE || (value_len && !value))
+            return false;
+        index->last_seq = seq;
+        return true;
+    }
+    if (key[0] != 'p' || !valid_key(key, key_len))
         return false;
     SfVersion ver;
     memset(&ver, 0, sizeof ver);
@@ -1105,7 +1469,7 @@ static bool apply_v3(SfIndex *index, unsigned op, uint64_t seq,
     SfStamp base = {0, 0, 0};
     if (op == SF_WAL_PUT) {
         if (!value || !decode_version(value, value_len, &ver) ||
-            ver.depth != 0)
+            !validate_version_tree(index, &ver))
             return false;
         has_base = ver.has_base;
         base = ver.base;
@@ -1218,9 +1582,11 @@ bool sf_index_apply(void *ctx, unsigned op, uint64_t seq, unsigned version,
         if (!ok)
             return false;
     }
+    bool chunk = version == 3 && op == SF_WAL_PUT && key_len == 1 &&
+                 key && key[0] == 'c';
     index->dots[i][stamp->oseq - 1] =
-        (rec_off & ~(UINT64_C(1) << 63)) |
-        (version == 3 ? (UINT64_C(1) << 63) : 0);
+        (rec_off & SF_DOT_OFFSET_MASK) |
+        (version == 3 ? SF_DOT_V3 : 0) | (chunk ? SF_DOT_CHUNK : 0);
     index->vv[i] = stamp->oseq;
     if (stamp->lamport > index->lamport)
         index->lamport = stamp->lamport;
@@ -1529,13 +1895,23 @@ enum SfIndexRemote sf_index_commit_remote(SfIndex *index, SfWal *wal,
         stamp.lamport == UINT64_MAX)
         return SF_INDEX_REMOTE_REJECTED;
     if (version == 3) {
-        if ((op != SF_WAL_PUT && op != SF_WAL_DELETE) || !key_len ||
-            key[0] != 'p' || !valid_key(key, key_len))
+        if ((op != SF_WAL_PUT && op != SF_WAL_DELETE) || !key_len)
+            return SF_INDEX_REMOTE_REJECTED;
+        if (op == SF_WAL_PUT && key_len == 1 && key[0] == 'c') {
+            if (value_len > SF_CHUNK_SIZE || (value_len && !value))
+                return SF_INDEX_REMOTE_REJECTED;
+            if (!log_horizon(index, wal, 0) ||
+                !append_apply_version(index, wal, 3, &stamp, op, key, key_len,
+                                      value, value_len, NULL))
+                return SF_INDEX_REMOTE_REJECTED;
+            return SF_INDEX_REMOTE_APPLIED;
+        }
+        if (key[0] != 'p' || !valid_key(key, key_len))
             return SF_INDEX_REMOTE_REJECTED;
         if (op == SF_WAL_PUT) {
             SfVersion ver;
             if (!value || !decode_version(value, value_len, &ver) ||
-                ver.depth != 0)
+                !validate_version_tree(index, &ver))
                 return SF_INDEX_REMOTE_REJECTED;
             unsigned fmt = 0;
             if (ver.has_base && !dot_lookup(index, &ver.base, &fmt, NULL))
@@ -1881,6 +2257,22 @@ static bool append_apply_version(SfIndex *index, SfWal *wal,
     return true;
 }
 
+static bool prepare_local_stamp_nh(SfIndex *index, SfWal *wal,
+                                   SfStamp *stamp)
+{
+    if (!index || !wal || index->frozen ||
+        sf_index_retired(index, index->self, NULL) ||
+        ((!index->self || origin_slot(index, index->self) < 0) &&
+         index->origin_count == SF_INDEX_ORIGINS_MAX))
+        return false;
+    if (!sf_index_ensure_self(index, wal) || index->lamport == UINT64_MAX)
+        return false;
+    stamp->origin = index->self;
+    stamp->oseq = sf_index_vv(index, index->self) + 1;
+    stamp->lamport = index->lamport + 1;
+    return true;
+}
+
 static bool prepare_local_stamp(SfIndex *index, SfWal *wal, size_t key_len,
                                 SfStamp *stamp)
 {
@@ -1898,14 +2290,45 @@ static bool prepare_local_stamp(SfIndex *index, SfWal *wal, size_t key_len,
     return true;
 }
 
-// One v3 commit record holding the whole file inline (depth 0). No flush;
-// the caller flushes once the record and anything before it is in the WAL.
-static bool commit_file_inline(SfIndex *index, SfWal *wal, const char *path,
-                               const uint8_t *content, size_t size,
-                               bool has_base, const SfStamp *base,
-                               uint64_t mtime, uint64_t *seq_out)
+static bool dot_can_fit(const SfIndex *index, uint32_t origin, uint64_t oseq)
 {
-    if (!index || !wal || !path || (!content && size))
+    int oi = origin_slot(index, origin);
+    uint32_t cap = oi >= 0 ? index->dot_cap[oi] : 0;
+    uint32_t ncap = cap;
+    while (ncap < oseq) {
+        if (ncap > UINT32_MAX / 2)
+            return false;
+        ncap = ncap ? ncap * 2 : 8;
+    }
+    uint64_t delta = (uint64_t)(ncap - cap) * sizeof(uint64_t);
+    return index->mem_used + delta <= index->mem_cap;
+}
+
+// Appends one v3 chunk record (data chunk or page); no flush. Returns its dot.
+static bool append_chunk_record(SfIndex *index, SfWal *wal,
+                                const uint8_t *data, size_t len, SfId *id_out)
+{
+    if (!index || !wal || len > SF_CHUNK_SIZE || (len && !data))
+        return false;
+    SfStamp stamp;
+    if (!prepare_local_stamp_nh(index, wal, &stamp) ||
+        !dot_can_fit(index, stamp.origin, stamp.oseq))
+        return false;
+    if (!append_apply_version(index, wal, 3, &stamp, SF_WAL_PUT,
+                              (const uint8_t *)"c", 1, data, len, NULL))
+        return false;
+    if (id_out) {
+        id_out->origin = stamp.origin;
+        id_out->oseq = stamp.oseq;
+    }
+    return true;
+}
+
+static bool commit_file_value(SfIndex *index, SfWal *wal, const char *path,
+                              const uint8_t *value, size_t value_len,
+                              uint64_t *seq_out)
+{
+    if (!index || !wal || !path || (!value && value_len) || !value_len)
         return false;
     uint8_t key[SF_WAL_KEY_MAX];
     size_t key_len = 0;
@@ -1914,7 +2337,24 @@ static bool commit_file_inline(SfIndex *index, SfWal *wal, const char *path,
         !valid_path((const uint8_t *)path, path_len))
         return false;
     path_key_build(key, path, &key_len, sizeof key);
-    if (size > SF_INLINE_MAX)
+    if (!can_fit_now_or_compacted(index, key, key_len, true, 0, 0))
+        return false;
+    SfStamp stamp;
+    if (!prepare_local_stamp(index, wal, key_len, &stamp))
+        return false;
+    return append_apply_version(index, wal, 3, &stamp, SF_WAL_PUT, key,
+                                key_len, value, value_len, seq_out);
+}
+
+// One v3 commit record holding the whole file inline (depth 0). No flush;
+// the caller flushes once the record and anything before it is in the WAL.
+static bool commit_file_inline(SfIndex *index, SfWal *wal, const char *path,
+                               const uint8_t *content, size_t size,
+                               bool has_base, const SfStamp *base,
+                               uint64_t mtime, uint64_t *seq_out)
+{
+    if (!index || !wal || !path || (!content && size) ||
+        size > SF_INLINE_MAX)
         return false;
     size_t hdr = SF_VERSION_HEAD + (has_base ? SF_VERSION_BASE : 0);
     if (hdr + size > SF_WAL_VALUE_MAX)
@@ -1931,13 +2371,51 @@ static bool commit_file_inline(SfIndex *index, SfWal *wal, const char *path,
     }
     if (size)
         memcpy(value + hdr, content, size);
-    if (!can_fit_now_or_compacted(index, key, key_len, true, 0, 0))
+    return commit_file_value(index, wal, path, value, hdr + size, seq_out);
+}
+
+// Copies a source head's content (inline bytes or chunk-tree ids) into a new
+// commit at path: rename and conflict materialize never copy chunk data.
+static bool commit_copy_head(SfIndex *index, SfWal *wal, const char *path,
+                             const SfIndexSlot *src_slot, const SfHead *src,
+                             bool has_base, const SfStamp *base,
+                             uint64_t *seq_out)
+{
+    static uint8_t value[SF_WAL_VALUE_MAX];
+    if (src->kind == 2) {
+        const uint8_t *content = NULL;
+        size_t clen = 0;
+        if (!load_head(index, src_slot, src, &content, &clen) ||
+            clen > SF_INLINE_MAX)
+            return false;
+        return commit_file_inline(index, wal, path, content, clen, has_base,
+                                  base, (uint64_t)time(NULL), seq_out);
+    }
+    if (src->kind != 3)
         return false;
-    SfStamp stamp;
-    if (!prepare_local_stamp(index, wal, key_len, &stamp))
+    const uint8_t *val = NULL;
+    size_t val_len = 0;
+    if (!read_head_record(index, src_slot, src, version_buf,
+                          sizeof version_buf, &val, &val_len))
         return false;
-    return append_apply_version(index, wal, 3, &stamp, SF_WAL_PUT, key,
-                                key_len, value, hdr + size, seq_out);
+    SfVersion ver;
+    if (!decode_version(val, val_len, &ver) || ver.size != src->size)
+        return false;
+    size_t hdr = SF_VERSION_HEAD + (has_base ? SF_VERSION_BASE : 0);
+    if (hdr + ver.payload_len > sizeof value || hdr + ver.payload_len > SF_WAL_VALUE_MAX)
+        return false;
+    put_be64(value, ver.size);
+    put_be64(value + 8, (uint64_t)time(NULL));
+    value[16] = has_base ? 1 : 0;
+    value[17] = ver.depth;
+    if (has_base) {
+        put_be32(value + 18, base->origin);
+        put_be64(value + 22, base->oseq);
+        put_be64(value + 30, base->lamport);
+    }
+    memcpy(value + hdr, ver.payload, ver.payload_len);
+    return commit_file_value(index, wal, path, value, hdr + ver.payload_len,
+                             seq_out);
 }
 
 static bool commit_file_delete(SfIndex *index, SfWal *wal, const char *path,
@@ -1968,8 +2446,26 @@ static bool commit_file_delete(SfIndex *index, SfWal *wal, const char *path,
                                 has_base ? sizeof value : 0, seq_out);
 }
 
-static bool session_commit_one(SfIndex *index, SfWal *wal, SfSession *s,
-                               uint64_t *seq_out);
+static void session_free_storage(SfSession *s)
+{
+    free(s->buf);
+    free(s->top);
+    for (uint32_t i = 0; i < s->page_count; i++)
+        free(s->pages[i]);
+    free(s->pages);
+    free(s->page_hash);
+    s->buf = NULL;
+    s->top = NULL;
+    s->pages = NULL;
+    s->page_hash = NULL;
+    s->page_count = s->page_cap = s->hash_cap = 0;
+    s->large = false;
+    s->depth = 0;
+    s->buf_chunk = UINT64_MAX;
+    s->buf_len = 0;
+    s->buf_dirty = false;
+}
+
 static SfSession *session_find(SfIndex *index, const char *path)
 {
     if (!index->sessions || !path)
@@ -1979,6 +2475,527 @@ static SfSession *session_find(SfIndex *index, const char *path)
             !strcmp(index->sessions[i].path, path))
             return &index->sessions[i];
     return NULL;
+}
+
+static uint32_t page_hash_key(uint8_t level, uint32_t index)
+{
+    uint64_t k = ((uint64_t)level << 32) | index;
+    k ^= k >> 33;
+    k *= UINT64_C(0xff51afd7ed558ccd);
+    k ^= k >> 33;
+    return (uint32_t)k;
+}
+
+static SfDirtyPage *session_dirty_find(const SfSession *s, uint8_t level,
+                                       uint32_t index)
+{
+    if (!s->hash_cap || !s->page_hash)
+        return NULL;
+    uint32_t i = page_hash_key(level, index) % s->hash_cap;
+    while (s->page_hash[i]) {
+        SfDirtyPage *p = s->pages[s->page_hash[i] - 1];
+        if (p->level == level && p->index == index)
+            return p;
+        i = i + 1 == s->hash_cap ? 0 : i + 1;
+    }
+    return NULL;
+}
+
+static bool session_dirty_rehash(SfSession *s, uint32_t cap)
+{
+    uint32_t *grown = calloc(cap, sizeof *grown);
+    if (!grown)
+        return false;
+    for (uint32_t i = 0; i < s->page_count; i++) {
+        SfDirtyPage *p = s->pages[i];
+        uint32_t h = page_hash_key(p->level, p->index) % cap;
+        while (grown[h])
+            h = h + 1 == cap ? 0 : h + 1;
+        grown[h] = i + 1;
+    }
+    free(s->page_hash);
+    s->page_hash = grown;
+    s->hash_cap = cap;
+    return true;
+}
+
+static SfDirtyPage *session_dirty_create(SfSession *s, uint8_t level,
+                                         uint32_t index)
+{
+    if (s->page_count == s->page_cap) {
+        uint32_t cap = s->page_cap ? s->page_cap * 2 : 8;
+        SfDirtyPage **grown = realloc(s->pages, (size_t)cap * sizeof *grown);
+        if (!grown)
+            return NULL;
+        s->pages = grown;
+        s->page_cap = cap;
+    }
+    if (!s->hash_cap || (s->page_count + 1) * 2 > s->hash_cap) {
+        uint32_t cap = s->hash_cap ? s->hash_cap * 2 : 16;
+        if (!session_dirty_rehash(s, cap))
+            return NULL;
+    }
+    SfDirtyPage *p = calloc(1, sizeof *p);
+    if (!p)
+        return NULL;
+    p->level = level;
+    p->index = index;
+    s->pages[s->page_count] = p;
+    uint32_t h = page_hash_key(level, index) % s->hash_cap;
+    while (s->page_hash[h])
+        h = h + 1 == s->hash_cap ? 0 : h + 1;
+    s->page_hash[h] = s->page_count + 1;
+    s->page_count++;
+    return p;
+}
+
+static bool session_get_page_ids(SfIndex *index, SfSession *s, uint8_t level,
+                                 uint32_t page_index, SfId *ids)
+{
+    SfDirtyPage *p = session_dirty_find(s, level, page_index);
+    if (p) {
+        memcpy(ids, p->ids, sizeof p->ids);
+        return true;
+    }
+    SfId pid = {0, 0};
+    if (level == s->depth - 1) {
+        if (s->top && page_index < SF_PAGE_IDS)
+            pid = s->top[page_index];
+    } else {
+        SfId parent[SF_PAGE_IDS];
+        if (!session_get_page_ids(index, s, (uint8_t)(level + 1),
+                                  page_index >> 10, parent))
+            return false;
+        pid = parent[page_index % SF_PAGE_IDS];
+    }
+    if (id_hole(pid)) {
+        memset(ids, 0, SF_PAGE_IDS * sizeof *ids);
+        return true;
+    }
+    return read_page_ids(index, pid, ids);
+}
+
+static SfDirtyPage *session_ensure_page(SfIndex *index, SfSession *s,
+                                        uint8_t level, uint32_t page_index)
+{
+    SfDirtyPage *p = session_dirty_find(s, level, page_index);
+    if (p)
+        return p;
+    SfId ids[SF_PAGE_IDS];
+    if (!session_get_page_ids(index, s, level, page_index, ids))
+        return NULL;
+    p = session_dirty_create(s, level, page_index);
+    if (!p)
+        return NULL;
+    memcpy(p->ids, ids, sizeof p->ids);
+    return p;
+}
+
+static bool session_chunk_id(SfIndex *index, SfSession *s, uint64_t ci,
+                             SfId *id)
+{
+    id->origin = id->oseq = 0;
+    if (s->depth == 1) {
+        if (s->top && ci < SF_PAGE_IDS)
+            *id = s->top[ci];
+        return true;
+    }
+    SfId ids[SF_PAGE_IDS];
+    if (!session_get_page_ids(index, s, 1, (uint32_t)(ci >> 10), ids))
+        return false;
+    *id = ids[ci % SF_PAGE_IDS];
+    return true;
+}
+
+static bool session_set_chunk_id(SfIndex *index, SfSession *s, uint64_t ci,
+                                 SfId id)
+{
+    if (s->depth == 1) {
+        if (!s->top || ci >= SF_PAGE_IDS)
+            return false;
+        s->top[ci] = id;
+        return true;
+    }
+    SfDirtyPage *p = session_ensure_page(index, s, 1, (uint32_t)(ci >> 10));
+    if (!p)
+        return false;
+    p->ids[ci % SF_PAGE_IDS] = id;
+    return true;
+}
+
+static bool session_alloc_top(SfSession *s)
+{
+    if (!s->top) {
+        s->top = calloc(SF_PAGE_IDS, sizeof *s->top);
+        if (!s->top)
+            return false;
+    }
+    return true;
+}
+
+static bool session_grow_depth(SfIndex *index, SfSession *s, uint8_t depth)
+{
+    (void)index;
+    if (depth > SF_DEPTH_MAX)
+        return false;
+    if (!session_alloc_top(s))
+        return false;
+    while (s->depth < depth) {
+        uint8_t old = s->depth;
+        if (!old)
+            return false;
+        SfDirtyPage *p = session_dirty_create(s, old, 0);
+        if (!p)
+            return false;
+        memcpy(p->ids, s->top, sizeof p->ids);
+        memset(s->top, 0, SF_PAGE_IDS * sizeof *s->top);
+        s->depth++;
+        (void)index;
+    }
+    return true;
+}
+
+static bool session_switch_large(SfIndex *index, SfSession *s,
+                                 uint64_t new_size)
+{
+    (void)index;
+    if (s->large)
+        return true;
+    uint8_t depth = file_depth(new_size);
+    if (!depth || depth > SF_DEPTH_MAX || !session_alloc_top(s))
+        return false;
+    memset(s->top, 0, SF_PAGE_IDS * sizeof *s->top);
+    s->depth = depth;
+    s->large = true;
+    s->buf_chunk = 0;
+    uint64_t old = s->size;
+    if (old > SF_CHUNK_SIZE)
+        old = SF_CHUNK_SIZE;
+    s->buf_len = (uint32_t)old;
+    if (s->buf && old < SF_SESSION_BUF)
+        memset(s->buf + old, 0, SF_SESSION_BUF - old);
+    s->buf_dirty = true;
+    s->size = new_size;
+    s->dirty = true;
+    return true;
+}
+
+// Flushes the one chunk buffer as a chunk record and updates the tree.
+static bool flush_chunk_buffer(SfIndex *index, SfWal *wal, SfSession *s)
+{
+    if (!s->large || !s->buf_dirty)
+        return true;
+    uint64_t ci = s->buf_chunk;
+    uint64_t start = ci * SF_CHUNK_SIZE;
+    if (start >= s->size) {
+        s->buf_dirty = false;
+        s->buf_chunk = UINT64_MAX;
+        s->buf_len = 0;
+        return true;
+    }
+    uint64_t allowed = s->size - start;
+    if (allowed > SF_CHUNK_SIZE)
+        allowed = SF_CHUNK_SIZE;
+    size_t len = s->buf_len < allowed ? s->buf_len : (size_t)allowed;
+    SfId id = {0, 0};
+    if (len && !append_chunk_record(index, wal, s->buf, len, &id))
+        return false;
+    if (!session_set_chunk_id(index, s, ci, id))
+        return false;
+    if (len < SF_CHUNK_SIZE)
+        memset(s->buf + len, 0, SF_CHUNK_SIZE - len);
+    s->buf_dirty = false;
+    s->buf_chunk = UINT64_MAX;
+    s->buf_len = 0;
+    return true;
+}
+
+static int session_read_slice(SfIndex *index, SfSession *s, uint64_t offset,
+                              void *buf, size_t len, size_t *got)
+{
+    if (got)
+        *got = 0;
+    if (offset >= s->size || !len)
+        return SF_INDEX_READ_OK;
+    uint64_t remaining = s->size - offset;
+    size_t want = len < remaining ? len : (size_t)remaining;
+    uint8_t *out = buf;
+    if (!s->large) {
+        memcpy(out, s->buf + offset, want);
+        if (got)
+            *got = want;
+        return SF_INDEX_READ_OK;
+    }
+    size_t done = 0;
+    while (done < want) {
+        uint64_t pos = offset + done;
+        uint64_t ci = pos / SF_CHUNK_SIZE;
+        size_t in_chunk = (size_t)(pos % SF_CHUNK_SIZE);
+        size_t take = SF_CHUNK_SIZE - in_chunk;
+        if (take > want - done)
+            take = want - done;
+        if (s->buf_dirty && s->buf_chunk == ci) {
+            for (size_t i = 0; i < take; i++) {
+                size_t at = in_chunk + i;
+                out[done + i] = at < s->buf_len ? s->buf[at] : 0;
+            }
+        } else {
+            SfId id;
+            if (!session_chunk_id(index, s, ci, &id))
+                return SF_INDEX_READ_IO;
+            if (id_hole(id)) {
+                memset(out + done, 0, take);
+            } else {
+                const uint8_t *cv = NULL;
+                size_t cvl = 0;
+                if (!read_dot_chunk(index, id, &cv, &cvl))
+                    return SF_INDEX_READ_IO;
+                for (size_t i = 0; i < take; i++) {
+                    size_t at = in_chunk + i;
+                    out[done + i] = at < cvl ? cv[at] : 0;
+                }
+            }
+        }
+        done += take;
+    }
+    if (got)
+        *got = done;
+    return SF_INDEX_READ_OK;
+}
+
+static bool session_clear_beyond(SfIndex *index, SfSession *s,
+                                 uint64_t new_size)
+{
+    uint64_t chunks = (new_size + SF_CHUNK_SIZE - 1) / SF_CHUNK_SIZE;
+    if (s->depth == 1) {
+        if (s->top)
+            for (uint32_t i = (uint32_t)chunks; i < SF_PAGE_IDS; i++)
+                s->top[i] = (SfId){0, 0};
+        return true;
+    }
+    if (chunks > 0) {
+        uint64_t last_leaf = (chunks - 1) >> 10;
+        uint32_t keep = (uint32_t)(chunks - (last_leaf << 10));
+        if (keep < SF_PAGE_IDS) {
+            SfDirtyPage *p =
+                session_ensure_page(index, s, 1, (uint32_t)last_leaf);
+            if (!p)
+                return false;
+            for (uint32_t j = keep; j < SF_PAGE_IDS; j++)
+                p->ids[j] = (SfId){0, 0};
+        }
+    }
+    for (unsigned level = 2; level < s->depth; level++) {
+        uint64_t chunks_per_page = UINT64_C(1) << (10 * level);
+        uint64_t last_page = (chunks - 1) / chunks_per_page;
+        uint64_t child_chunks = chunks_per_page >> 10;
+        uint64_t rem = chunks - last_page * chunks_per_page;
+        uint32_t keep_children =
+            (uint32_t)((rem + child_chunks - 1) / child_chunks);
+        if (keep_children < SF_PAGE_IDS) {
+            SfDirtyPage *p = session_ensure_page(
+                index, s, (uint8_t)level, (uint32_t)last_page);
+            if (!p)
+                return false;
+            for (uint32_t j = keep_children; j < SF_PAGE_IDS; j++)
+                p->ids[j] = (SfId){0, 0};
+        }
+    }
+    uint64_t chunks_per_top = UINT64_C(1) << (10 * (s->depth - 1));
+    uint64_t top_count = (chunks + chunks_per_top - 1) / chunks_per_top;
+    if (s->top)
+        for (uint32_t i = (uint32_t)top_count; i < SF_PAGE_IDS; i++)
+            s->top[i] = (SfId){0, 0};
+    return true;
+}
+
+static bool session_lower_depth(SfIndex *index, SfWal *wal, SfSession *s,
+                                 uint8_t final_depth)
+{
+    (void)wal;
+    if (final_depth == 0 || final_depth >= s->depth)
+        return true;
+    if (final_depth == 1) {
+        uint64_t chunks = (s->size + SF_CHUNK_SIZE - 1) / SF_CHUNK_SIZE;
+        if (chunks > SF_PAGE_IDS || !s->top)
+            return false;
+        SfId *ntop = calloc(SF_PAGE_IDS, sizeof *ntop);
+        if (!ntop)
+            return false;
+        for (uint64_t i = 0; i < chunks; i++) {
+            if (!session_chunk_id(index, s, i, &ntop[i])) {
+                free(ntop);
+                return false;
+            }
+        }
+        free(s->top);
+        s->top = ntop;
+        for (uint32_t i = 0; i < s->page_count; i++)
+            free(s->pages[i]);
+        free(s->pages);
+        free(s->page_hash);
+        s->pages = NULL;
+        s->page_hash = NULL;
+        s->page_count = s->page_cap = s->hash_cap = 0;
+        s->depth = 1;
+        return true;
+    }
+    // depth 3 -> 2: top becomes the level-1 page ids.
+    uint64_t chunks = (s->size + SF_CHUNK_SIZE - 1) / SF_CHUNK_SIZE;
+    uint64_t pages = (chunks + SF_PAGE_IDS - 1) / SF_PAGE_IDS;
+    if (pages > SF_PAGE_IDS || !s->top)
+        return false;
+    SfId *ntop = calloc(SF_PAGE_IDS, sizeof *ntop);
+    if (!ntop)
+        return false;
+    for (uint64_t p = 0; p < pages; p++) {
+        SfDirtyPage *dp = session_dirty_find(s, 1, (uint32_t)p);
+        if (dp && !dp->appended) {
+            static uint8_t raw[SF_PAGE_IDS * 12];
+            for (unsigned i = 0; i < SF_PAGE_IDS; i++)
+                id_encode(raw + i * 12, dp->ids[i]);
+            if (!append_chunk_record(index, wal, raw, sizeof raw, &ntop[p])) {
+                free(ntop);
+                return false;
+            }
+            dp->appended = true;
+        } else if (dp) {
+            // Already appended during a previous attempt: find its id from
+            // the current tree's parent.
+            SfId parent[SF_PAGE_IDS];
+            if (!session_get_page_ids(index, s, 2, (uint32_t)(p >> 10),
+                                      parent)) {
+                free(ntop);
+                return false;
+            }
+            ntop[p] = parent[p % SF_PAGE_IDS];
+        } else {
+            SfId parent[SF_PAGE_IDS];
+            if (!session_get_page_ids(index, s, 2, (uint32_t)(p >> 10),
+                                      parent)) {
+                free(ntop);
+                return false;
+            }
+            ntop[p] = parent[p % SF_PAGE_IDS];
+        }
+    }
+    free(s->top);
+    s->top = ntop;
+    for (uint32_t i = 0; i < s->page_count; i++)
+        free(s->pages[i]);
+    free(s->pages);
+    free(s->page_hash);
+    s->pages = NULL;
+    s->page_hash = NULL;
+    s->page_count = s->page_cap = s->hash_cap = 0;
+    s->depth = 2;
+    return true;
+}
+
+static bool session_commit_one(SfIndex *index, SfWal *wal, SfSession *s,
+                               uint64_t *seq_out)
+{
+    if (!s || !s->used)
+        return true;
+    if (!s->large) {
+        if (!commit_file_inline(index, wal, s->path, s->buf, (size_t)s->size,
+                                s->has_base, &s->base, (uint64_t)time(NULL),
+                                seq_out) ||
+            !sf_wal_sync(wal))
+            return false;
+        session_free_storage(s);
+        memset(s, 0, sizeof *s);
+        return true;
+    }
+    if (s->size <= SF_INLINE_MAX) {
+        if (!flush_chunk_buffer(index, wal, s))
+            return false;
+        size_t got = 0;
+        if (session_read_slice(index, s, 0, s->buf, (size_t)s->size, &got) !=
+                SF_INDEX_READ_OK ||
+            got != s->size)
+            return false;
+        bool has_base = s->has_base;
+        SfStamp base = s->base;
+        uint64_t seq = 0;
+        bool ok = commit_file_inline(index, wal, s->path, s->buf,
+                                     (size_t)s->size, has_base, &base,
+                                     (uint64_t)time(NULL), seq_out ? seq_out
+                                                                   : &seq) &&
+                  sf_wal_sync(wal);
+        if (!ok)
+            return false;
+        session_free_storage(s);
+        memset(s, 0, sizeof *s);
+        return true;
+    }
+    if (!flush_chunk_buffer(index, wal, s))
+        return false;
+    uint8_t fd = file_depth(s->size);
+    if (!fd || fd > SF_DEPTH_MAX)
+        return false;
+    if (fd > s->depth && !session_grow_depth(index, s, fd))
+        return false;
+    if (fd < s->depth && !session_lower_depth(index, wal, s, fd))
+        return false;
+    if (fd >= 2) {
+        uint64_t chunks = (s->size + SF_CHUNK_SIZE - 1) / SF_CHUNK_SIZE;
+        for (uint8_t level = 1; level < fd; level++) {
+            uint64_t chunks_per_page = UINT64_C(1) << (10 * level);
+            uint64_t needed_pages = (chunks + chunks_per_page - 1) /
+                                    chunks_per_page;
+            for (uint32_t pi = 0; pi < s->page_count; pi++) {
+                SfDirtyPage *p = s->pages[pi];
+                if (p->level != level || p->appended ||
+                    p->index >= needed_pages)
+                    continue;
+                static uint8_t raw[SF_PAGE_IDS * 12];
+                for (unsigned i = 0; i < SF_PAGE_IDS; i++)
+                    id_encode(raw + i * 12, p->ids[i]);
+                SfId id;
+                if (!append_chunk_record(index, wal, raw, sizeof raw, &id))
+                    return false;
+                p->appended = true;
+                if (level == fd - 1) {
+                    if (p->index >= SF_PAGE_IDS || !s->top)
+                        return false;
+                    s->top[p->index] = id;
+                } else {
+                    SfDirtyPage *par = session_ensure_page(
+                        index, s, (uint8_t)(level + 1), p->index >> 10);
+                    if (!par)
+                        return false;
+                    par->ids[p->index % SF_PAGE_IDS] = id;
+                }
+            }
+        }
+    }
+    uint64_t cap_top = UINT64_C(1) << (16 + 10 * (fd - 1));
+    uint64_t top_count = (s->size + cap_top - 1) / cap_top;
+    size_t hdr = SF_VERSION_HEAD + (s->has_base ? SF_VERSION_BASE : 0);
+    size_t payload = (size_t)(top_count * 12);
+    if (top_count > SF_PAGE_IDS || hdr + payload > SF_WAL_VALUE_MAX ||
+        !s->top)
+        return false;
+    static uint8_t value[SF_WAL_VALUE_MAX];
+    put_be64(value, s->size);
+    put_be64(value + 8, (uint64_t)time(NULL));
+    value[16] = s->has_base ? 1 : 0;
+    value[17] = fd;
+    if (s->has_base) {
+        put_be32(value + 18, s->base.origin);
+        put_be64(value + 22, s->base.oseq);
+        put_be64(value + 30, s->base.lamport);
+    }
+    for (uint64_t i = 0; i < top_count; i++)
+        id_encode(value + hdr + i * 12, s->top[i]);
+    if (!commit_file_value(index, wal, s->path, value, hdr + payload,
+                           seq_out) ||
+        !sf_wal_sync(wal))
+        return false;
+    session_free_storage(s);
+    memset(s, 0, sizeof *s);
+    return true;
 }
 
 static SfSession *session_open(SfIndex *index, SfWal *wal, const char *path)
@@ -1997,58 +3014,112 @@ static SfSession *session_open(SfIndex *index, SfWal *wal, const char *path)
             slot = &index->sessions[i];
     if (!slot) {
         for (unsigned i = 0; i < SF_SESSIONS; i++) {
-            SfSession *s = &index->sessions[i];
-            if (!slot || s->lru < slot->lru)
-                slot = s;
+            SfSession *ss = &index->sessions[i];
+            if (!slot || ss->lru < slot->lru)
+                slot = ss;
         }
         if (!session_commit_one(index, wal, slot, NULL))
             return NULL;
     }
     SfIndexSlot *key_slot = NULL;
     bool exists = find_path_slot(index, path, &key_slot);
-    uint64_t size = 0;
-    const uint8_t *old = NULL;
-    size_t old_len = 0;
-    bool live = exists && key_slot->live;
-    if (live && key_slot->size) {
-        uint32_t mi = slot_main_index(key_slot);
-        if (!load_head(index, key_slot, &key_slot->heads[mi], &old, &old_len))
-            return NULL;
-        size = old_len;
-    }
-    uint8_t *buf = malloc(SF_WAL_VALUE_MAX);
+    SfHead *base_head = NULL;
+    if (exists && key_slot->head_count)
+        base_head = &key_slot->heads[slot_main_index(key_slot)];
+    uint8_t *buf = malloc(SF_SESSION_BUF);
     if (!buf)
         return NULL;
-    if (live && old_len)
-        memcpy(buf, old, old_len);
+    memset(buf, 0, SF_SESSION_BUF);
     memset(slot, 0, sizeof *slot);
+    slot->buf = buf;
+    slot->buf_chunk = UINT64_MAX;
     slot->used = true;
     slot->dirty = true;
     snprintf(slot->path, sizeof slot->path, "%s", path);
-    slot->buf = buf;
-    slot->size = size;
     if (exists && key_slot->head_count) {
         slot->has_base = true;
-        slot->base = key_slot->heads[slot_main_index(key_slot)].stamp;
+        slot->base = base_head->stamp;
+    }
+    if (base_head && base_head->live && base_head->size > 0) {
+        uint64_t size = base_head->size;
+        if (size > SF_FILE_MAX) {
+            session_free_storage(slot);
+            memset(slot, 0, sizeof *slot);
+            return NULL;
+        }
+        if (base_head->kind == 3) {
+            const uint8_t *val = NULL;
+            size_t val_len = 0;
+            if (!read_head_record(index, key_slot, base_head, version_buf,
+                                  sizeof version_buf, &val, &val_len)) {
+                session_free_storage(slot);
+                memset(slot, 0, sizeof *slot);
+                return NULL;
+            }
+            SfVersion ver;
+            if (!decode_version(val, val_len, &ver) || ver.size != size) {
+                session_free_storage(slot);
+                memset(slot, 0, sizeof *slot);
+                return NULL;
+            }
+            if (ver.depth == 0) {
+                if (ver.payload_len > SF_SESSION_BUF) {
+                    session_free_storage(slot);
+                    memset(slot, 0, sizeof *slot);
+                    return NULL;
+                }
+                memcpy(slot->buf, ver.payload, ver.payload_len);
+                slot->size = size;
+            } else {
+                if (!session_alloc_top(slot)) {
+                    session_free_storage(slot);
+                    memset(slot, 0, sizeof *slot);
+                    return NULL;
+                }
+                memset(slot->top, 0, SF_PAGE_IDS * sizeof *slot->top);
+                uint64_t top_count = ver.payload_len / 12;
+                if (top_count > SF_PAGE_IDS) {
+                    session_free_storage(slot);
+                    memset(slot, 0, sizeof *slot);
+                    return NULL;
+                }
+                for (uint64_t i = 0; i < top_count; i++)
+                    slot->top[i] = id_decode(ver.payload + i * 12);
+                slot->large = true;
+                slot->depth = ver.depth;
+                slot->size = size;
+            }
+        } else {
+            const uint8_t *content = NULL;
+            size_t clen = 0;
+            if (!load_head(index, key_slot, base_head, &content, &clen) ||
+                clen > SF_SESSION_BUF) {
+                session_free_storage(slot);
+                memset(slot, 0, sizeof *slot);
+                return NULL;
+            }
+            memcpy(slot->buf, content, clen);
+            slot->size = size;
+            if (size > SF_INLINE_MAX) {
+                // Legacy v2 value larger than the v3 inline limit: keep it as
+                // chunk 0 in a depth-1 tree.
+                if (!session_alloc_top(slot)) {
+                    session_free_storage(slot);
+                    memset(slot, 0, sizeof *slot);
+                    return NULL;
+                }
+                memset(slot->top, 0, SF_PAGE_IDS * sizeof *slot->top);
+                slot->large = true;
+                slot->depth = 1;
+                slot->buf_chunk = 0;
+                slot->buf_len = (uint32_t)clen;
+                slot->buf_dirty = true;
+            }
+        }
     }
     slot->lru = ++index->session_clock;
     slot->last_used_ms = sf_index_now_ms();
     return slot;
-}
-
-static bool session_commit_one(SfIndex *index, SfWal *wal, SfSession *s,
-                               uint64_t *seq_out)
-{
-    if (!s || !s->used)
-        return true;
-    if (!commit_file_inline(index, wal, s->path, s->buf, (size_t)s->size,
-                            s->has_base, &s->base, (uint64_t)time(NULL),
-                            seq_out) ||
-        !sf_wal_sync(wal))
-        return false;
-    free(s->buf);
-    memset(s, 0, sizeof *s);
-    return true;
 }
 
 // Writing to a conflict name first renames that head to a real file of the
@@ -2059,23 +3130,12 @@ static bool materialize_conflict(SfIndex *index, SfWal *wal, const char *path)
     SfIndexSlot *cslot = NULL;
     uint32_t hidx = 0;
     if (!resolve_conflict(index, path, &cslot, &hidx))
-        return true; // real path or not a conflict name
-    const SfHead *head = &cslot->heads[hidx];
-    SfStamp source_stamp = head->stamp;
+        return true;
+    const SfHead head = cslot->heads[hidx];
     char source_orig[SF_WAL_KEY_MAX];
     size_t olen = cslot->key_len - 1;
     memcpy(source_orig, slot_key(index, cslot) + 1, olen);
     source_orig[olen] = 0;
-    const uint8_t *content = NULL;
-    size_t size = 0;
-    if (head->size) {
-        if (!load_head(index, cslot, head, &content, &size) ||
-            size > SF_INLINE_MAX)
-            return false;
-    }
-    static uint8_t copy[SF_INLINE_MAX];
-    if (size)
-        memcpy(copy, content, size);
     SfIndexSlot *tslot = NULL;
     bool has_base = false;
     SfStamp base = {0, 0, 0};
@@ -2083,11 +3143,10 @@ static bool materialize_conflict(SfIndex *index, SfWal *wal, const char *path)
         base = tslot->heads[slot_main_index(tslot)].stamp;
         has_base = true;
     }
-    if (!commit_file_inline(index, wal, path, size ? copy : NULL, size,
-                            has_base, has_base ? &base : NULL,
-                            (uint64_t)time(NULL), NULL))
+    if (!commit_copy_head(index, wal, path, cslot, &head, has_base,
+                          has_base ? &base : NULL, NULL))
         return false;
-    return commit_file_delete(index, wal, source_orig, true, &source_stamp,
+    return commit_file_delete(index, wal, source_orig, true, &head.stamp,
                               NULL);
 }
 
@@ -2095,7 +3154,7 @@ bool sf_index_stage_write(SfIndex *index, SfWal *wal, const char *path,
                           uint64_t offset, const void *data, size_t len)
 {
     if (!index || !wal || !path || (len && !data) ||
-        offset > SF_INLINE_MAX || len > SF_INLINE_MAX - offset)
+        offset > SF_FILE_MAX || len > SF_FILE_MAX - offset)
         return false;
     size_t path_len = strlen(path);
     if (!valid_path((const uint8_t *)path, path_len) ||
@@ -2109,22 +3168,119 @@ bool sf_index_stage_write(SfIndex *index, SfWal *wal, const char *path,
     if (!s)
         return false;
     uint64_t end = offset + len;
-    if (offset > s->size)
-        memset(s->buf + s->size, 0, (size_t)(offset - s->size));
-    if (len)
-        memcpy(s->buf + offset, data, len);
+    if (end < s->size)
+        end = s->size;
+    if (!s->large && end <= SF_INLINE_MAX) {
+        if (offset > s->size)
+            memset(s->buf + s->size, 0, (size_t)(offset - s->size));
+        if (len)
+            memcpy(s->buf + offset, data, len);
+        if (end > s->size)
+            s->size = end;
+        s->dirty = true;
+        s->lru = ++index->session_clock;
+        s->last_used_ms = sf_index_now_ms();
+        return true;
+    }
+    if (!s->large) {
+        if (!session_switch_large(index, s, end))
+            return false;
+    } else if (end > s->size) {
+        s->size = end;
+    }
     if (end > s->size)
         s->size = end;
+    uint8_t nd = file_depth(s->size);
+    if (nd > s->depth && !session_grow_depth(index, s, nd))
+        return false;
+    if (len) {
+        uint64_t first = offset / SF_CHUNK_SIZE;
+        uint64_t last = (offset + len - 1) / SF_CHUNK_SIZE;
+        size_t at = 0;
+        for (uint64_t ci = first; ci <= last; ci++) {
+            if (s->buf_dirty && s->buf_chunk != ci) {
+                if (!flush_chunk_buffer(index, wal, s))
+                    return false;
+            }
+            if (!s->buf_dirty || s->buf_chunk != ci) {
+                memset(s->buf, 0, SF_CHUNK_SIZE);
+                SfId id;
+                if (!session_chunk_id(index, s, ci, &id))
+                    return false;
+                s->buf_chunk = ci;
+                s->buf_len = 0;
+                s->buf_dirty = false;
+                if (!id_hole(id)) {
+                    const uint8_t *cv = NULL;
+                    size_t cvl = 0;
+                    if (!read_dot_chunk(index, id, &cv, &cvl))
+                        return false;
+                    if (cvl > SF_CHUNK_SIZE)
+                        return false;
+                    memcpy(s->buf, cv, cvl);
+                    s->buf_len = (uint32_t)cvl;
+                }
+            }
+            uint64_t chunk_start = ci * SF_CHUNK_SIZE;
+            uint64_t local = (offset > chunk_start ? offset : chunk_start) -
+                             chunk_start;
+            uint64_t part = end - (chunk_start + local);
+            if (part > SF_CHUNK_SIZE - local)
+                part = SF_CHUNK_SIZE - local;
+            if (part > len - at)
+                part = len - at;
+            if (local + part > s->buf_len)
+                s->buf_len = (uint32_t)(local + part);
+            memcpy(s->buf + local, (const uint8_t *)data + at, (size_t)part);
+            s->buf_dirty = true;
+            at += (size_t)part;
+        }
+    }
     s->dirty = true;
     s->lru = ++index->session_clock;
     s->last_used_ms = sf_index_now_ms();
     return true;
 }
 
+static bool session_large_to_small(SfIndex *index, SfWal *wal, SfSession *s,
+                                   uint64_t new_size)
+{
+    if (!s->large)
+        return true;
+    if (!flush_chunk_buffer(index, wal, s))
+        return false;
+    if (new_size > SF_SESSION_BUF)
+        return false;
+    size_t got = 0;
+    if (session_read_slice(index, s, 0, s->buf, (size_t)new_size, &got) !=
+            SF_INDEX_READ_OK ||
+        got != new_size)
+        return false;
+    if (new_size < SF_SESSION_BUF)
+        memset(s->buf + new_size, 0, (size_t)(SF_SESSION_BUF - new_size));
+    free(s->top);
+    s->top = NULL;
+    for (uint32_t i = 0; i < s->page_count; i++)
+        free(s->pages[i]);
+    free(s->pages);
+    free(s->page_hash);
+    s->pages = NULL;
+    s->page_hash = NULL;
+    s->page_count = s->page_cap = s->hash_cap = 0;
+    s->large = false;
+    s->depth = 0;
+    s->buf_chunk = UINT64_MAX;
+    s->buf_len = 0;
+    s->buf_dirty = false;
+    s->size = new_size;
+    s->dirty = true;
+    return true;
+}
+
 bool sf_index_stage_truncate(SfIndex *index, SfWal *wal, const char *path,
                              uint64_t size)
 {
-    if (!index || !wal || !path || size > SF_INLINE_MAX)
+    if (!index || !wal || !path || size > SF_FILE_MAX)
         return false;
     size_t path_len = strlen(path);
     if (!valid_path((const uint8_t *)path, path_len) ||
@@ -2137,15 +3293,77 @@ bool sf_index_stage_truncate(SfIndex *index, SfWal *wal, const char *path,
     SfSession *s = session_find(index, path);
     if (!s) {
         SfIndexSlot *slot = NULL;
-        if (!find_path_slot(index, path, &slot) || !slot->live)
+        if (!find_path_slot(index, path, &slot) || !slot->live ||
+            !slot->head_count)
             return false;
         s = session_open(index, wal, path);
         if (!s)
             return false;
     }
-    if (size > s->size)
-        memset(s->buf + s->size, 0, (size_t)(size - s->size));
+    if (!s->large && size <= SF_INLINE_MAX) {
+        if (size > s->size)
+            memset(s->buf + s->size, 0, (size_t)(size - s->size));
+        else if (size < s->size)
+            memset(s->buf + size, 0, (size_t)(s->size - size));
+        s->size = size;
+        s->dirty = true;
+        s->lru = ++index->session_clock;
+        s->last_used_ms = sf_index_now_ms();
+        return true;
+    }
+    if (!s->large) {
+        uint64_t old = s->size;
+        if (!session_switch_large(index, s, size))
+            return false;
+        (void)old;
+    } else if (size <= SF_INLINE_MAX) {
+        if (!session_large_to_small(index, wal, s, size))
+            return false;
+        s->lru = ++index->session_clock;
+        s->last_used_ms = sf_index_now_ms();
+        return true;
+    }
+    uint64_t old_size = s->size;
+    if (size > old_size) {
+        s->size = size;
+        uint8_t nd = file_depth(size);
+        if (nd > s->depth && !session_grow_depth(index, s, nd))
+            return false;
+        s->dirty = true;
+        s->lru = ++index->session_clock;
+        s->last_used_ms = sf_index_now_ms();
+        return true;
+    }
+    if (size == old_size) {
+        s->dirty = true;
+        return true;
+    }
+    // Shrink inside the large representation.
     s->size = size;
+    if (!flush_chunk_buffer(index, wal, s))
+        return false;
+    if (!session_clear_beyond(index, s, size))
+        return false;
+    if (size % SF_CHUNK_SIZE != 0) {
+        uint64_t last = size / SF_CHUNK_SIZE;
+        uint64_t allowed = size - last * SF_CHUNK_SIZE;
+        SfId id;
+        if (!session_chunk_id(index, s, last, &id))
+            return false;
+        if (!id_hole(id)) {
+            const uint8_t *cv = NULL;
+            size_t cvl = 0;
+            if (!read_dot_chunk(index, id, &cv, &cvl))
+                return false;
+            if (cvl > allowed) {
+                memset(s->buf, 0, SF_CHUNK_SIZE);
+                memcpy(s->buf, cv, (size_t)allowed);
+                s->buf_len = (uint32_t)allowed;
+                s->buf_chunk = last;
+                s->buf_dirty = true;
+            }
+        }
+    }
     s->dirty = true;
     s->lru = ++index->session_clock;
     s->last_used_ms = sf_index_now_ms();
@@ -2548,14 +3766,7 @@ bool sf_index_rename(SfIndex *index, SfWal *wal, const char *from,
         return false;
     }
     SfStamp source_stamp = sslot->heads[shidx].stamp;
-    const uint8_t *content = NULL;
-    size_t size = 0;
-    if (sslot->heads[shidx].size &&
-        (!load_head(index, sslot, &sslot->heads[shidx], &content, &size) ||
-         size > SF_INLINE_MAX))
-        return false;
-    if (!sslot->heads[shidx].size)
-        size = 0;
+    SfHead source_head = sslot->heads[shidx];
     // Target: a real existing head, a hidden tombstone, or a conflict head.
     SfIndexSlot *tslot = NULL;
     uint32_t thidx = 0;
@@ -2580,15 +3791,10 @@ bool sf_index_rename(SfIndex *index, SfWal *wal, const char *from,
             target_has_base = true;
         }
     }
-    // Read source content into a safe copy before committing moves slots.
-    static uint8_t copy[SF_INLINE_MAX];
-    if (size)
-        memcpy(copy, content, size);
     uint64_t dummy = 0;
-    if (!commit_file_inline(index, wal, to, size ? copy : NULL, size,
-                            target_has_base, target_has_base ? &target_stamp
-                                                            : NULL,
-                            (uint64_t)time(NULL), seq_out))
+    if (!commit_copy_head(index, wal, to, sslot, &source_head,
+                          target_has_base,
+                          target_has_base ? &target_stamp : NULL, seq_out))
         return false;
     if (source_real) {
         if (!commit_file_delete(index, wal, from, true, &source_stamp, seq_out))
@@ -2636,10 +3842,14 @@ bool sf_index_lookup(const SfIndex *index, const char *path,
         return false;
     SfSession *s = session_find((SfIndex *)index, path);
     if (s) {
-        if (s->size > SF_WAL_VALUE_MAX || !ensure_read_buf((SfIndex *)index))
+        if (s->size > 65536 || !ensure_read_buf((SfIndex *)index))
             return false;
-        if (s->size)
-            memcpy(((SfIndex *)index)->read_buf, s->buf, (size_t)s->size);
+        size_t got = 0;
+        if (session_read_slice((SfIndex *)index, s, 0,
+                               ((SfIndex *)index)->read_buf, (size_t)s->size,
+                               &got) != SF_INDEX_READ_OK ||
+            got != s->size)
+            return false;
         *value = ((SfIndex *)index)->read_buf;
         *value_len = (size_t)s->size;
         return true;
@@ -2648,12 +3858,16 @@ bool sf_index_lookup(const SfIndex *index, const char *path,
     SfHead *head = NULL;
     if (!resolve_file_head((SfIndex *)index, path, &slot, &head))
         return false;
-    const uint8_t *val = NULL;
-    size_t val_len = 0;
-    if (!load_head((SfIndex *)index, slot, head, &val, &val_len))
+    if (head->size > 65536 || !ensure_read_buf((SfIndex *)index))
         return false;
-    *value = val;
-    *value_len = val_len;
+    size_t got = 0;
+    if (version_read_slice((SfIndex *)index, slot, head, 0,
+                           ((SfIndex *)index)->read_buf, (size_t)head->size,
+                           &got) != SF_INDEX_READ_OK ||
+        got != head->size)
+        return false;
+    *value = ((SfIndex *)index)->read_buf;
+    *value_len = (size_t)head->size;
     return true;
 }
 
@@ -2668,39 +3882,15 @@ int sf_index_read(const SfIndex *index, const char *path, uint64_t offset,
     if (!valid_path((const uint8_t *)path, path_len) ||
         path_len + 1 > SF_WAL_KEY_MAX)
         return SF_INDEX_READ_MISSING;
-    SfSession *s =
-        session_find((SfIndex *)index, path);
-    if (s) {
-        size_t n = 0;
-        if (offset < s->size) {
-            uint64_t available = s->size - offset;
-            n = available < len ? (size_t)available : len;
-            if (n)
-                memcpy(buf, s->buf + (size_t)offset, n);
-        }
-        if (got)
-            *got = n;
-        return SF_INDEX_READ_OK;
-    }
+    SfSession *s = session_find((SfIndex *)index, path);
+    if (s)
+        return session_read_slice((SfIndex *)index, s, offset, buf, len, got);
     SfIndexSlot *slot = NULL;
     SfHead *head = NULL;
     if (!resolve_file_head((SfIndex *)index, path, &slot, &head))
         return SF_INDEX_READ_MISSING;
-    const uint8_t *val = NULL;
-    size_t val_len = 0;
-    if (!load_head((SfIndex *)index, slot, head, &val, &val_len))
-        return SF_INDEX_READ_IO;
-    size_t n = 0;
-    if (offset < val_len) {
-        n = val_len - (size_t)offset;
-        if (n > len)
-            n = len;
-        if (n)
-            memcpy(buf, val + (size_t)offset, n);
-    }
-    if (got)
-        *got = n;
-    return SF_INDEX_READ_OK;
+    return version_read_slice((SfIndex *)index, slot, head, offset, buf, len,
+                              got);
 }
 
 bool sf_index_size(const SfIndex *index, const char *path, uint64_t *size)

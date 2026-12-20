@@ -340,7 +340,8 @@ sh mesh.sh 30 42                                           # 3-node test (needs 
 | Echo | A link replays the sender's whole log, including records the receiver wrote itself; those are dropped as duplicates on arrival | Each link replays the log in order (Bayou anti-entropy). Skipping them needs a skip frame in the protocol (not implemented). The TCP echo runs after a catch-up, never alongside it |
 | Nodes gone for good | Hold back tombstone GC until the operator runs `semfsd --retire` (see [semfsd](#semfsd-filesystem--sync)). Retire is safe only if the node is really dead and all its writes have spread | Same as Cassandra's `removenode`. A node that turns out to be alive becomes read-only; it rejoins with a new WAL |
 | Conflicts | Concurrent committed versions of a file are never dropped: they stay as heads; the highest stamp shows under the path and the others under `.sync-conflict-YYYYMMDD-HHMMSS-origin.ext` names (identical on every node). A real path of the same name hides a derived one; `semfsd --conflicts` lists it. Legacy v2 records still resolve among themselves by last-writer-wins | File contents are not merged at the byte level |
-| File size | One file is at most 65,498 bytes in this release (inline in its commit record); larger files arrive with the chunk stage | `SF_INLINE_MAX`; writes past it return `EFBIG`/an error |
+| File size | Files up to `SF_FILE_MAX` (64 TiB) are stored as immutable 64 KiB chunks in a 1-3 level tree; the commit holds inline bytes up to 65,498 B or tree ids. A 1-byte change writes one chunk, at most two pages and the commit | Writes past `SF_FILE_MAX` are refused (`EFBIG`/error) |
+| Retained chunks | Online, every chunk record stays in the log, even when replaced or orphaned by a crashed session; there is no online reclaim | The log grows with every changed chunk until the offline reclaim step; a 1-byte change costs about 78 KB for good |
 | Sessions | At most 64 open sessions per node (one per path; opening one more commits the least recently used); a session idle for 30 s commits, and a clean shutdown commits all. A crash loses writes staged in a session that had not committed | Protocol commit points above. A client that closes its connection without clunking or fsyncing waits for the idle timeout or shutdown |
 | Concurrent writes in a session | Two local writers of one path share its session (last staged write wins per byte); another node's commit is not merged, only overwritten or overwriting at commit | One session per path per node |
 | Concurrent rename | Rename is write new name + delete old name. Two nodes renaming the same file at once can produce two copies | No data is lost (Kleppmann et al. 2022 discuss an atomic move operation) |
@@ -359,14 +360,14 @@ The index holds one slot per path/tag/edge (deleted ones stay until tombstone GC
 | Setting | Default | Meaning |
 |---|---|---|
 | `--index-mem BYTES` | 25% of physical RAM, at least 64 MiB, at most 1 GiB on 32-bit | Cap on all index heap memory. Past it writes fail as index full before the WAL append; a log needing more than the cap fails to open |
-| `SF_WAL_VALUE_MAX` | 64 KiB | Maximum size of one record value (4 KiB to 16 MiB); a file is limited to `SF_INLINE_MAX` = `SF_WAL_VALUE_MAX - 38` (65,498 B) in this release. Must be the same on all syncing nodes: a node with a smaller limit rejects larger records (fail-closed) |
+| `SF_WAL_VALUE_MAX` | 64 KiB | Maximum size of one record value (4 KiB to 16 MiB): chunk 0..64 KiB, inline file up to `SF_INLINE_MAX` = `SF_WAL_VALUE_MAX - 38` (65,498 B). Must be the same on all syncing nodes: a node with a smaller limit rejects larger records (fail-closed) |
 
 ```sh
-make -C semfs clean
-make -C semfs semfsd CPPFLAGS="-DSF_WAL_VALUE_MAX=1048576 -DSF_INDEX_VALUE_BYTES=67108864"
+make -C semfs semfsd CPPFLAGS="-DSF_WAL_VALUE_MAX=1048576"
+./semfs/semfsd --wal W --socket S --index-mem 67108864
 ```
 
-Static memory per process is roughly `SF_INDEX_VALUE_BYTES + SF_INDEX_KEY_BYTES + 48 × SF_INDEX_MAX_ENTRIES + 4 × SF_WAL_VALUE_MAX` (40-byte slot + 2 hash buckets of 4 bytes per entry; default ≈ 4.7 MB).
+Index memory is the heap cap above; sessions add up to 64 x (64 KiB buffer + dirty pages) per node.
 
 ## Security
 
@@ -417,7 +418,7 @@ etherforge/
 ## Development conventions
 
 - Language: C11 + POSIX.1-2008, with a C99 fallback for old compilers. No compiler extensions, no new dependencies.
-- Memory: no heap on the hot path. Fixed-size buffers, explicit limits in headers.
+- Memory: packet/replay buffers are fixed; heap is allocated only when the index grows, by doubling, bounded by `--index-mem`, failure handled as index full.
 - Errors: fail-closed. Functions return `bool` or an enum. Input is rejected before it reaches the WAL.
 - Tests first: every bug fix comes with a regression test. Before finishing, run `make test WERROR=-Werror` and the sanitizers on all modules. For portability changes, repeat on Linux and BSD.
 - Comments: explain why, not what. Mark shortcuts as `shortcut: <limit>, <when to replace>`.

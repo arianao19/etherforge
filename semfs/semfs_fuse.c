@@ -155,8 +155,8 @@ static int semfs_write(const char *path, const char *buf, size_t size,
 {
     if (offset < 0)
         return -EINVAL;
-    if ((uint64_t)offset > SF_INLINE_MAX ||
-        size > SF_INLINE_MAX - (size_t)offset)
+    if ((uint64_t)offset > SF_FILE_MAX ||
+        size > SF_FILE_MAX - (size_t)offset)
         return -EFBIG;
     int rc = fi && fi->fh
                  ? sf_p9c_write_handle(&client, (uint32_t)fi->fh,
@@ -171,7 +171,7 @@ static int semfs_truncate(const char *path, off_t size,
 {
     if (size < 0)
         return -EINVAL;
-    if ((uint64_t)size > SF_INLINE_MAX)
+    if ((uint64_t)size > SF_FILE_MAX)
         return -EFBIG;
     return fi && fi->fh
                ? sf_p9c_truncate_handle(&client, (uint32_t)fi->fh,

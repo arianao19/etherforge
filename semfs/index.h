@@ -32,6 +32,7 @@ enum {
 };
 // Largest inline (depth 0) file: a full record minus header with a base.
 #define SF_INLINE_MAX (SF_WAL_VALUE_MAX - SF_VERSION_HEAD_BASE)
+#define SF_FILE_MAX (UINT64_C(1) << SF_FILE_MAX_SHIFT)
 _Static_assert(SF_WAL_VALUE_MAX >= 4096 && SF_INLINE_MAX > 0,
                "record must hold a version header and content");
 
