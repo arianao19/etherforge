@@ -163,7 +163,7 @@ static void done(void)
 
 typedef struct {
     uint32_t type, mode, nlink, uid, gid;
-    uint64_t size, fileid, mtime;
+    uint64_t size, fileid, mtime, ctime;
 } Fattr;
 
 static Fattr rfattr(void)
@@ -181,8 +181,10 @@ static Fattr rfattr(void)
     a.fileid = r64();
     uint64_t atime = r64();
     a.mtime = r64();
-    assert(r64() == a.mtime && atime == a.mtime);
+    a.ctime = r64();
+    assert(atime == a.mtime);
     assert((a.mtime & 0xffffffffu) < 1000000000u);
+    assert((a.ctime & 0xffffffffu) < 1000000000u);
     return a;
 }
 
@@ -218,6 +220,46 @@ typedef struct {
     uint8_t bytes[64];
     size_t len;
 } Fh;
+
+static void be64_test(uint8_t *p, uint64_t v)
+{
+    for (unsigned i = 0; i < 8; i++)
+        p[i] = (uint8_t)(v >> (56 - 8 * i));
+}
+
+static void remote_v3_nfs(uint32_t origin, uint64_t oseq, uint64_t lamport,
+                          const char *path, const char *data, size_t len,
+                          uint64_t mtime)
+{
+    char scratch[64];
+    snprintf(scratch, sizeof scratch, "/tmp/semfs-nfs-peer-XXXXXX");
+    int fd = mkstemp(scratch);
+    assert(fd >= 0 && close(fd) == 0 && unlink(scratch) == 0);
+    SfWal peer;
+    assert(sf_wal_open(&peer, scratch, true, true));
+    static uint8_t value[SF_WAL_VALUE_MAX];
+    size_t hdr = SF_VERSION_HEAD;
+    be64_test(value, len);
+    be64_test(value + 8, mtime);
+    value[16] = 0;
+    value[17] = 0;
+    memcpy(value + hdr, data, len);
+    uint8_t key[SF_WAL_KEY_MAX];
+    size_t plen = strlen(path);
+    key[0] = 'p';
+    memcpy(key + 1, path, plen);
+    SfStamp stamp = {origin, oseq, lamport};
+    assert(sf_wal_append_version(&peer, 3, &stamp, SF_WAL_PUT, key, plen + 1,
+                                 value, hdr + len, NULL));
+    static uint8_t record[SF_WAL_RECORD_MAX];
+    size_t rlen = 0;
+    assert(sf_wal_read(&peer, 1, record, sizeof record, &rlen));
+    assert(sf_index_commit_remote(&index_store, &wal, record, rlen) ==
+           SF_INDEX_REMOTE_APPLIED);
+    assert(sf_wal_close(&peer) && unlink(scratch) == 0);
+}
+
+
 
 static void wfh(const Fh *fh)
 {
@@ -724,6 +766,38 @@ static void test_mount_portmap(void)
     done();
 }
 
+static void test_long_conflict_handle(const Fh *root)
+{
+    Fh dir;
+    assert(make(root, "ld", 3, 0, -1, &dir) == OK);
+    remote_v3_nfs(101, 1, 1, "/ld/report.txt", "one", 3, 1000000000);
+    remote_v3_nfs(202, 1, 2, "/ld/report.txt", "two", 3, 1000000000);
+    SfIndexEntry entries[4];
+    size_t count = 0;
+    assert(sf_index_list(&index_store, "/ld", entries, 4, &count));
+    char base[256];
+    size_t base_len = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (entries[i].name_len < sizeof base - 1) {
+            memcpy(base, entries[i].name, entries[i].name_len);
+            base[entries[i].name_len] = 0;
+            if (strstr(base, ".sync-conflict-")) {
+                base_len = entries[i].name_len;
+                break;
+            }
+        }
+    }
+    assert(base_len && strlen("/ld/") + base_len > 45);
+    Fh fh;
+    assert(lookup(&dir, base, base_len, &fh) == OK && fh.len == 64);
+    Fattr a;
+    assert(getattr(&fh, &a) == OK && a.size == 3);
+    expect_content(&fh, "one");
+    assert(unlink_name(&dir, base, false) == OK);
+    assert(getattr(&fh, NULL) == STALE);
+    assert(lookup(&dir, base, base_len, NULL) == NOENT);
+}
+
 static void test_handles(const Fh *root)
 {
     Fattr a;
@@ -732,7 +806,7 @@ static void test_handles(const Fh *root)
            a.gid == 20 && a.size == 0 && a.fileid == fnv("/"));
     // Forged or damaged handles.
     Fh bad = *root;
-    bad.bytes[0] = 2;
+    bad.bytes[0] = 3;
     assert(getattr(&bad, NULL) == BADHANDLE);
     bad = *root;
     bad.bytes[3] ^= 1;
@@ -755,13 +829,16 @@ static void test_handles(const Fh *root)
     // A NUL inside the path must not alias "/a".
     Fh file;
     assert(make(root, "a", 1, 0, -1, &file) == OK);
-    Fh nul = {{1}, 16};
+    Fh nul;
+    memset(&nul, 0, sizeof nul);
+    nul.bytes[0] = 2;
+    nul.len = 24;
     uint64_t h = fnv_bytes("/a\0zz", 5);
     for (unsigned i = 0; i < 8; i++)
         nul.bytes[1 + i] = (uint8_t)(h >> (56 - 8 * i));
-    nul.bytes[9] = 0;
-    nul.bytes[10] = 5;
-    memcpy(nul.bytes + 11, "/a\0zz", 5);
+    nul.bytes[17] = 0;
+    nul.bytes[18] = 5;
+    memcpy(nul.bytes + 19, "/a\0zz", 5);
     assert(getattr(&nul, NULL) == BADHANDLE);
     // Stable: the same path always gets the same handle; gone -> STALE.
     Fh same;
@@ -769,9 +846,10 @@ static void test_handles(const Fh *root)
     assert(unlink_name(root, "a", false) == OK);
     assert(getattr(&file, NULL) == STALE);
     assert(lookup(&file, "x", 1, NULL) == STALE);
-    // Recreated at the same path: the same handle works again.
-    assert(make(root, "a", 1, 0, -1, &same) == OK && same_fh(&same, &file));
-    assert(getattr(&file, NULL) == OK);
+    // Recreated at the same path: the old handle stays stale.
+    assert(make(root, "a", 1, 0, -1, &same) == OK && !same_fh(&same, &file));
+    assert(getattr(&file, NULL) == STALE);
+    assert(getattr(&same, NULL) == OK);
     // Long paths keep a tail in the handle and are found by a scan.
     Fh d = *root;
     char name[40];
@@ -1060,10 +1138,16 @@ static void test_setattr(const Fh *root)
     assert(setattr_size(&fh, -1, false, 0) == OK);
     assert(getattr(&fh, &b) == OK && b.mode == 0644 && b.mtime == a.mtime);
     // Guard: the ctime the client saw must still be current.
-    assert(setattr_size(&fh, 1, true, a.mtime + 1) == NOT_SYNC);
+    assert(setattr_size(&fh, 1, true, a.ctime + 1) == NOT_SYNC);
     assert(getattr(&fh, &b) == OK && b.size == 5);
-    assert(setattr_size(&fh, 1, true, a.mtime) == OK);
+    assert(setattr_size(&fh, 1, true, a.ctime) == OK);
     expect_content(&fh, "1");
+    // Two commits in the same second change ctime, never the writer mtime.
+    assert(getattr(&fh, &a) == OK);
+    assert(write_at(&fh, 0, "2", 1, 2).status == OK);
+    assert(getattr(&fh, &b) == OK && b.ctime != a.ctime);
+    assert(setattr_size(&fh, 0, true, a.ctime) == NOT_SYNC);
+    expect_content(&fh, "2");
     assert(setattr_size(&fh, SF_FILE_MAX + 1, false, 0) == FBIG);
     assert(setattr_size(root, 0, false, 0) == INVAL);
     // A bad time_how is garbage.
@@ -1141,7 +1225,10 @@ static void test_remove_rename(const Fh *root)
     expect_content(&g, "data");
     assert(make(&dir, "h", 1, 0, -1, &h) == OK);
     assert(rename_name(&dir, "h", &dir, "g") == OK);
-    expect_content(&g, "");
+    assert(getattr(&g, NULL) == STALE); // replaced target handle
+    Fh g2;
+    assert(lookup(&dir, "g", 1, &g2) == OK);
+    expect_content(&g2, "");
     assert(lookup(&dir, "h", 1, NULL) == NOENT);
     assert(rename_name(&dir, "missing", &dir, "x") == NOENT);
     assert(rename_name(&dir, "g", &dir, "sub") == ISDIR);
@@ -1155,7 +1242,7 @@ static void test_remove_rename(const Fh *root)
     assert(rename_name(&dir, "empty", &dir, "renamed") == OK);
     assert(lookup(&dir, "renamed", 7, NULL) == OK);
     assert(rename_name(&dir, ".", &dir, "x") == INVAL);
-    assert(rename_name(&g, "x", &dir, "y") == NOTDIR);
+    assert(rename_name(&g2, "x", &dir, "y") == NOTDIR);
     assert(unlink_name(&sub, "f2", false) == OK);
     assert(unlink_name(&dir, "sub", true) == OK);
     assert(unlink_name(&dir, "g", false) == OK);
@@ -1593,7 +1680,7 @@ static void test_big_stamp(const Fh *root)
     Fattr a;
     assert(lookup(root, "stamped", 7, &fh) == OK && getattr(&fh, &a) == OK);
     assert(a.mtime == UINT64_C(7) << 32);
-    assert(setattr_size(&fh, 0, true, a.mtime) == OK);
+    assert(setattr_size(&fh, 0, true, a.ctime) == OK);
 }
 
 int main(int argc, char **argv)
@@ -1612,6 +1699,7 @@ int main(int argc, char **argv)
     test_mount_portmap();
     Fh root = mount_path("/", 0);
     test_handles(&root);
+    test_long_conflict_handle(&root);
     test_names(&root);
     test_create_modes(&root);
     test_read_write(&root);

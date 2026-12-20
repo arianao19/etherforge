@@ -88,14 +88,20 @@ static size_t frame_end(size_t pos)
     return pos;
 }
 
-static size_t exchange(size_t req_len, uint8_t expected_type, uint16_t tag)
+static size_t exchange_on(SfP9Session *target, size_t req_len,
+                          uint8_t expected_type, uint16_t tag)
 {
     size_t out_len = 0;
-    assert(sf_p9_handle(&session, request, req_len, response,
+    assert(sf_p9_handle(target, request, req_len, response,
                         sizeof response, &out_len));
     assert(out_len >= 7 && le32_test(response) == out_len);
     assert(response[4] == expected_type && le16_test(response + 5) == tag);
     return out_len;
+}
+
+static size_t exchange(size_t req_len, uint8_t expected_type, uint16_t tag)
+{
+    return exchange_on(&session, req_len, expected_type, tag);
 }
 
 static uint16_t r16(size_t *pos)
@@ -521,6 +527,115 @@ static void test_sequences(void)
     assert(!sf_index_exists(session.index, "/seqmissing", &is_dir));
 }
 
+static void attach_on(SfP9Session *target, uint32_t fid, uint16_t tag)
+{
+    size_t pos = frame_begin(SF_P9_TATTACH, tag);
+    w32(&pos, fid);
+    w32(&pos, SF_P9_NOFID);
+    wstr(&pos, "semfs");
+    wstr(&pos, "");
+    exchange_on(target, frame_end(pos), SF_P9_RATTACH, tag);
+}
+
+static void walk_on(SfP9Session *target, uint32_t fid, uint32_t newfid,
+                    const char *name, uint16_t tag)
+{
+    size_t pos = frame_begin(SF_P9_TWALK, tag);
+    w32(&pos, fid);
+    w32(&pos, newfid);
+    w16(&pos, 1);
+    wstr(&pos, name);
+    size_t len = exchange_on(target, frame_end(pos), SF_P9_RWALK, tag);
+    assert(le16_test(response + 7) == 1 && len == 7 + 2 + 13);
+}
+
+static void open_on(SfP9Session *target, uint32_t fid, uint8_t mode,
+                    uint16_t tag)
+{
+    size_t pos = frame_begin(SF_P9_TOPEN, tag);
+    w32(&pos, fid);
+    request[pos++] = mode;
+    exchange_on(target, frame_end(pos), SF_P9_ROPEN, tag);
+}
+
+static void clunk_on(SfP9Session *target, uint32_t fid, uint16_t tag)
+{
+    size_t pos = frame_begin(SF_P9_TCLUNK, tag);
+    w32(&pos, fid);
+    exchange_on(target, frame_end(pos), SF_P9_RCLUNK, tag);
+}
+
+static void expect_rerror(const char *text)
+{
+    size_t pos = 7, len = 0;
+    const uint8_t *got = rstring(&pos, &len);
+    expect_name(got, len, text);
+}
+
+// A removal or rename in one connection makes fids in every other
+// connection stale, even after the path is created again.
+static void test_stale_fids(void)
+{
+    SfP9Session other;
+    assert(sf_p9_init(&other, session.wal, session.index));
+    attach_on(&other, 1, 400);
+    assert(sf_index_write(session.index, session.wal, "/stale", 0, "old", 3,
+                          NULL));
+    walk_on(&session, 1, 60, "stale", 401);
+    open_on(&session, 60, 2, 402);
+    walk_on(&other, 1, 60, "stale", 403);
+    open_on(&other, 60, 2, 404);
+    size_t pos = frame_begin(SF_P9_TREMOVE, 405);
+    w32(&pos, 60);
+    exchange(frame_end(pos), SF_P9_RREMOVE, 405);
+    assert(sf_index_write(session.index, session.wal, "/stale", 0, "NEW", 3,
+                          NULL));
+    pos = frame_begin(SF_P9_TWRITE, 406);
+    w32(&pos, 60);
+    w64(&pos, 0);
+    w32(&pos, 3);
+    memcpy(request + pos, "BAD", 3);
+    pos += 3;
+    exchange_on(&other, frame_end(pos), SF_P9_RERROR, 406);
+    expect_rerror("Stale file handle");
+    clunk_on(&other, 60, 407);
+    assert(value_is("/stale", "NEW"));
+
+    assert(sf_index_write(session.index, session.wal, "/m1", 0, "abc", 3,
+                          NULL));
+    walk_on(&other, 1, 61, "m1", 408);
+    open_on(&other, 61, 2, 409);
+    assert(sf_index_rename(session.index, session.wal, "/m1", "/m2", NULL,
+                           NULL));
+    pos = frame_begin(SF_P9_TWRITE, 410);
+    w32(&pos, 61);
+    w64(&pos, 0);
+    w32(&pos, 1);
+    request[pos++] = 'X';
+    exchange_on(&other, frame_end(pos), SF_P9_RERROR, 410);
+    expect_rerror("Stale file handle");
+    clunk_on(&other, 61, 411);
+    assert(value_is("/m2", "abc"));
+
+    assert(sf_index_write(session.index, session.wal, "/x", 0, "src", 3,
+                          NULL));
+    assert(sf_index_write(session.index, session.wal, "/y", 0, "tgt", 3,
+                          NULL));
+    walk_on(&other, 1, 62, "y", 412);
+    open_on(&other, 62, 2, 413);
+    assert(sf_index_rename(session.index, session.wal, "/x", "/y", NULL,
+                           NULL));
+    pos = frame_begin(SF_P9_TWRITE, 414);
+    w32(&pos, 62);
+    w64(&pos, 0);
+    w32(&pos, 1);
+    request[pos++] = 'X';
+    exchange_on(&other, frame_end(pos), SF_P9_RERROR, 414);
+    expect_rerror("Stale file handle");
+    clunk_on(&other, 62, 415);
+    assert(value_is("/y", "src"));
+}
+
 int main(void)
 {
     char tmp[] = "/tmp/semfs-p9-XXXXXX";
@@ -846,6 +961,7 @@ int main(void)
     clunk(23, 273);
     test_request_edges();
     test_sequences();
+    test_stale_fids();
     assert(sf_wal_close(&wal));
     assert(unlink(tmp) == 0);
     puts("p9 tests passed");

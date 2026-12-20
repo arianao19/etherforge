@@ -4,7 +4,7 @@
 # moments. After each restart the tree must match a reference built on a
 # local disk from the operations that returned success. Only the operation in
 # flight at the kill may be missing, done, or cut short (a prefix of its new
-# content; for a rename, both names).
+# content). A rename is atomic: either the old or the new names, never both.
 # v9fs needs sudo for mount(8); the FUSE mount stays up across restarts and
 # reconnects. winfsp is semfs_fuse on native Windows (MSYS2 shell, WinFsp).
 # Not part of `make test`.
@@ -210,7 +210,7 @@ fail() {
 
 start
 for k in 0 1 2 3 4 5 6; do mkdir "$mnt/d$k" "$ref/d$k"; done
-next=1 cycle=0 acked=0 pre=0 post=0 partial=0 both=0 compacted=0 cut=0
+next=1 cycle=0 acked=0 pre=0 post=0 partial=0 compacted=0 cut=0
 for delay in $(awk -v s="$seed" -v n="$cycles" \
         'BEGIN { srand(s); for (c = 0; c < n; c++) printf "%.2f\n", 0.2 + rand() * 2.8 }'); do
     cycle=$((cycle + 1))
@@ -289,26 +289,21 @@ for delay in $(awk -v s="$seed" -v n="$cycles" \
         t=$(target "$last")
         d=$(diff -rq "$mnt" "$tmp/post" 2>&1 || true)
         test "$(printf '%s\n' "$d" | wc -l)" -eq 1 || fail "more than one path differs"
-        case $(($last % 10)),$d in
-        8,"Only in $mnt/"*)
-            s=d$((($last - 8) % 7))/f$(($last - 8))
-            test "$d" = "Only in $mnt/${s%/*}: ${s#*/}" &&
-                cmp -s "$mnt/$s" "$ref/$s" || fail "rename left a wrong file"
-            both=$((both + 1)) ;;
-        *)
-            test -f "$mnt/$t" || fail "target missing"
-            c=$(cmp "$mnt/$t" "$tmp/post/$t" 2>&1 || true)
-            case $c in
-            *"EOF on "*"$mnt/$t"*) ;; # newer cmp quotes the name
-            *) fail "target is not a prefix of its new content: $c" ;;
-            esac
-            partial=$((partial + 1)) ;;
+        case $(($last % 10)) in
+        8) fail "rename left a state that is neither old nor new" ;;
         esac
+        test -f "$mnt/$t" || fail "target missing"
+        c=$(cmp "$mnt/$t" "$tmp/post/$t" 2>&1 || true)
+        case $c in
+        *"EOF on "*"$mnt/$t"*) ;; # newer cmp quotes the name
+        *) fail "target is not a prefix of its new content: $c" ;;
+        esac
+        partial=$((partial + 1))
     fi
     rm -rf "$ref"
     cp -R "$mnt" "$ref"
     next=$((last + 1))
 done
 echo "crash test passed ($method): $cycles kills (seed $seed), $acked acknowledged operations;" \
-    "in flight at the kill: $pre not done, $post done, $partial cut short, $both renames with both names;" \
+    "in flight at the kill: $pre not done, $post done, $partial cut short;" \
     "compactions: $compacted done, $cut killed or refused"

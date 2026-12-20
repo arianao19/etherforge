@@ -60,7 +60,7 @@ typedef struct {
     uint64_t synced_end; // valid_end at the last successful sf_wal_sync/open
     uint64_t sync_count; // successful sf_wal_sync calls (tests, benchmarks)
     // Test hooks: -1 off, 0 fails the call, >0 lets that many pass first.
-    int fail_sync, fail_append;
+    int fail_sync, fail_append, fail_replace_sync;
     uint64_t read_seq[SF_WAL_CURSORS], read_off[SF_WAL_CURSORS];
     unsigned read_next; // cursor slot to replace when none is behind seq
 } SfWal;

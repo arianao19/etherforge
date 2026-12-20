@@ -229,22 +229,52 @@ static void remote_v3(SfWal *target, uint32_t origin, uint64_t oseq,
     SfWal peer;
     assert(sf_wal_open(&peer, scratch, true, true));
     static uint8_t value[SF_WAL_VALUE_MAX];
-    size_t hdr = SF_VERSION_HEAD + (has_base ? SF_VERSION_BASE : 0);
-    assert(hdr + len <= sizeof value);
-    put_be64_test(value, len);
-    put_be64_test(value + 8, mtime);
-    value[16] = has_base ? 1 : 0;
-    value[17] = 0;
-    if (has_base) {
-        put_be32_test(value + 18, base->origin);
-        put_be64_test(value + 22, base->oseq);
-        put_be64_test(value + 30, base->lamport);
-    }
-    memcpy(value + hdr, data, len);
+    SfStamp legacy = {0, 0, 0};
+    bool has_legacy = false;
     uint8_t key[SF_WAL_KEY_MAX];
     size_t plen = strlen(path);
     key[0] = 'p';
     memcpy(key + 1, path, plen);
+    for (uint32_t i = 0; i < index_state.entry_count; i++) {
+        const SfIndexSlot *slot = &index_state.slots[i];
+        if (slot->key_len != plen + 1 ||
+            memcmp(index_state.keys + slot->key_off, key, plen + 1))
+            continue;
+        if (slot->has_v2_kill) {
+            legacy = slot->v2_kill;
+            has_legacy = true;
+        }
+        if (has_base)
+            for (uint32_t h = 0; h < slot->head_count; h++)
+                if (slot->heads[h].kind == 2 &&
+                    slot->heads[h].stamp.origin == base->origin &&
+                    slot->heads[h].stamp.oseq == base->oseq) {
+                    legacy = *base;
+                    has_legacy = true;
+                }
+    }
+    size_t hdr = SF_VERSION_HEAD + (has_base ? SF_VERSION_BASE : 0) +
+                 (has_legacy ? SF_VERSION_LEGACY : 0);
+    assert(hdr + len <= sizeof value);
+    put_be64_test(value, len);
+    put_be64_test(value + 8, mtime);
+    value[16] = (has_base ? SF_VERSION_FLAG_BASE : 0) |
+                (has_legacy ? SF_VERSION_FLAG_LEGACY : 0);
+    value[17] = 0;
+    size_t at = SF_VERSION_HEAD;
+    if (has_base) {
+        put_be32_test(value + at, base->origin);
+        put_be64_test(value + at + 4, base->oseq);
+        put_be64_test(value + at + 12, base->lamport);
+        at += SF_VERSION_BASE;
+    }
+    if (has_legacy) {
+        put_be32_test(value + at, legacy.origin);
+        put_be64_test(value + at + 4, legacy.oseq);
+        put_be64_test(value + at + 12, legacy.lamport);
+        at += SF_VERSION_LEGACY;
+    }
+    memcpy(value + at, data, len);
     SfStamp stamp = {origin, oseq, lamport};
     assert(sf_wal_append_version(&peer, 3, &stamp, SF_WAL_PUT, key, plen + 1,
                                  value, hdr + len, NULL));
@@ -439,6 +469,77 @@ static void test_legacy_kill_reclaim(void)
     assert(sf_wal_close(&wal) && sf_wal_open(&wal, tmp, false, false) &&
            sf_index_load(&index_state, &wal));
     expect_value("/chain", "B");
+    remote_v2(&wal, 50, 1, 1, "/chain", "stale", 5);
+    expect_value("/chain", "B");
+    assert(sf_wal_close(&wal) && unlink(tmp) == 0);
+    sf_index_init(&index_state);
+}
+
+// Edits descended from a legacy v2 file keep only the current head across
+// reclaim, not the replacement chain; dead intermediate chunks are dropped.
+static void test_legacy_chain_reclaim(void)
+{
+    char tmp[32];
+    fresh(tmp);
+    SfWal wal;
+    sf_index_init(&index_state);
+    assert(sf_wal_open(&wal, tmp, true, true) &&
+           sf_index_load(&index_state, &wal));
+    remote_v2(&wal, 101, 1, 1, "/chain", "base", 4);
+    SfStamp base = {101, 1, 1};
+    for (uint64_t i = 2; i <= 12; i++) {
+        char body[16];
+        snprintf(body, sizeof body, "v%llu", (unsigned long long)i);
+        remote_v3(&wal, 101, i, i, "/chain", body, strlen(body), 1000, true,
+                  &base);
+        base = (SfStamp){101, i, i};
+    }
+    expect_value("/chain", "v12");
+    assert(sf_index_reclaim(&index_state, &wal, tmp));
+    assert(sf_wal_close(&wal) && sf_wal_open(&wal, tmp, false, false) &&
+           sf_index_load(&index_state, &wal));
+    expect_value("/chain", "v12");
+    unsigned puts = 0;
+    for (uint64_t seq = 1; seq < wal.next_seq; seq++) {
+        static uint8_t rec[SF_WAL_RECORD_MAX];
+        size_t len = 0;
+        unsigned op = 0;
+        const uint8_t *key = NULL;
+        size_t kl = 0;
+        assert(sf_wal_read(&wal, seq, rec, sizeof rec, &len) &&
+               sf_wal_parse_record(rec, len, &op, NULL, &key, &kl, NULL,
+                                   NULL));
+        if (rec[4] == 3 && op == SF_WAL_PUT && kl == 7 &&
+            !memcmp(key, "p/chain", 7))
+            puts++;
+    }
+    assert(puts == 1);
+    assert(sf_wal_close(&wal) && unlink(tmp) == 0);
+
+    // A live small version over a dead large intermediate drops its chunk.
+    fresh(tmp);
+    sf_index_init(&index_state);
+    assert(sf_wal_open(&wal, tmp, true, true) &&
+           sf_index_load(&index_state, &wal));
+    static char big[SF_WAL_VALUE_MAX];
+    memset(big, 'a', sizeof big);
+    remote_v2(&wal, 101, 1, 1, "/big", big, sizeof big);
+    assert(sf_index_truncate(&index_state, &wal, "/big", 70000, NULL));
+    assert(sf_index_truncate(&index_state, &wal, "/big", 100, NULL));
+    uint8_t buf[128];
+    size_t got = 0;
+    assert(sf_index_read(&index_state, "/big", 0, buf, sizeof buf, &got) ==
+               SF_INDEX_READ_OK &&
+           got == 100 && buf[0] == 'a' && buf[99] == 'a');
+    assert(sf_index_reclaim(&index_state, &wal, tmp));
+    assert(sf_wal_close(&wal) && sf_wal_open(&wal, tmp, false, false) &&
+           sf_index_load(&index_state, &wal));
+    uint64_t size = 0;
+    assert(sf_index_size(&index_state, "/big", &size) && size == 100);
+    got = 0;
+    assert(sf_index_read(&index_state, "/big", 0, buf, sizeof buf, &got) ==
+               SF_INDEX_READ_OK &&
+           got == 100 && buf[0] == 'a' && buf[99] == 'a');
     assert(sf_wal_close(&wal) && unlink(tmp) == 0);
     sf_index_init(&index_state);
 }
@@ -1038,7 +1139,16 @@ static void test_session_powerloss(void)
                                   (uint64_t)val[5] << 16 |
                                   (uint64_t)val[6] << 8 | val[7];
                     size_t hdr = SF_VERSION_HEAD +
-                                 (val[16] ? SF_VERSION_BASE : 0);
+                                 ((val[16] & SF_VERSION_FLAG_BASE)
+                                      ? SF_VERSION_BASE
+                                      : 0) +
+                                 ((val[16] & SF_VERSION_FLAG_LEGACY)
+                                      ? SF_VERSION_LEGACY
+                                      : 0) +
+                                 ((val[16] & SF_VERSION_FLAG_GENERATION)
+                                      ? SF_VERSION_GENERATION
+                                      : 0);
+                    assert(!(val[16] & SF_VERSION_FLAG_RENAME));
                     assert(val[17] == 0 && hdr + sz == vl);
                     body = val + hdr;
                     n = (size_t)sz;
@@ -1670,7 +1780,7 @@ static void test_disk_full(void)
         expect_value("/r", "data");
     }
 
-    // Rename: PUT p/s (48 + 3 + 4 bytes) fits, DELETE p/r (48 + 3) does not.
+    // Rename is one record: if it does not fit, neither name changes.
     assert(sf_index_write(&index_state, &wal, "/r", 0, "data", 4, NULL));
     end = wal.valid_end;
     limited = limit_file(end + 55 + 20, &saved);
@@ -1682,9 +1792,14 @@ static void test_disk_full(void)
     assert(limited || renamed);
     assert(sf_wal_close(&wal) && sf_wal_open(&wal, tmp, false, false));
     assert(sf_index_load(&index_state, &wal));
-    expect_value("/s", "data");
-    if (!renamed)
-        expect_value("/r", "data"); // both names; the caller retries
+    bool is_dir = false;
+    if (renamed) {
+        expect_value("/s", "data");
+        assert(!sf_index_exists(&index_state, "/r", &is_dir));
+    } else {
+        expect_value("/r", "data");
+        assert(!sf_index_exists(&index_state, "/s", &is_dir));
+    }
     assert(sf_wal_close(&wal) && unlink(tmp) == 0);
 }
 
@@ -1879,6 +1994,284 @@ static void test_compact(void)
     assert(sf_wal_close(&wal) && unlink(tmp) == 0);
 }
 
+// A pending-sync session reopened by staging leaves a fresh session; if that
+// staging fails the new session is discarded, not left for idle commit.
+static void test_pending_reopen_discard(void)
+{
+    assert(!sf_index_write(NULL, NULL, "/x", 0, "a", 1, NULL));
+    assert(!sf_index_truncate(NULL, NULL, "/x", 0, NULL));
+    char tmp[32];
+    fresh(tmp);
+    SfWal wal;
+    sf_index_init(&index_state);
+    assert(sf_wal_open(&wal, tmp, true, true) &&
+           sf_index_load(&index_state, &wal));
+    assert(!sf_index_write(NULL, &wal, "/x", 0, "a", 1, NULL));
+    assert(!sf_index_truncate(NULL, &wal, "/x", 0, NULL));
+    assert(sf_index_write(&index_state, &wal, "/p", 0, "old", 3, NULL));
+    assert(sf_index_stage_write(&index_state, &wal, "/p", 0, "new", 3));
+    wal.fail_sync = 0;
+    assert(!sf_index_session_commit(&index_state, &wal, "/p"));
+    wal.fail_sync = -1;
+    static uint8_t big[SF_INLINE_MAX + 1];
+    memset(big, 'x', sizeof big);
+    sf_index_set_alloc_fail(&index_state, 0);
+    assert(!sf_index_stage_write(&index_state, &wal, "/p", 0, big,
+                                 sizeof big));
+    sf_index_set_alloc_fail(&index_state, -1);
+    assert(sf_index_session_count(&index_state) == 0);
+    uint64_t now = sf_index_now_ms();
+    assert(sf_index_sessions_tick(&index_state, &wal,
+                                  now + SF_SESSION_IDLE_MS + 1000));
+    expect_value("/p", "new");
+
+    assert(sf_index_write(&index_state, &wal, "/t", 0, "old", 3, NULL));
+    assert(sf_index_stage_write(&index_state, &wal, "/t", 0, "new", 3));
+    wal.fail_sync = 0;
+    assert(!sf_index_session_commit(&index_state, &wal, "/t"));
+    wal.fail_sync = -1;
+    sf_index_set_alloc_fail(&index_state, 0);
+    assert(!sf_index_stage_truncate(&index_state, &wal, "/t",
+                                    UINT64_C(1) << 40));
+    sf_index_set_alloc_fail(&index_state, -1);
+    assert(sf_index_session_count(&index_state) == 0);
+    assert(sf_index_sessions_tick(&index_state, &wal,
+                                  now + SF_SESSION_IDLE_MS + 1000));
+    expect_value("/t", "new");
+    assert(sf_wal_close(&wal) && unlink(tmp) == 0);
+    sf_index_init(&index_state);
+}
+
+// Rollback ids and the conflict collision cache are charged to mem_cap and
+// released.
+static void test_charge_transients(void)
+{
+    char tmp[32];
+    fresh(tmp);
+    SfWal wal;
+    sf_index_init(&index_state);
+    assert(sf_wal_open(&wal, tmp, true, true) &&
+           sf_index_load(&index_state, &wal));
+    static uint8_t data[2 * SF_CHUNK_SIZE + 1];
+    memset(data, 'r', sizeof data);
+    assert(sf_index_write(&index_state, &wal, "/r", 0, data, sizeof data,
+                          NULL));
+    uint64_t used = index_state.mem_used;
+    uint64_t before = wal.valid_end;
+    uint64_t cap = index_state.mem_cap;
+    index_state.mem_cap = used + 8;
+    assert(!sf_index_stage_write(&index_state, &wal, "/r", SF_CHUNK_SIZE - 2,
+                                 "abcd", 4));
+    index_state.mem_cap = cap;
+    assert(index_state.mem_used == used && wal.valid_end == before);
+    assert(sf_index_session_count(&index_state) == 0);
+    uint64_t size = 0;
+    assert(sf_index_size(&index_state, "/r", &size) && size == sizeof data);
+
+    remote_v3(&wal, 101, 1, 1, "/c.txt", "one", 3, 1000000000, false, NULL);
+    remote_v3(&wal, 202, 1, 2, "/c.txt", "two", 3, 1000000000, false, NULL);
+    used = index_state.mem_used;
+    ConflictList list;
+    memset(&list, 0, sizeof list);
+    assert(sf_index_conflicts(&index_state, collect_conflict, &list));
+    assert(index_state.mem_used == used);
+    const uint8_t *v = NULL;
+    size_t vl = 0;
+    assert(!sf_index_lookup(&index_state,
+                            "/c.sync-conflict-missing.txt", &v, &vl));
+    assert(index_state.mem_used == used);
+    index_state.mem_cap = used;
+    assert(!sf_index_lookup(&index_state,
+                            "/c.sync-conflict-missing.txt", &v, &vl));
+    assert(index_state.mem_used == used);
+    memset(&list, 0, sizeof list);
+    assert(sf_index_conflicts(&index_state, collect_conflict, &list) &&
+           list.count >= 1);
+    assert(index_state.mem_used == used &&
+           index_state.mem_used <= index_state.mem_cap);
+    assert(sf_wal_close(&wal) && unlink(tmp) == 0);
+    sf_index_init(&index_state);
+}
+
+// A directory sync failure after the replacement rename still installs the
+// index matching the new WAL, while writes stay refused.
+static void test_replace_sync_failure(void)
+{
+    char tmp[32];
+    fresh(tmp);
+    SfWal wal;
+    sf_index_init(&index_state);
+    assert(sf_wal_open(&wal, tmp, true, true) &&
+           sf_index_load(&index_state, &wal));
+    assert(sf_index_write(&index_state, &wal, "/a", 0, "firstlong", 9, NULL));
+    assert(sf_index_write(&index_state, &wal, "/a", 0, "new", 3, NULL));
+    wal.fail_replace_sync = 0;
+    assert(!sf_index_compact(&index_state, &wal, tmp));
+    assert(wal.next_seq == UINT64_MAX);
+    expect_value("/a", "newstlong");
+    assert(!sf_index_write(&index_state, &wal, "/a", 0, "x", 1, NULL));
+    assert(sf_wal_close(&wal) && sf_wal_open(&wal, tmp, false, true));
+    assert(sf_index_load(&index_state, &wal));
+    expect_value("/a", "newstlong");
+    assert(sf_wal_close(&wal) && unlink(tmp) == 0);
+    sf_index_init(&index_state);
+}
+
+// Namespace identity changes keep the generation stable across edits and
+// compaction and move on remove, rename and replacement.
+static void test_generation(void)
+{
+    char tmp[32];
+    fresh(tmp);
+    SfWal wal;
+    sf_index_init(&index_state);
+    assert(sf_wal_open(&wal, tmp, true, true) &&
+           sf_index_load(&index_state, &wal));
+    uint64_t root = 1, g1 = 0, g2 = 0, g3 = 0;
+    bool is_dir = false;
+    assert(sf_index_generation(&index_state, "/", &root) && root == 0);
+    assert(!sf_index_generation(&index_state, "/missing", &g1));
+    assert(sf_index_write(&index_state, &wal, "/g", 0, "a", 1, NULL));
+    assert(sf_index_generation(&index_state, "/g", &g1));
+    assert(sf_index_write(&index_state, &wal, "/g", 0, "b", 1, NULL));
+    assert(sf_index_generation(&index_state, "/g", &g2) && g2 == g1);
+    assert(sf_index_remove(&index_state, &wal, "/g", NULL));
+    assert(!sf_index_generation(&index_state, "/g", &g3));
+    assert(sf_index_write(&index_state, &wal, "/g", 0, "c", 1, NULL));
+    assert(sf_index_generation(&index_state, "/g", &g3) && g3 != g1);
+
+    assert(sf_index_write(&index_state, &wal, "/s", 0, "src", 3, NULL));
+    assert(sf_index_write(&index_state, &wal, "/t", 0, "tgt", 3, NULL));
+    uint64_t tg1 = 0, tg2 = 0, src_gen = 0, dst_gen = 0;
+    assert(sf_index_generation(&index_state, "/t", &tg1));
+    assert(sf_index_rename(&index_state, &wal, "/s", "/t", NULL, NULL));
+    assert(sf_index_generation(&index_state, "/t", &tg2) && tg2 != tg1);
+    assert(!sf_index_generation(&index_state, "/s", &src_gen));
+    expect_value("/t", "src");
+    assert(sf_index_rename(&index_state, &wal, "/t", "/u", NULL, NULL));
+    assert(!sf_index_generation(&index_state, "/t", &tg1));
+    assert(sf_index_generation(&index_state, "/u", &dst_gen) && dst_gen);
+    assert(sf_index_compact(&index_state, &wal, tmp));
+    uint64_t after = 0;
+    assert(sf_index_generation(&index_state, "/u", &after) && after == dst_gen);
+    assert(sf_index_remove(&index_state, &wal, "/u", NULL));
+    assert(!sf_index_generation(&index_state, "/u", &after));
+
+    uint64_t d0 = 0, d1 = 0;
+    assert(sf_index_create(&index_state, &wal, "/d", true, NULL));
+    assert(sf_index_generation(&index_state, "/d", &d0) && d0);
+    assert(sf_index_remove(&index_state, &wal, "/d", NULL));
+    assert(!sf_index_exists(&index_state, "/d", &is_dir));
+    assert(sf_index_create(&index_state, &wal, "/d", true, NULL));
+    assert(sf_index_generation(&index_state, "/d", &d1) && d1 != d0);
+    assert(sf_wal_close(&wal) && unlink(tmp) == 0);
+    sf_index_init(&index_state);
+}
+
+// Torn or cut rename records leave either both old names or the new name,
+// never a mix; directories move the same way.
+static void test_rename_atomic_powerloss(void)
+{
+    char master[32], cut[32];
+    fresh(master);
+    fresh(cut);
+    SfWal wal;
+    sf_index_init(&index_state);
+    assert(sf_wal_open(&wal, master, true, true) &&
+           sf_index_load(&index_state, &wal));
+    assert(sf_index_write(&index_state, &wal, "/src", 0, "new", 3, NULL));
+    assert(sf_index_write(&index_state, &wal, "/dst", 0, "old", 3, NULL));
+    assert(sf_index_write(&index_state, &wal, "/a", 0, "A", 1, NULL));
+    uint64_t setup = wal.next_seq - 1;
+    uint64_t seq_r1 = 0, seq_r2 = 0, seq_d1 = 0, seq_r3 = 0;
+    assert(sf_index_rename(&index_state, &wal, "/src", "/dst", NULL,
+                           &seq_r1));
+    assert(sf_index_rename(&index_state, &wal, "/a", "/b", NULL, &seq_r2));
+    assert(sf_index_create(&index_state, &wal, "/d1", true, &seq_d1));
+    assert(sf_index_rename(&index_state, &wal, "/d1", "/d2", NULL, &seq_r3));
+    uint64_t records = wal.next_seq - 1;
+    assert(sf_wal_close(&wal));
+    static uint8_t all[256 * 1024];
+    int fd = open(master, O_RDONLY);
+    assert(fd >= 0);
+    ssize_t got = read(fd, all, sizeof all);
+    assert(got > 0);
+    size_t master_size = (size_t)got;
+    close(fd);
+    uint64_t bound[64];
+    assert(records < 60);
+    SfWal src;
+    assert(sf_wal_open(&src, master, false, false));
+    uint64_t off = 0;
+    bound[0] = 0;
+    for (uint64_t seq = 1; seq <= records; seq++) {
+        size_t len = 0;
+        static uint8_t rec[SF_WAL_RECORD_MAX];
+        assert(sf_wal_read(&src, seq, rec, sizeof rec, &len));
+        off += len;
+        bound[seq] = off;
+    }
+    assert(sf_wal_close(&src) && off == master_size);
+    for (unsigned r = 0; r <= records; r++) {
+        for (int mid = 0; mid < 2; mid++) {
+            if (mid && !r)
+                continue;
+            uint64_t done = mid ? r - 1 : r;
+            if (done < setup)
+                continue;
+            uint64_t at = mid ? bound[r - 1] + (bound[r] - bound[r - 1]) / 2
+                              : bound[r];
+            int cfd = open(cut, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+            assert(cfd >= 0 &&
+                   write(cfd, all, (size_t)at) == (ssize_t)at &&
+                   close(cfd) == 0);
+            SfWal w;
+            assert(sf_wal_open(&w, cut, false, true));
+            assert(sf_index_load(&index_state, &w));
+            bool is_dir = false;
+            const uint8_t *v = NULL;
+            size_t vl = 0;
+            bool r1 = done >= seq_r1, r2 = done >= seq_r2;
+            bool d1 = done >= seq_d1, r3 = done >= seq_r3;
+            if (!r1) {
+                assert(sf_index_lookup(&index_state, "/src", &v, &vl) &&
+                       vl == 3 && !memcmp(v, "new", 3));
+                assert(sf_index_lookup(&index_state, "/dst", &v, &vl) &&
+                       vl == 3 && !memcmp(v, "old", 3));
+            } else {
+                assert(!sf_index_exists(&index_state, "/src", &is_dir));
+                assert(sf_index_lookup(&index_state, "/dst", &v, &vl) &&
+                       vl == 3 && !memcmp(v, "new", 3));
+            }
+            if (!r2) {
+                assert(sf_index_lookup(&index_state, "/a", &v, &vl) &&
+                       vl == 1 && !memcmp(v, "A", 1));
+                assert(!sf_index_exists(&index_state, "/b", &is_dir));
+            } else {
+                assert(!sf_index_exists(&index_state, "/a", &is_dir));
+                assert(sf_index_lookup(&index_state, "/b", &v, &vl) &&
+                       vl == 1 && !memcmp(v, "A", 1));
+            }
+            if (!r3) {
+                if (!d1)
+                    assert(!sf_index_exists(&index_state, "/d1", &is_dir));
+                else
+                    assert(sf_index_exists(&index_state, "/d1", &is_dir) &&
+                           is_dir);
+                assert(!sf_index_exists(&index_state, "/d2", &is_dir));
+            } else {
+                assert(!sf_index_exists(&index_state, "/d1", &is_dir));
+                assert(sf_index_exists(&index_state, "/d2", &is_dir) &&
+                       is_dir);
+            }
+            assert(sf_wal_close(&w));
+            assert(unlink(cut) == 0);
+        }
+    }
+    assert(unlink(master) == 0);
+    sf_index_init(&index_state);
+}
+
 // Lowest free fd on POSIX, the handle count on Windows.
 static unsigned long open_handles(void)
 {
@@ -1940,9 +2333,15 @@ int main(int argc, char **argv)
     test_conflicts();
     test_conflict_name_edges();
     test_legacy_kill_reclaim();
+    test_legacy_chain_reclaim();
     test_conflict_saturated_mtime();
     test_conflict_rename_oseq();
     test_conflict_deep_suffix();
+    test_pending_reopen_discard();
+    test_charge_transients();
+    test_replace_sync_failure();
+    test_generation();
+    test_rename_atomic_powerloss();
     test_million_churn();
     char tmp[] = "/tmp/semfs-index-XXXXXX";
     int fd = mkstemp(tmp);

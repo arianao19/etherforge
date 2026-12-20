@@ -71,9 +71,10 @@ enum {
     ACCESS_DELETE = 0x10
 };
 
-// Handle: version, FNV-1a 64 of the path, path length, then the path itself
-// or, past FH_ROOM bytes, its tail (resolved by a scan of the index keys).
-enum { FH_VERSION = 1, FH_HEAD = 11, FH_ROOM = SF_NFS_FH_MAX - FH_HEAD };
+// Handle: version, FNV-1a 64 of the path, FNV-1a 64 of the path generation,
+// path length, then the path itself or, past FH_ROOM bytes, its tail
+// (resolved by a scan of the index keys and visible conflict names).
+enum { FH_VERSION = 2, FH_HEAD = 19, FH_ROOM = SF_NFS_FH_MAX - FH_HEAD };
 
 #define FSID UINT64_C(0x73656d6673) // "semfs"
 
@@ -215,7 +216,7 @@ typedef struct {
 
 typedef struct {
     bool is_dir;
-    uint64_t size, time_sec, fileid;
+    uint64_t size, mtime_sec, ctime_sec, fileid;
 } Attr;
 
 static void be64(uint8_t *p, uint64_t value)
@@ -232,42 +233,16 @@ static uint64_t from_be64(const uint8_t *p)
     return value;
 }
 
-static void fh_make(const char *path, size_t len, Fh *fh)
+static void fh_make(const char *path, size_t len, uint64_t generation, Fh *fh)
 {
     size_t kept = len < FH_ROOM ? len : FH_ROOM;
     fh->bytes[0] = FH_VERSION;
     be64(fh->bytes + 1, fnv64(path, len));
-    fh->bytes[9] = (uint8_t)(len >> 8);
-    fh->bytes[10] = (uint8_t)len;
+    be64(fh->bytes + 9, generation);
+    fh->bytes[17] = (uint8_t)(len >> 8);
+    fh->bytes[18] = (uint8_t)len;
     memcpy(fh->bytes + FH_HEAD, path + len - kept, kept);
     fh->len = FH_HEAD + kept;
-}
-
-// Long path from its handle: the one live path (or directory prefix) of that
-// length, hash and tail. Two distinct matches fail closed as stale.
-static bool fh_find_long(const SfIndex *index, uint64_t hash, size_t len,
-                         const uint8_t *tail, char *out)
-{
-    bool found = false;
-    for (uint32_t i = 0; i < index->entry_count; i++) {
-        const SfIndexSlot *slot = &index->slots[i];
-        const uint8_t *key = index->keys + slot->key_off;
-        if (!slot->live || slot->key_len < 2 || (key[0] != 'p' && key[0] != 'd'))
-            continue;
-        const uint8_t *path = key + 1;
-        size_t path_len = slot->key_len - 1;
-        if (path_len < len || (path_len > len && path[len] != '/') ||
-            memcmp(path + len - FH_ROOM, tail, FH_ROOM) ||
-            fnv64(path, len) != hash)
-            continue;
-        if (found && memcmp(out, path, len))
-            return false;
-        memcpy(out, path, len);
-        found = true;
-    }
-    if (found)
-        out[len] = 0;
-    return found;
 }
 
 static uint32_t fh_resolve(const SfNfs *nfs, const uint8_t *fh, size_t fh_len,
@@ -276,9 +251,10 @@ static uint32_t fh_resolve(const SfNfs *nfs, const uint8_t *fh, size_t fh_len,
     if (fh_len < FH_HEAD || fh[0] != FH_VERSION)
         return NFS3ERR_BADHANDLE;
     uint64_t hash = from_be64(fh + 1);
-    size_t len = (size_t)fh[9] << 8 | fh[10];
-    if (!len || len >= SF_NFS_PATH_MAX ||
-        fh_len - FH_HEAD != (len < FH_ROOM ? len : FH_ROOM))
+    uint64_t generation = from_be64(fh + 9);
+    size_t len = (size_t)fh[17] << 8 | fh[18];
+    size_t tail_len = len < FH_ROOM ? len : FH_ROOM;
+    if (!len || len >= SF_NFS_PATH_MAX || fh_len - FH_HEAD != tail_len)
         return NFS3ERR_BADHANDLE;
     if (len <= FH_ROOM) {
         memcpy(obj->path, fh + FH_HEAD, len);
@@ -286,11 +262,15 @@ static uint32_t fh_resolve(const SfNfs *nfs, const uint8_t *fh, size_t fh_len,
         // A NUL inside would make the C string name a different path.
         if (memchr(obj->path, 0, len) || fnv64(obj->path, len) != hash)
             return NFS3ERR_BADHANDLE;
-    } else if (!fh_find_long(nfs->index, hash, len, fh + FH_HEAD, obj->path)) {
+    } else if (!sf_index_find_long_path(nfs->index, hash, len, fh + FH_HEAD,
+                                        tail_len, obj->path)) {
         return NFS3ERR_STALE;
     }
     obj->len = len;
-    if (!sf_index_exists(nfs->index, obj->path, &obj->is_dir))
+    uint64_t current = 0;
+    if (!sf_index_exists(nfs->index, obj->path, &obj->is_dir) ||
+        !sf_index_generation(nfs->index, obj->path, &current) ||
+        current != generation)
         return NFS3ERR_STALE;
     return NFS3_OK;
 }
@@ -305,20 +285,23 @@ static bool attr_get(const SfNfs *nfs, const char *path, Attr *attr)
     if (!is_dir)
         (void)sf_index_size(nfs->index, path, &attr->size);
     uint64_t stamp = sf_index_stamp(nfs->index, path);
+    uint64_t change = (uint32_t)stamp;
     if (is_dir) {
-        attr->time_sec = (uint32_t)stamp;
+        attr->mtime_sec = change;
+        attr->ctime_sec = change;
     } else {
         uint64_t mtime = sf_index_mtime(nfs->index, path);
-        attr->time_sec = mtime ? mtime : (uint32_t)stamp;
+        attr->mtime_sec = mtime ? mtime : change;
+        attr->ctime_sec = change;
     }
     attr->fileid = fnv64(path, strlen(path));
     return true;
 }
 
-// The version stores mtime (Unix seconds) and it is used for NFS times; a
-// legacy v2 value has none and falls back to the change stamp. Directories
-// have no version and use the change stamp; whole seconds, as OpenBSD's
-// client compares them.
+// File mtime is the stored version mtime (Unix seconds; a legacy v2 value
+// falls back to the change stamp). mtime and ctime of directories, and file
+// ctime, come from the change stamp, which moves on every commit. Whole
+// seconds, as OpenBSD's client compares them.
 static uint64_t nfs_time(uint64_t seconds)
 {
     return seconds << 32;
@@ -341,9 +324,9 @@ static void put_fattr(Xout *o, const SfNfs *nfs, const Attr *a)
     put64(o, 0); // rdev
     put64(o, FSID);
     put64(o, a->fileid);
-    put_time(o, a->time_sec); // atime
-    put_time(o, a->time_sec); // mtime
-    put_time(o, a->time_sec); // ctime
+    put_time(o, a->mtime_sec); // atime
+    put_time(o, a->mtime_sec); // mtime
+    put_time(o, a->ctime_sec); // ctime
 }
 
 static void put_post_attr(Xout *o, const SfNfs *nfs, const char *path)
@@ -362,16 +345,18 @@ static void put_wcc(Xout *o, const SfNfs *nfs, const Attr *pre,
     put32(o, pre != NULL);
     if (pre) {
         put64(o, pre->size);
-        put_time(o, pre->time_sec);
-        put_time(o, pre->time_sec);
+        put_time(o, pre->mtime_sec);
+        put_time(o, pre->ctime_sec);
     }
     put_post_attr(o, nfs, path);
 }
 
-static void put_fh(Xout *o, const char *path, size_t len)
+static void put_fh(Xout *o, const SfNfs *nfs, const char *path, size_t len)
 {
     Fh fh;
-    fh_make(path, len, &fh);
+    uint64_t generation = 0;
+    (void)sf_index_generation(nfs->index, path, &generation);
+    fh_make(path, len, generation, &fh);
     put_opaque(o, fh.bytes, fh.len);
 }
 
@@ -518,7 +503,7 @@ static int nfs_setattr(Call *c)
     }
     Attr pre;
     attr_get(c->nfs, obj.path, &pre);
-    if (guard && guard_time != nfs_time(pre.time_sec))
+    if (guard && guard_time != nfs_time(pre.ctime_sec))
         status = NFS3ERR_NOT_SYNC;
     else if (sattr.set_size && pre.is_dir)
         status = NFS3ERR_INVAL;
@@ -562,7 +547,7 @@ static int nfs_lookup(Call *c)
     }
     put32(c->o, status);
     if (!status) {
-        put_fh(c->o, obj.path, obj.len);
+        put_fh(c->o, c->nfs, obj.path, obj.len);
         put_post_attr(c->o, c->nfs, obj.path);
     }
     put_post_attr(c->o, c->nfs, dir.path);
@@ -768,7 +753,7 @@ static int make_node(Call *c, bool mkdir)
     put32(c->o, status);
     if (!status) {
         put32(c->o, 1);
-        put_fh(c->o, obj.path, obj.len);
+        put_fh(c->o, c->nfs, obj.path, obj.len);
         put_post_attr(c->o, c->nfs, obj.path);
     }
     put_wcc(c->o, c->nfs, &pre, dir.path);
@@ -1005,7 +990,7 @@ static int read_dir(Call *c, bool plus)
         if (plus) {
             put_post_attr(&trial, c->nfs, child.path);
             put32(&trial, 1);
-            put_fh(&trial, child.path, child.len);
+            put_fh(&trial, c->nfs, child.path, child.len);
         }
         if (!trial.ok) {
             // Never split equal cookies across replies: the resumed call
@@ -1256,7 +1241,7 @@ static int mount_dispatch(Call *c, uint32_t proc)
         }
         put32(c->o, status);
         if (!status) {
-            put_fh(c->o, obj.path, obj.len);
+        put_fh(c->o, c->nfs, obj.path, obj.len);
             put32(c->o, 2); // auth flavors
             put32(c->o, AUTH_SYS);
             put32(c->o, AUTH_NONE);

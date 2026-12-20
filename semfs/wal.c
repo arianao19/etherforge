@@ -424,7 +424,7 @@ bool sf_wal_open(SfWal *wal, const char *path, bool create, bool repair_tail)
     memset(wal, 0, sizeof *wal);
     read_drop(wal);
     wal->fd = -1;
-    wal->fail_sync = wal->fail_append = -1;
+    wal->fail_sync = wal->fail_append = wal->fail_replace_sync = -1;
     wal->next_seq = 1;
     struct stat st;
     if (held_count == SF_WAL_HELD_MAX ||
@@ -801,6 +801,7 @@ bool sf_wal_replace(SfWal *wal, SfWal *out, const char *tmp, const char *path)
 {
     if (!wal || !out || wal->fd < 0 || out->fd < 0 || !tmp || !path)
         return false;
+    int fail_replace_sync = wal->fail_replace_sync;
 #ifdef _WIN32
     // Windows cannot rename over a file that is still open: close the old
     // log first and, if the rename fails, open it again.
@@ -818,6 +819,14 @@ bool sf_wal_replace(SfWal *wal, SfWal *out, const char *tmp, const char *path)
     read_drop(out);
     *wal = *out;
     out->fd = -1;
+    wal->fail_replace_sync = fail_replace_sync;
+    if (fail_replace_sync == 0) {
+        wal->fail_replace_sync = -1;
+        wal->next_seq = UINT64_MAX;
+        return false;
+    }
+    if (fail_replace_sync > 0)
+        wal->fail_replace_sync = fail_replace_sync - 1;
     if (sf_wal_sync_dir(path))
         return true;
     wal->next_seq = UINT64_MAX; // the rename may not survive power loss

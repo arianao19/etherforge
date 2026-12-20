@@ -24,14 +24,28 @@ typedef struct {
 enum {
     SF_VERSION_HEAD = 18,
     SF_VERSION_BASE = 20,
+    SF_VERSION_LEGACY = 20,
+    SF_VERSION_GENERATION = 20,
     SF_VERSION_HEAD_BASE = 38,
+    SF_VERSION_FLAG_BASE = 1,
+    SF_VERSION_FLAG_LEGACY = 2,
+    SF_VERSION_FLAG_RENAME = 4,
+    SF_VERSION_FLAG_NEW = 8,
+    SF_VERSION_FLAG_GENERATION = 16,
+    SF_RENAME_KILLS_MAX = 2,
+    SF_RENAME_KILL_FIXED = 23, // kind u8, path len u16, base stamp
+    SF_VERSION_RENAME_MAX =
+        1 + SF_RENAME_KILLS_MAX * (SF_RENAME_KILL_FIXED + SF_WAL_KEY_MAX - 1),
+    SF_VERSION_HEAD_MAX =
+        SF_VERSION_HEAD + SF_VERSION_BASE + SF_VERSION_LEGACY +
+        SF_VERSION_GENERATION + SF_VERSION_RENAME_MAX,
     SF_DEPTH_MAX = 3,
     SF_CHUNK_SIZE = 65536,
     SF_PAGE_IDS = 1024,
     SF_FILE_MAX_SHIFT = 46
 };
-// Largest inline (depth 0) file: a full record minus header with a base.
-#define SF_INLINE_MAX (SF_WAL_VALUE_MAX - SF_VERSION_HEAD_BASE)
+// Largest inline (depth 0) file: a full record minus the largest header.
+#define SF_INLINE_MAX (SF_WAL_VALUE_MAX - SF_VERSION_HEAD_MAX)
 #define SF_FILE_MAX (UINT64_C(1) << SF_FILE_MAX_SHIFT)
 _Static_assert(SF_WAL_VALUE_MAX >= 4096 && SF_INLINE_MAX > 0,
                "record must hold a version header and content");
@@ -63,6 +77,8 @@ typedef struct {
     bool live;
     bool has_v2_kill;
     SfStamp v2_kill; // highest v2 base stamp a v3 record replaced
+    bool has_generation;
+    SfStamp generation; // last namespace identity change (files, dirs)
 } SfIndexSlot;
 
 struct SfSession;
@@ -201,6 +217,13 @@ int sf_index_read(const SfIndex *index, const char *path, uint64_t offset,
 // Cached size of a live path, no WAL read.
 bool sf_index_size(const SfIndex *index, const char *path, uint64_t *size);
 bool sf_index_exists(const SfIndex *index, const char *path, bool *is_dir);
+// Stable token for the current object at path (file, directory or visible
+// conflict name). Changes on remove, rename-away and replacement.
+bool sf_index_generation(const SfIndex *index, const char *path,
+                         uint64_t *generation);
+// Long NFS handle lookup over live paths and visible derived conflict names.
+bool sf_index_find_long_path(const SfIndex *index, uint64_t hash, size_t len,
+                             const uint8_t *tail, size_t tail_len, char *out);
 // Highest Lamport stamp on path and everything below it, live or deleted: it
 // moves whenever that entry or its subtree changes (NFS mtime). 0 if none.
 uint64_t sf_index_stamp(const SfIndex *index, const char *path);

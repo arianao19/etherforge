@@ -41,6 +41,8 @@ typedef struct {
     char data[MAX_DATA];
     size_t len;
     uint64_t mtime;
+    int kill_count;
+    int kill_rec[SF_RENAME_KILLS_MAX];
 } Record;
 
 typedef struct {
@@ -156,33 +158,78 @@ static int decode_record(const uint8_t *bytes, size_t len)
     memcpy(r->path, key + 1, key_len - 1);
     r->path[key_len - 1] = 0;
     r->stamp = stamp;
+    typedef struct {
+        uint8_t kind;
+        char path[MAX_NAME];
+        SfStamp base;
+    } Kill;
+    Kill kills[SF_RENAME_KILLS_MAX];
+    unsigned kill_count = 0;
     if (op == SF_WAL_PUT) {
         assert(value_len >= SF_VERSION_HEAD);
         r->len = (size_t)get_be64(value);
         r->mtime = get_be64(value + 8);
-        r->has_base = value[16] != 0;
+        unsigned flags = value[16];
+        r->has_base = (flags & SF_VERSION_FLAG_BASE) != 0;
         assert(value[17] == 0);
-        size_t hdr = SF_VERSION_HEAD + (r->has_base ? SF_VERSION_BASE : 0);
-        assert(hdr + r->len == value_len && r->len <= MAX_DATA);
+        size_t at = SF_VERSION_HEAD;
         if (r->has_base) {
-            r->base.origin = get_be32(value + 18);
-            r->base.oseq = get_be64(value + 22);
-            r->base.lamport = get_be64(value + 30);
+            r->base.origin = get_be32(value + at);
+            r->base.oseq = get_be64(value + at + 4);
+            r->base.lamport = get_be64(value + at + 12);
+            at += SF_VERSION_BASE;
         }
-        memcpy(r->data, value + hdr, r->len);
+        if (flags & SF_VERSION_FLAG_LEGACY)
+            at += SF_VERSION_LEGACY;
+        if (flags & SF_VERSION_FLAG_GENERATION)
+            at += SF_VERSION_GENERATION;
+        if (flags & SF_VERSION_FLAG_RENAME) {
+            kill_count = value[at++];
+            assert(kill_count && kill_count <= SF_RENAME_KILLS_MAX);
+            for (unsigned i = 0; i < kill_count; i++) {
+                kills[i].kind = value[at];
+                size_t plen = (size_t)value[at + 1] << 8 | value[at + 2];
+                assert(plen && plen < MAX_NAME);
+                memcpy(kills[i].path, value + at + 3, plen);
+                kills[i].path[plen] = 0;
+                size_t bp = at + 3 + plen;
+                kills[i].base.origin = get_be32(value + bp);
+                kills[i].base.oseq = get_be64(value + bp + 4);
+                kills[i].base.lamport = get_be64(value + bp + 12);
+                at += SF_RENAME_KILL_FIXED + plen;
+            }
+        }
+        assert(at + r->len == value_len && r->len <= MAX_DATA);
+        memcpy(r->data, value + at, r->len);
         r->live = true;
     } else {
         r->live = false;
-        if (value_len == 20) {
+        if (value_len >= 20) {
             r->has_base = true;
             r->base.origin = get_be32(value);
             r->base.oseq = get_be64(value + 4);
             r->base.lamport = get_be64(value + 12);
+            assert(value_len == 20 || value_len == 40);
         } else {
             assert(value_len == 0);
         }
     }
-    return (int)record_count++;
+    int primary = (int)record_count++;
+    r = &records[primary];
+    for (unsigned i = 0; i < kill_count; i++) {
+        assert(record_count < MAX_REC);
+        Record *k = &records[record_count];
+        memset(k, 0, sizeof *k);
+        k->used = true;
+        snprintf(k->path, sizeof k->path, "%s", kills[i].path);
+        k->stamp = stamp;
+        k->has_base = true;
+        k->base = kills[i].base;
+        k->live = false;
+        r->kill_rec[i] = record_count++;
+        r->kill_count++;
+    }
+    return primary;
 }
 
 static bool held_has(const Node *n, int rec)
@@ -244,25 +291,45 @@ static void crash_node(unsigned ni)
     stats_crashes++;
 }
 
+static int held_action(const Node *n, unsigned i, unsigned k)
+{
+    const Record *r = &records[n->held[i].rec];
+    if (k == 0)
+        return n->held[i].rec;
+    if (k - 1 < (unsigned)r->kill_count)
+        return r->kill_rec[k - 1];
+    return -1;
+}
+
+static unsigned held_actions(const Node *n, unsigned i)
+{
+    return 1 + (unsigned)records[n->held[i].rec].kill_count;
+}
+
 static unsigned path_heads(const Node *n, const char *path, int *heads)
 {
     int list[MAX_HEADS];
     unsigned count = 0;
     for (unsigned i = 0; i < n->held_count; i++) {
-        const Record *r = &records[n->held[i].rec];
-        if (strcmp(r->path, path))
-            continue;
-        bool killed = false;
-        for (unsigned j = 0; j < n->held_count && !killed; j++) {
-            const Record *b = &records[n->held[j].rec];
-            if (!b->has_base || strcmp(b->path, path))
+        for (unsigned k = 0; k < held_actions(n, i); k++) {
+            int rec = held_action(n, i, k);
+            const Record *r = &records[rec];
+            if (strcmp(r->path, path))
                 continue;
-            if (stamp_eq(&b->base, &r->stamp))
-                killed = true;
-        }
-        if (!killed) {
-            assert(count < MAX_HEADS);
-            list[count++] = n->held[i].rec;
+            bool killed = false;
+            for (unsigned j = 0; j < n->held_count && !killed; j++) {
+                for (unsigned m = 0; m < held_actions(n, j) && !killed; m++) {
+                    const Record *b = &records[held_action(n, j, m)];
+                    if (!b->has_base || strcmp(b->path, path))
+                        continue;
+                    if (stamp_eq(&b->base, &r->stamp))
+                        killed = true;
+                }
+            }
+            if (!killed) {
+                assert(count < MAX_HEADS);
+                list[count++] = rec;
+            }
         }
     }
     for (unsigned i = 1; i < count; i++) {
@@ -400,13 +467,15 @@ static unsigned model_paths(const Node *n, char paths[MAX_PATHS][MAX_NAME])
 {
     unsigned count = 0;
     for (unsigned i = 0; i < n->held_count; i++) {
-        const char *p = records[n->held[i].rec].path;
-        bool seen = false;
-        for (unsigned j = 0; j < count && !seen; j++)
-            seen = !strcmp(paths[j], p);
-        if (!seen) {
-            assert(count < MAX_PATHS);
-            snprintf(paths[count++], MAX_NAME, "%s", p);
+        for (unsigned k = 0; k < held_actions(n, i); k++) {
+            const char *p = records[held_action(n, i, k)].path;
+            bool seen = false;
+            for (unsigned j = 0; j < count && !seen; j++)
+                seen = !strcmp(paths[j], p);
+            if (!seen) {
+                assert(count < MAX_PATHS);
+                snprintf(paths[count++], MAX_NAME, "%s", p);
+            }
         }
     }
     return count;

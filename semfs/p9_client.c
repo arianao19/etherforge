@@ -221,7 +221,13 @@ static int error_code(const uint8_t *text, size_t len)
                {"Not a directory", ENOTDIR},
                {"Directory not empty", ENOTEMPTY},
                {"Invalid cross-device link", EXDEV},
-               {"Invalid argument", EINVAL}};
+               {"Invalid argument", EINVAL},
+#ifdef ESTALE
+               {"Stale file handle", ESTALE}
+#else
+               {"Stale file handle", EIO}
+#endif
+    };
     for (size_t i = 0; i < sizeof map / sizeof map[0]; i++)
         if (strlen(map[i].text) == len && !memcmp(map[i].text, text, len))
             return -map[i].code;

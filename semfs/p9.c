@@ -236,8 +236,23 @@ static SfP9Fid *fid_find(SfP9Session *session, uint32_t fid)
     return NULL;
 }
 
+static bool fid_generation(const SfP9Session *session, const char *path,
+                           uint64_t *generation)
+{
+    return sf_index_generation(session->index, path, generation);
+}
+
+static bool fid_current(const SfP9Session *session, const SfP9Fid *entry)
+{
+    uint64_t generation = 0;
+    return entry->path_len &&
+           fid_generation(session, entry->path, &generation) &&
+           generation == entry->generation;
+}
+
 static SfP9Fid *fid_alloc(SfP9Session *session, uint32_t fid,
-                          const char *path, size_t path_len)
+                          const char *path, size_t path_len,
+                          uint64_t generation)
 {
     if (fid_find(session, fid) || !path_len || path_len >= SF_P9_PATH_MAX)
         return NULL;
@@ -248,6 +263,7 @@ static SfP9Fid *fid_alloc(SfP9Session *session, uint32_t fid,
         memset(fid_entry, 0, sizeof *fid_entry);
         fid_entry->used = true;
         fid_entry->fid = fid;
+        fid_entry->generation = generation;
         memcpy(fid_entry->path, path, path_len);
         fid_entry->path[path_len] = 0;
         fid_entry->path_len = path_len;
@@ -377,7 +393,9 @@ static bool handle_attach(SfP9Session *session, Reader *r, uint8_t *out,
         return reply_error(out, cap, tag, "auth not supported", out_len);
     if (aname_len && !(aname_len == 1 && aname[0] == '/'))
         return reply_error(out, cap, tag, "bad aname", out_len);
-    if (!fid_alloc(session, fid, "/", 1))
+    uint64_t generation = 0;
+    (void)fid_generation(session, "/", &generation);
+    if (!fid_alloc(session, fid, "/", 1, generation))
         return reply_error(out, cap, tag, "fid in use", out_len);
     size_t pos = 0;
     SfP9Qid qid = qid_make("/", 1, true);
@@ -400,6 +418,8 @@ static bool handle_walk(SfP9Session *session, Reader *r, uint8_t *out,
     if (!base || base->open || !base->path_len ||
         (newfid != fid && fid_find(session, newfid)))
         return reply_error(out, cap, tag, "bad fid", out_len);
+    if (!fid_current(session, base))
+        return reply_error(out, cap, tag, "Stale file handle", out_len);
     char path[SF_P9_PATH_MAX];
     size_t path_len = base->path_len;
     memcpy(path, base->path, path_len + 1);
@@ -426,10 +446,14 @@ static bool handle_walk(SfP9Session *session, Reader *r, uint8_t *out,
     if (count && !walked)
         return reply_error(out, cap, tag, "file does not exist", out_len);
     if (walked == count) {
+        uint64_t generation = base->generation;
+        if (count)
+            (void)fid_generation(session, path, &generation);
         if (newfid == fid) { // walk in place
             memcpy(base->path, path, path_len + 1);
             base->path_len = path_len;
-        } else if (!fid_alloc(session, newfid, path, path_len)) {
+            base->generation = generation;
+        } else if (!fid_alloc(session, newfid, path, path_len, generation)) {
             return reply_error(out, cap, tag, "fid full", out_len);
         }
     }
@@ -453,6 +477,10 @@ static bool handle_open(SfP9Session *session, Reader *r, uint8_t *out,
     SfP9Fid *entry = fid_find(session, fid);
     if (!entry || entry->open)
         return reply_error(out, cap, tag, "bad fid", out_len);
+    if (!entry->path_len)
+        return reply_error(out, cap, tag, "bad fid", out_len);
+    if (!fid_current(session, entry))
+        return reply_error(out, cap, tag, "Stale file handle", out_len);
     bool is_dir = false;
     if (!sf_index_exists(session->index, entry->path, &is_dir))
         return reply_error(out, cap, tag, "not found", out_len);
@@ -485,8 +513,10 @@ static bool handle_stat(SfP9Session *session, Reader *r, uint8_t *out,
     if (!r->ok)
         return reply_error(out, cap, tag, "bad stat", out_len);
     SfP9Fid *entry = fid_find(session, fid);
-    if (!entry)
+    if (!entry || !entry->path_len)
         return reply_error(out, cap, tag, "bad fid", out_len);
+    if (!fid_current(session, entry))
+        return reply_error(out, cap, tag, "Stale file handle", out_len);
     const uint8_t *name = NULL;
     size_t name_len = 0;
     if (!name_of_path(entry->path, entry->path_len, &name, &name_len))
@@ -566,6 +596,8 @@ static bool handle_read(SfP9Session *session, Reader *r, uint8_t *out,
     SfP9Fid *entry = fid_find(session, fid);
     if (!entry || !entry->open)
         return reply_error(out, cap, tag, "bad fid", out_len);
+    if (!fid_current(session, entry))
+        return reply_error(out, cap, tag, "Stale file handle", out_len);
     if (entry->is_dir)
         return read_directory(session, entry, offset, count, out, cap, tag,
                               out_len);
@@ -613,6 +645,8 @@ static bool handle_write(SfP9Session *session, Reader *r, uint8_t *out,
     SfP9Fid *entry = fid_find(session, fid);
     if (!entry || !entry->open)
         return reply_error(out, cap, tag, "bad fid", out_len);
+    if (!fid_current(session, entry))
+        return reply_error(out, cap, tag, "Stale file handle", out_len);
     if (entry->is_dir || entry->mode == 0)
         return reply_error(out, cap, tag, "bad write target", out_len);
     if (entry->path_len + 1 > SF_WAL_KEY_MAX ||
@@ -641,9 +675,10 @@ static bool handle_clunk(SfP9Session *session, Reader *r, uint8_t *out,
     SfP9Fid *entry = fid_find(session, fid);
     if (!entry)
         return reply_error(out, cap, tag, "bad fid", out_len);
-    bool committed = !entry->dirty ||
-                     sf_index_session_commit(session->index, session->wal,
-                                             entry->path);
+    bool current = fid_current(session, entry);
+    bool committed =
+        !current || !entry->dirty ||
+        sf_index_session_commit(session->index, session->wal, entry->path);
     memset(entry, 0, sizeof *entry);
     if (!committed)
         return reply_error(out, cap, tag, "commit failed", out_len);
@@ -666,8 +701,13 @@ static bool handle_create(SfP9Session *session, Reader *r, uint8_t *out,
         return reply_error(out, cap, tag, "bad create", out_len);
     SfP9Fid *entry = fid_find(session, fid);
     bool parent_dir = false;
-    if (!entry || entry->open ||
-        !sf_index_exists(session->index, entry->path, &parent_dir) ||
+    if (!entry || entry->open || !entry->path_len ||
+        !fid_current(session, entry))
+        return reply_error(out, cap, tag,
+                           entry && entry->path_len ? "Stale file handle"
+                                                    : "bad fid",
+                           out_len);
+    if (!sf_index_exists(session->index, entry->path, &parent_dir) ||
         !parent_dir)
         return reply_error(out, cap, tag, "bad fid", out_len);
     bool dir = perm & UINT32_C(0x80000000);
@@ -687,6 +727,8 @@ static bool handle_create(SfP9Session *session, Reader *r, uint8_t *out,
     // The fid now names the new file, opened with the requested mode.
     memcpy(entry->path, path, path_len + 1);
     entry->path_len = path_len;
+    entry->generation = 0;
+    (void)fid_generation(session, path, &entry->generation);
     entry->open = true;
     entry->is_dir = dir;
     entry->mode = (uint8_t)access;
@@ -707,10 +749,14 @@ static bool handle_remove(SfP9Session *session, Reader *r, uint8_t *out,
     SfP9Fid *entry = fid_find(session, fid);
     if (!entry)
         return reply_error(out, cap, tag, "bad fid", out_len);
+    bool current = fid_current(session, entry);
     // 9P clunks the fid even when the remove fails.
-    bool removed = sf_index_remove(session->index, session->wal, entry->path,
+    bool removed = current &&
+                   sf_index_remove(session->index, session->wal, entry->path,
                                    NULL);
     memset(entry, 0, sizeof *entry);
+    if (!current)
+        return reply_error(out, cap, tag, "Stale file handle", out_len);
     if (!removed)
         return reply_error(out, cap, tag, "remove failed", out_len);
     size_t pos = 0;
@@ -792,7 +838,8 @@ static void invalidate_fid(SfP9Fid *entry)
 
 // Moves every fid naming from to to; fids naming the displaced target die.
 static void rename_fids(SfP9Session *session, const char *from,
-                        size_t from_len, const char *to, size_t to_len)
+                        size_t from_len, const char *to, size_t to_len,
+                        uint64_t new_generation)
 {
     for (unsigned i = 0; i < SF_P9_MAX_FIDS; i++) {
         SfP9Fid *entry = &session->fids[i];
@@ -803,6 +850,7 @@ static void rename_fids(SfP9Session *session, const char *from,
             memcpy(entry->path, to, to_len);
             entry->path[to_len] = 0;
             entry->path_len = to_len;
+            entry->generation = new_generation;
             entry->dirty = false;
         } else if (entry->path_len == to_len &&
                    !memcmp(entry->path, to, to_len)) {
@@ -836,7 +884,11 @@ static bool handle_wstat(SfP9Session *session, Reader *r, uint8_t *out,
         return reply_error(out, cap, tag, "bad wstat", out_len);
     SfP9Fid *entry = fid_find(session, fid);
     bool is_dir = false;
-    if (!entry || !sf_index_exists(session->index, entry->path, &is_dir))
+    if (!entry || !entry->path_len)
+        return reply_error(out, cap, tag, "bad fid", out_len);
+    if (!fid_current(session, entry))
+        return reply_error(out, cap, tag, "Stale file handle", out_len);
+    if (!sf_index_exists(session->index, entry->path, &is_dir))
         return reply_error(out, cap, tag, "bad fid", out_len);
     if (mode != UINT32_MAX &&
         !(mode & UINT32_C(0x80000000)) != !is_dir)
@@ -882,7 +934,9 @@ static bool handle_wstat(SfP9Session *session, Reader *r, uint8_t *out,
                              NULL))
             return reply_error(out, cap, tag, "rename failed", out_len);
         // rename committed the path's session
-        rename_fids(session, old, old_len, to, to_len);
+        uint64_t new_generation = 0;
+        (void)fid_generation(session, to, &new_generation);
+        rename_fids(session, old, old_len, to, to_len, new_generation);
     }
     size_t pos = 0;
     if (!reply_start(out, cap, SF_P9_RWSTAT, tag, &pos))
