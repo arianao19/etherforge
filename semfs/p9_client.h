@@ -60,6 +60,8 @@ int sf_p9c_rename(SfP9Client *c, const char *from, const char *to,
                   bool noreplace);
 // One fid kept open per handle until clunk: open, read, write, truncate,
 // sync (blank Twstat) and clunk. The sync is the durable point for writes.
+// A handle also names the connection generation, so a reconnect invalidates
+// handles from the old socket instead of letting them name a new fid.
 int sf_p9c_open_handle(SfP9Client *c, const char *path, int flags,
                        uint32_t *handle);
 int sf_p9c_read_handle(SfP9Client *c, uint32_t handle, uint64_t offset,
