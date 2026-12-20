@@ -31,6 +31,9 @@ typedef struct {
     // merged, so each link replays the peer's log in order (Bayou
     // anti-entropy); dedup across links is by dot in the index.
     uint64_t agreed;
+    // A complete record failed to parse (not a bad fragment or sequence).
+    bool unparseable;
+    uint8_t unparseable_version;
 } SfSyncRx;
 
 void sf_sync_rx_init(SfSyncRx *rx);

@@ -5,6 +5,7 @@
 
 #undef NDEBUG // checks have side effects: never compile them out
 #include <assert.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -29,6 +30,7 @@ static uint8_t msg[SF_NFS_MAX_CALL + 8];
 static uint8_t in[SF_NFS_MAX_REPLY + 8];
 static size_t msg_len, in_len, rpos;
 static uint32_t xid = 7;
+static char semfsd_log[64];
 
 static void sleep_ms(unsigned ms)
 {
@@ -343,18 +345,50 @@ static void p9_create_write(int fd, uint32_t fid, const char *name,
     p9_rpc(fd, pos + strlen(text), SF_P9_RWRITE);
 }
 
+// Free for the daemon's TCP and UDP listeners: taken outside the range the
+// OS hands to bind(0) and outgoing connects, as in test_daemon. On OpenBSD
+// that range is below 49152; elsewhere it is higher than 2000.
 static uint16_t free_port(void)
 {
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    struct sockaddr_in a;
-    memset(&a, 0, sizeof a);
-    a.sin_family = AF_INET;
-    a.sin_addr.s_addr = htonl(UINT32_C(0x7f000001));
-    socklen_t len = sizeof a;
-    assert(fd >= 0 && bind(fd, (struct sockaddr *)&a, sizeof a) == 0 &&
-           getsockname(fd, (struct sockaddr *)&a, &len) == 0);
-    close(fd);
-    return ntohs(a.sin_port);
+#ifdef __OpenBSD__
+    enum { FIRST = 49152, COUNT = 16000 };
+#else
+    enum { FIRST = 2000, COUNT = 8000 };
+#endif
+    static unsigned next;
+    if (!next)
+        next = (unsigned)getpid() * 2654435761u ^ (unsigned)time(NULL);
+    for (;;) {
+        uint16_t port = (uint16_t)(FIRST + next++ % COUNT);
+        struct sockaddr_in a;
+        memset(&a, 0, sizeof a);
+        a.sin_family = AF_INET;
+        a.sin_addr.s_addr = htonl(UINT32_C(0x7f000001));
+        a.sin_port = htons(port);
+        int udp = socket(AF_INET, SOCK_DGRAM, 0);
+        int tcp = socket(AF_INET, SOCK_STREAM, 0);
+        bool ok = udp >= 0 && tcp >= 0 &&
+                  bind(udp, (const struct sockaddr *)&a, sizeof a) == 0 &&
+                  bind(tcp, (const struct sockaddr *)&a, sizeof a) == 0;
+        if (udp >= 0)
+            close(udp);
+        if (tcp >= 0)
+            close(tcp);
+        if (ok)
+            return port;
+    }
+}
+
+static void print_log(void)
+{
+    char text[256];
+    FILE *file = fopen(semfsd_log, "r");
+    if (!file)
+        return;
+    size_t got = fread(text, 1, sizeof text, file);
+    fclose(file);
+    if (got && fwrite(text, 1, got, stderr) != got)
+        fprintf(stderr, "semfsd log write failed\n");
 }
 
 static int nfs_connect(uint16_t port)
@@ -372,6 +406,7 @@ static int nfs_connect(uint16_t port)
         close(fd);
         sleep_ms(10);
     }
+    print_log();
     assert(!"semfsd NFS port never opened");
     return -1;
 }
@@ -414,12 +449,19 @@ static pid_t start(const char *wal, const char *sock, uint16_t port)
 #ifdef _WIN32
     char *args[] = {"semfsd", "--wal", (char *)wal, "--socket", (char *)sock,
                     "--nfs-port", port_text, NULL};
-    pid_t pid = os_spawn("./semfsd", args, -1, -1, -1);
-    assert(pid >= 0);
+    int log = open(semfsd_log, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    assert(log >= 0);
+    pid_t pid = os_spawn("./semfsd", args, -1, -1, log);
+    assert(pid >= 0 && close(log) == 0);
 #else
     pid_t pid = fork();
     assert(pid >= 0);
     if (!pid) {
+        int log = open(semfsd_log, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (log < 0 || dup2(log, STDERR_FILENO) < 0)
+            _exit(127);
+        if (log != STDERR_FILENO)
+            close(log);
         alarm(120); // survives execv: an aborted test leaves no daemon
         execl("./semfsd", "semfsd", "--wal", wal, "--socket", sock,
               "--nfs-port", port_text, (char *)NULL);
@@ -453,6 +495,7 @@ int main(void)
     assert(tmp >= 0 && close(tmp) == 0 && unlink(wal) == 0);
     char sock[40];
     snprintf(sock, sizeof sock, "%s.sock", wal);
+    snprintf(semfsd_log, sizeof semfsd_log, "%s.log", wal);
     uint16_t port = free_port();
     pid_t pid = start(wal, sock, port);
     int fd = nfs_connect(port);
@@ -621,6 +664,7 @@ int main(void)
     char epoch[48];
     snprintf(epoch, sizeof epoch, "%s.epoch", wal);
     unlink(epoch);
+    unlink(semfsd_log);
     assert(unlink(wal) == 0);
     puts("test_nfs_daemon: ok");
     return 0;

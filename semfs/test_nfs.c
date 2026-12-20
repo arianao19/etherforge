@@ -12,6 +12,7 @@
 #include "os.h"
 #else
 #include <sys/statvfs.h>
+#include <time.h>
 #include <unistd.h>
 #endif
 
@@ -1187,7 +1188,8 @@ static void test_mtime(const Fh *root)
     assert(make(&dir, "f", 1, 0, -1, &fh) == OK);
     assert(getattr(&dir, &d1) == OK && d1.mtime != d0.mtime);
     assert(getattr(&fh, &f0) == OK);
-    sleep(1); // stored mtime has whole seconds
+    struct timespec pause = {1, 0}; // stored mtime has whole seconds
+    nanosleep(&pause, NULL);
     assert(write_at(&fh, 0, "a", 1, 2).status == OK);
     assert(getattr(&fh, &f1) == OK && f1.mtime != f0.mtime);
     assert(getattr(&dir, &d0) == OK && d0.mtime != d1.mtime);
@@ -1407,7 +1409,9 @@ static void test_fs_info(const Fh *root, const char *path)
     uint64_t tfiles = r64(), ffiles = r64(), afiles = r64();
     assert(tbytes > 0 && fbytes <= tbytes && abytes == fbytes &&
            tfiles > 0 && ffiles <= tfiles && afiles == ffiles);
-#ifndef _WIN32
+#ifdef _WIN32
+    (void)path;
+#else
     struct statvfs vfs;
     assert(statvfs(path, &vfs) == 0);
     assert(tbytes == (uint64_t)vfs.f_bsize * vfs.f_blocks);

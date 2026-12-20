@@ -151,8 +151,11 @@ static enum SfSyncResult apply_record(SfSyncRx *rx, SfWal *wal,
     rx->active = false;
     if (!sf_wal_parse_record(rx->record, rx->total, NULL, &seq, NULL, NULL,
                              NULL, NULL) ||
-        seq != rx->seq)
+        seq != rx->seq) {
+        rx->unparseable = true;
+        rx->unparseable_version = rx->total >= 5 ? rx->record[4] : 0;
         return SF_SYNC_INVALID;
+    }
     if (seq_out)
         *seq_out = seq;
     if (seq <= rx->agreed)
@@ -226,6 +229,8 @@ enum SfSyncResult sf_sync_rx_apply(SfSyncRx *rx, SfWal *wal, SfIndex *index,
 {
     if (!rx || !wal || !index || !payload)
         return SF_SYNC_INVALID;
+    rx->unparseable = false;
+    rx->unparseable_version = 0;
     enum SfSyncResult result = SF_SYNC_INVALID;
     bool merged = false;
     size_t at = 0;

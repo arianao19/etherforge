@@ -152,6 +152,7 @@ struct rlimit {
 #define writev(...) os_writev(__VA_ARGS__)
 #define pread(...) os_pread(__VA_ARGS__)
 #define pwrite(...) os_pwrite(__VA_ARGS__)
+#undef lseek // mingw's io.h maps it to lseek64 under _FILE_OFFSET_BITS=64
 #define lseek(...) os_lseek(__VA_ARGS__)
 #define ftruncate(...) os_ftruncate(__VA_ARGS__)
 #define truncate(...) os_truncate(__VA_ARGS__)

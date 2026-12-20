@@ -120,6 +120,7 @@ typedef struct {
     uint32_t peer_format;
     bool format_logged;
     uint64_t format_logged_run;
+    uint64_t hello_heartbeat; // next heartbeat while a bulk hello waits
     bool bad_record_logged;
 } Link;
 
@@ -1315,16 +1316,26 @@ static void tx_step(Daemon *daemon, Link *link, uint64_t now)
     uint8_t payload[SF_SYNC_HEADER + SF_SYNC_CHUNK];
     size_t payload_len = 0;
     bool synced = link_synced(link);
-    if (!synced) {
-        // Only heartbeats until the peer's format is known and equal: no
-        // record or catch-up stream crosses a format mismatch (I7).
+    bool awaiting_hello = daemon->bulk_out.fd >= 0 &&
+                          daemon->bulk_out.link == link &&
+                          !daemon->bulk_out.ready;
+    if (!synced || (awaiting_hello && now >= link->hello_heartbeat)) {
+        // Only heartbeats until formats match. While our TCP hello waits for
+        // its answer the receiver also needs our heartbeat first, so send one
+        // every 50 ms and keep records moving over wirebus in between. The
+        // tip is zero then: a tip with records still in flight would make the
+        // receiver request a resend and reset this sender's cursor.
         payload_len = encode_heartbeat(daemon, payload);
+        if (synced)
+            memset(payload + 2, 0, 8);
         WbPacket data, parity;
         if (!link_send(link, now, payload, payload_len, &data, &parity))
             return;
         if (!send_udp(daemon, link, &data) ||
             (parity.len && !send_udp(daemon, link, &parity)))
             return;
+        if (synced)
+            link->hello_heartbeat = now + 50000;
         return;
     }
     if (link->resend_pending && now >= link->last_resend + 20000) {
@@ -1429,6 +1440,7 @@ static void peer_restarted(Link *link)
     link->handshake = false;
     link->format_logged = false;
     link->format_logged_run = 0;
+    link->hello_heartbeat = 0;
     link->bad_record_logged = false;
     request_resend(link);
 }
@@ -1461,13 +1473,13 @@ static enum SfSyncResult merge_payload(Daemon *daemon, Link *link,
     uint64_t seq = 0;
     enum SfSyncResult applied = sf_sync_rx_apply(
         &link->rx, &daemon->wal, &daemon->index, bytes, len, &seq);
-    if (applied == SF_SYNC_INVALID && !seq && !link->bad_record_logged &&
-        link->rx.total >= SF_WAL_HEADER) {
+    if (applied == SF_SYNC_INVALID && link->rx.unparseable &&
+        !link->bad_record_logged) {
         link->bad_record_logged = true;
         fprintf(stderr, "semfsd: peer session %" PRIu32
                         " sent an unparseable record (version %u); "
                         "not merged\n",
-                link->session, (unsigned)link->rx.record[4]);
+                link->session, (unsigned)link->rx.unparseable_version);
     }
     if (applied == SF_SYNC_GAP)
         request_resend(link);
@@ -1563,12 +1575,16 @@ static void sync_rx_play(Daemon *daemon, Link *link, uint64_t now)
                 continue;
             }
             uint64_t tip = data.len >= 10 ? get_be(data.bytes + 2, 8) : 0;
-            // Peer is idle with records we have not merged: something was
-            // lost; tx_step rate-limits the request.
-            if (tip > link->rx.agreed + 1)
-                request_resend(link);
-            else
-                link->caught_up = true;
+            // A zero tip carries only run id and format (handshake while
+            // records are in flight): no resend and not caught up yet.
+            if (data.len < 10 || tip) {
+                // Peer is idle with records we have not merged: something was
+                // lost; tx_step rate-limits the request.
+                if (tip > link->rx.agreed + 1)
+                    request_resend(link);
+                else
+                    link->caught_up = true;
+            }
             merge_gossip(daemon, link, data.bytes, data.len);
             // A fresh node writes once caught up with every peer: its stamps
             // then exceed any tombstone horizon those peers relied on.
@@ -1831,10 +1847,7 @@ static void bulk_receive(Daemon *daemon, uint64_t now)
         // Before the reply: a restarted sender is read again from 1.
         if (link && advanced)
             peer_epoch(link, link->bulk_auth.peer_epoch);
-        // Reply with where to start: no gap, nothing merged twice.
-        if (got > 0 && (!link || !bulk_queue_hello(bulk, &link->bulk_auth,
-                                                   link->rx.agreed + 1) ||
-                        !bulk_flush(bulk, now) || bulk->len))
+        if (got > 0 && !link)
             got = -1;
         if (got < 0 || (!got && now - bulk->since > 2000000))
             bulk_close(daemon, bulk, now);
@@ -1842,13 +1855,29 @@ static void bulk_receive(Daemon *daemon, uint64_t now)
             return;
         bulk->link = link;
         bulk->since = now;
-        link->bulk_in = true;
-        link->resend_pending = false;
     }
     Link *link = bulk->link;
     if (!link_synced(link)) {
-        bulk_close(daemon, bulk, now);
+        // A sender opens its stream as soon as it sees our heartbeat, before
+        // we saw its own. Holding the hello reply keeps the stream from being
+        // accepted and dropped (or counted by a test proxy) before both sides
+        // know the formats match. A restarted peer resets the handshake; the
+        // ready stream is dropped then so it reconnects.
+        if (bulk->ready || now - bulk->since > 2000000)
+            bulk_close(daemon, bulk, now);
         return;
+    }
+    if (!bulk->ready) {
+        // Reply with where to start: no gap, nothing merged twice.
+        if (!bulk_queue_hello(bulk, &link->bulk_auth, link->rx.agreed + 1) ||
+            !bulk_flush(bulk, now) || bulk->len) {
+            bulk_close(daemon, bulk, now);
+            return;
+        }
+        bulk->ready = true;
+        bulk->since = now;
+        link->bulk_in = true;
+        link->resend_pending = false;
     }
     for (unsigned pass = 0; pass < 4; pass++) { // ~256 KiB, as bulk_send
         ssize_t got = recv(bulk->fd, bulk->buf + bulk->len,

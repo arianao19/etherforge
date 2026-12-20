@@ -442,7 +442,9 @@ static void test_frame_checks(void)
                             &seq) == SF_SYNC_INVALID);
     assert(APPLY(s[0]) == SF_SYNC_INCOMPLETE);
     assert(APPLY(s[2]) == SF_SYNC_INVALID); // fragment 1 skipped
+    assert(!rx.unparseable); // a bad fragment is not an unparseable record
     assert(APPLY(edited(&s[1], 19, 4)) == SF_SYNC_INVALID); // count changed
+    assert(!rx.unparseable);
     // Malformed single frames between fragments must not reset the record
     // being reassembled: each is refused at the header.
     Fragment bad = *one;
@@ -456,6 +458,7 @@ static void test_frame_checks(void)
     assert(APPLY(edited(one, 18, 0x80)) == SF_SYNC_INVALID); // count 0x8001
     assert(APPLY(edited(one, 1, 'R')) == SF_SYNC_INVALID);
     assert(APPLY(edited(one, 2, 2)) == SF_SYNC_INVALID); // version
+    assert(!rx.unparseable);
     assert(APPLY(s[1]) == SF_SYNC_INCOMPLETE);
     assert(APPLY(s[2]) == SF_SYNC_OK && seq == 2);
     assert(APPLY(small.items[0]) == SF_SYNC_OK && seq == 3);
@@ -469,6 +472,16 @@ static void test_frame_checks(void)
     assert(APPLY(three) == SF_SYNC_OK && seq == 6 && rx.agreed == 6);
     assert(has(b, "/f/4", "v") && !has(b, "/f/5", "v"));
 #undef APPLY
+
+    // A complete record with an unknown version is what unparseable means.
+    SfSyncRx badrx;
+    sf_sync_rx_init(&badrx);
+    Fragment wrong = *one;
+    wrong.bytes[SF_SYNC_HEADER + 4] = 9;
+    seq = 0;
+    assert(sf_sync_rx_apply(&badrx, &b->wal, &b->index, wrong.bytes,
+                            wrong.len, &seq) == SF_SYNC_INVALID);
+    assert(badrx.unparseable && badrx.unparseable_version == 9 && !seq);
 
     // A record of exactly SF_WAL_RECORD_MAX bytes is accepted, and one of
     // exactly SF_SYNC_CHUNK bytes is a single fragment.
