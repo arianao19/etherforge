@@ -2273,7 +2273,7 @@ static void check_version_cut(const SfIndex *index, const uint8_t *big,
     bool c_main_b = false;
     for (size_t i = 0; i < count; i++) {
         char path[130];
-        snprintf(path, sizeof path, "/%s", names[i]);
+        snprintf(path, sizeof path, "/%.120s", names[i]);
         uint64_t size = 0;
         assert(sf_index_size(index, path, &size));
         assert(size <= sizeof buf);
