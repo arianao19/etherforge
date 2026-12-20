@@ -1288,9 +1288,10 @@ static bool can_fit_record(const SfIndex *index, const uint8_t *key,
     int oi = origin ? origin_slot(index, origin) : -1;
     uint64_t need_oseq = oseq;
     if (!origin) {
-        if (index->self && origin_slot(index, index->self) >= 0) {
-            oi = origin_slot(index, index->self);
-            need_oseq = index->vv[oi] + 1;
+        int self = index->self ? origin_slot(index, index->self) : -1;
+        if (self >= 0) {
+            oi = self;
+            need_oseq = index->vv[self] + 1;
         } else {
             need_oseq = 1;
         }
@@ -5071,7 +5072,8 @@ bool sf_index_list(const SfIndex *index, const char *dir,
         stage[raw].type = type;
         raw++;
     }
-    qsort(stage, raw, sizeof *stage, entry_order);
+    if (raw > 1)
+        qsort(stage, raw, sizeof *stage, entry_order);
     size_t used = 0;
     for (size_t i = 0; i < raw; i++) {
         if (used && same_name(&stage[used - 1], stage[i].name,
@@ -5140,7 +5142,8 @@ bool sf_index_list(const SfIndex *index, const char *dir,
     slot_oseq_done(&cache);
     // Derived names were checked against the sorted real list; sort all
     // again in case their order shifted among themselves.
-    qsort(stage, raw, sizeof *stage, entry_order);
+    if (raw > 1)
+        qsort(stage, raw, sizeof *stage, entry_order);
     used = 0;
     for (size_t i = 0; i < raw; i++) {
         if (used && same_name(&stage[used - 1], stage[i].name,

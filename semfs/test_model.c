@@ -429,10 +429,11 @@ static unsigned model_files(const Node *n, MFile *files)
             }
         if (main < nh) {
             assert(nreal < MAX_FILES);
-            snprintf(real[nreal], MAX_NAME, "%s", paths[p]);
+            snprintf(real[nreal], MAX_NAME, "%.*s", MAX_NAME - 1, paths[p]);
             assert(nreal < MAX_FILES);
             MFile *f = &files[nreal++];
-            snprintf(f->path, sizeof f->path, "%s", paths[p]);
+            snprintf(f->path, sizeof f->path, "%.*s",
+                     (int)sizeof f->path - 1, paths[p]);
             const Record *r = &records[heads[main]];
             f->len = r->len;
             memcpy(f->data, r->data, r->len);

@@ -186,7 +186,7 @@ static void members_cut(const char *path, char out[65])
 {
 #ifndef _WIN32
     char cmd[300];
-    snprintf(cmd, sizeof cmd, "./semfsd --wal '%s' --members", path);
+    snprintf(cmd, sizeof cmd, "./semfsd --wal '%.63s' --members", path);
     FILE *p = popen(cmd, "r");
     assert(p);
     char line[256];
@@ -211,7 +211,8 @@ static int reclaim_cmd(const char *path, const char *cut)
 #ifndef _WIN32
     char cmd[400];
     snprintf(cmd, sizeof cmd,
-             "./semfsd --wal '%s' --reclaim %s >/dev/null 2>&1", path, cut);
+             "./semfsd --wal '%.63s' --reclaim %.64s >/dev/null 2>&1", path,
+             cut);
     int st = system(cmd);
     return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
 #else

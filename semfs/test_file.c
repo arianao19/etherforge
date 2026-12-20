@@ -305,6 +305,8 @@ static void test_model(void)
     for (unsigned i = 0; i < 2; i++)
         while (m[i].count)
             free(m[i].chunks[--m[i].count]);
+    while (shrink_model.count)
+        free(shrink_model.chunks[--shrink_model.count]);
     assert(sf_wal_close(&wal) && unlink(tmp) == 0);
     sf_index_init(&index_state);
 }

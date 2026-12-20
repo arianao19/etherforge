@@ -130,8 +130,11 @@ rm "$a/moved/b.txt"
 rmdir "$a/moved"
 test ! -e "$a/moved"
 
-# Written through A's mount, read through B's.
+# Written through A's mount, read through B's. OpenBSD's NFS client only
+# sends COMMIT on fsync/sync, not close; UNSTABLE data stays in the server's
+# session until then, so sync both mounts to reach the commit point.
 echo "from node a" > "$a/synced.txt"
+sync
 tries=0
 until test "$(cat "$b/synced.txt" 2>/dev/null)" = "from node a"; do
     tries=$((tries + 1))
@@ -140,6 +143,7 @@ until test "$(cat "$b/synced.txt" 2>/dev/null)" = "from node a"; do
 done
 # And back: B's change shows on A.
 echo "from node b" >> "$b/synced.txt"
+sync
 tries=0
 until test "$(cat "$a/synced.txt" 2>/dev/null)" = "from node a
 from node b"; do

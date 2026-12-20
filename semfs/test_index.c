@@ -1102,6 +1102,7 @@ static void test_session_powerloss(void)
         }
     }
     assert(unlink(master) == 0);
+    sf_index_free(&check);
     sf_index_init(&index_state);
 }
 
