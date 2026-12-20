@@ -2118,6 +2118,542 @@ static void test_charge_transients(void)
     sf_index_init(&index_state);
 }
 
+static void copy_path(const char *from, const char *to)
+{
+    int in = open(from, O_RDONLY);
+    int out = open(to, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    assert(in >= 0 && out >= 0);
+    static uint8_t buf[65536];
+    for (;;) {
+        ssize_t n = read(in, buf, sizeof buf);
+        assert(n >= 0);
+        if (!n)
+            break;
+        assert(write(out, buf, (size_t)n) == n);
+    }
+    assert(close(in) == 0 && close(out) == 0);
+}
+
+static void write_prefix(const char *path, const uint8_t *bytes, size_t len)
+{
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    assert(fd >= 0);
+    if (len)
+        assert(write(fd, bytes, len) == (ssize_t)len);
+    assert(close(fd) == 0);
+}
+
+// Record boundaries and midpoints of a log with concurrent versions: every
+// cut replays to one of the committed versions, never a mix or a crash.
+static void test_conflict_powerloss(void)
+{
+    char master[32], cut[32];
+    fresh(master);
+    fresh(cut);
+    SfWal wal;
+    sf_index_init(&index_state);
+    assert(sf_wal_open(&wal, master, true, true) &&
+           sf_index_load(&index_state, &wal));
+    assert(sf_index_write(&index_state, &wal, "/f", 0, "v1", 2, NULL));
+    uint64_t s1 = wal.next_seq - 1;
+    remote_v3(&wal, 101, 1, 10, "/f", "A", 1, 1000, false, NULL);
+    uint64_t s2 = wal.next_seq - 1;
+    remote_v3(&wal, 202, 1, 20, "/f", "B", 1, 1000, false, NULL);
+    uint64_t s3 = wal.next_seq - 1;
+    assert(sf_wal_close(&wal));
+    static uint8_t all[64 * 1024];
+    int fd = open(master, O_RDONLY);
+    assert(fd >= 0);
+    ssize_t got = read(fd, all, sizeof all);
+    assert(got > 0);
+    size_t master_size = (size_t)got;
+    close(fd);
+    uint64_t bound[64];
+    SfWal src;
+    assert(sf_wal_open(&src, master, false, false));
+    uint64_t records = src.next_seq - 1;
+    assert(records < 60);
+    uint64_t off = 0;
+    bound[0] = 0;
+    for (uint64_t seq = 1; seq <= records; seq++) {
+        static uint8_t rec[SF_WAL_RECORD_MAX];
+        size_t len = 0;
+        assert(sf_wal_read(&src, seq, rec, sizeof rec, &len));
+        off += len;
+        bound[seq] = off;
+    }
+    assert(sf_wal_close(&src) && off == master_size);
+    static const char *versions[] = {"v1", "A", "B"};
+    for (int mid = 0; mid < 2; mid++) {
+        for (uint64_t r = 0; r <= records; r++) {
+            if (mid && !r)
+                continue;
+            uint64_t done = mid ? r - 1 : r;
+            uint64_t at = mid ? bound[r - 1] + (bound[r] - bound[r - 1]) / 2
+                              : bound[r];
+            if (!at)
+                continue;
+            write_prefix(cut, all, (size_t)at);
+            SfWal w;
+            assert(sf_wal_open(&w, cut, false, true));
+            SfIndex check;
+            sf_index_init(&check);
+            assert(sf_index_load(&check, &w));
+            unsigned stage = done >= s1 ? 1 : 0;
+            if (done >= s2)
+                stage = 2;
+            if (done >= s3)
+                stage = 3;
+            const uint8_t *v = NULL;
+            size_t vl = 0;
+            if (!stage)
+                assert(!sf_index_lookup(&check, "/f", &v, &vl));
+            else
+                assert(sf_index_lookup(&check, "/f", &v, &vl) &&
+                       vl == strlen(versions[stage - 1]) &&
+                       !memcmp(v, versions[stage - 1], vl));
+            SfIndexEntry entries[8];
+            size_t count = 0;
+            assert(sf_index_list(&check, "/", entries, 8, &count));
+            assert(count == stage);
+            unsigned seen = 0;
+            for (size_t i = 0; i < count; i++) {
+                char path[128];
+                assert(entries[i].name_len < 120);
+                snprintf(path, sizeof path, "/%.*s",
+                         (int)entries[i].name_len, (const char *)entries[i].name);
+                uint64_t size = 0;
+                if (!sf_index_size(&check, path, &size) || size != 2)
+                    assert(sf_index_size(&check, path, &size) && size == 1);
+                char buf[8];
+                size_t gotlen = 0;
+                assert(sf_index_read(&check, path, 0, buf, size, &gotlen) ==
+                           SF_INDEX_READ_OK &&
+                       gotlen == size);
+                bool match = false;
+                for (unsigned k = 0; k < stage; k++)
+                    if (size == strlen(versions[k]) &&
+                        !memcmp(buf, versions[k], size))
+                        match = true;
+                assert(match);
+                seen++;
+            }
+            assert(seen == stage);
+            sf_index_free(&check);
+            assert(sf_wal_close(&w));
+            assert(unlink(cut) == 0);
+        }
+    }
+    assert(unlink(master) == 0);
+    sf_index_init(&index_state);
+}
+
+static bool big_file_version(const uint8_t *buf, size_t len,
+                             const uint8_t *big, size_t big_len)
+{
+    return len == big_len && !memcmp(buf, big, len);
+}
+
+// Check every visible file is one of the committed versions of its path.
+static void check_version_cut(const SfIndex *index, const uint8_t *big,
+                              size_t big_len, bool reclaimed)
+{
+    SfIndexEntry entries[8];
+    size_t count = 0;
+    assert(sf_index_list(index, "/", entries, 8, &count));
+    char names[8][128];
+    assert(count <= 8);
+    for (size_t i = 0; i < count; i++) {
+        assert(entries[i].name_len < 120);
+        memcpy(names[i], entries[i].name, entries[i].name_len);
+        names[i][entries[i].name_len] = 0;
+    }
+    static uint8_t buf[70000];
+    unsigned f_versions = 0, g_present = 0, c_count = 0, c_a = 0, c_b = 0;
+    bool c_main_b = false;
+    for (size_t i = 0; i < count; i++) {
+        char path[130];
+        snprintf(path, sizeof path, "/%s", names[i]);
+        uint64_t size = 0;
+        assert(sf_index_size(index, path, &size));
+        assert(size <= sizeof buf);
+        size_t got = 0;
+        if (size)
+            assert(sf_index_read(index, path, 0, buf, (size_t)size, &got) ==
+                       SF_INDEX_READ_OK &&
+                   got == size);
+        if (!strcmp(names[i], "f")) {
+            assert((size == 3 && !memcmp(buf, "new", 3)) ||
+                   (!reclaimed && big_file_version(buf, (size_t)size, big,
+                                                   big_len)));
+            f_versions++;
+        } else if (!strcmp(names[i], "g")) {
+            assert(!reclaimed && size == 1 && buf[0] == 'G');
+            g_present++;
+        } else if (!strcmp(names[i], "c") ||
+                   !strncmp(names[i], "c.sync-conflict-", 16)) {
+            if (size == 1 && buf[0] == 'A') {
+                c_count++;
+                c_a++;
+            } else if (size == 1 && buf[0] == 'B') {
+                c_count++;
+                c_b++;
+                if (!strcmp(names[i], "c"))
+                    c_main_b = true;
+            } else
+                assert(!"unexpected c version");
+        } else
+            assert(!"unexpected file");
+    }
+    (void)f_versions;
+    (void)g_present;
+    assert(c_a <= 1 && c_b <= 1 && c_count <= 2);
+    if (c_count == 2)
+        assert(c_main_b);
+}
+
+static void build_compact_master(const char *master, uint8_t *big,
+                                 size_t big_len)
+{
+    for (size_t i = 0; i < big_len; i++)
+        big[i] = (uint8_t)(i * 13 + 7);
+    SfWal wal;
+    sf_index_init(&index_state);
+    assert(sf_wal_open(&wal, master, true, true) &&
+           sf_index_load(&index_state, &wal));
+    assert(sf_index_write(&index_state, &wal, "/f", 0, big, big_len, NULL));
+    assert(sf_index_stage_write(&index_state, &wal, "/f", 0, "new", 3));
+    assert(sf_index_stage_truncate(&index_state, &wal, "/f", 3));
+    assert(sf_index_session_commit(&index_state, &wal, "/f"));
+    assert(sf_index_write(&index_state, &wal, "/g", 0, "G", 1, NULL));
+    assert(sf_index_remove(&index_state, &wal, "/g", NULL));
+    remote_v3(&wal, 101, 1, 10, "/c", "A", 1, 1000, false, NULL);
+    remote_v3(&wal, 202, 1, 20, "/c", "B", 1, 1000, false, NULL);
+    assert(sf_wal_close(&wal));
+    sf_index_init(&index_state);
+}
+
+static size_t read_file(const char *path, uint8_t *buf, size_t cap)
+{
+    int fd = open(path, O_RDONLY);
+    assert(fd >= 0);
+    ssize_t n = read(fd, buf, cap);
+    assert(n >= 0 && close(fd) == 0);
+    return (size_t)n;
+}
+
+// Compact and reclaim copies are cut at every record boundary; every prefix
+// replays to committed versions. Interrupted rewrites leave the old WAL.
+static void test_compact_reclaim_powerloss(void)
+{
+    char master[32], work[32], cut[32];
+    fresh(master);
+    fresh(work);
+    fresh(cut);
+    static uint8_t big[70000];
+    build_compact_master(master, big, sizeof big);
+    static uint8_t compacted[256 * 1024], reclaimed[256 * 1024];
+    SfWal wal;
+    sf_index_init(&index_state);
+    copy_path(master, work);
+    assert(sf_wal_open(&wal, work, true, true) &&
+           sf_index_load(&index_state, &wal));
+    assert(sf_index_compact(&index_state, &wal, work));
+    assert(sf_wal_close(&wal));
+    size_t compact_size = read_file(work, compacted, sizeof compacted);
+    copy_path(master, work);
+    assert(sf_wal_open(&wal, work, true, true) &&
+           sf_index_load(&index_state, &wal));
+    index_state.gc_candidate = 0;
+    assert(sf_index_reclaim(&index_state, &wal, work));
+    assert(sf_wal_close(&wal));
+    size_t reclaimed_size = read_file(work, reclaimed, sizeof reclaimed);
+    assert(reclaimed_size < compact_size);
+    for (int pass = 0; pass < 2; pass++) {
+        const uint8_t *bytes = pass ? reclaimed : compacted;
+        size_t total = pass ? reclaimed_size : compact_size;
+        write_prefix(work, bytes, total);
+        SfWal src;
+        assert(sf_wal_open(&src, work, false, false));
+        uint64_t records = src.next_seq - 1;
+        uint64_t bound[64];
+        assert(records < 60);
+        uint64_t off = 0;
+        bound[0] = 0;
+        for (uint64_t seq = 1; seq <= records; seq++) {
+            static uint8_t rec[SF_WAL_RECORD_MAX];
+            size_t len = 0;
+            assert(sf_wal_read(&src, seq, rec, sizeof rec, &len));
+            off += len;
+            bound[seq] = off;
+        }
+        assert(off == total);
+        assert(sf_wal_close(&src));
+        for (uint64_t r = 1; r <= records; r++) {
+            write_prefix(cut, bytes, (size_t)bound[r]);
+            SfWal w;
+            assert(sf_wal_open(&w, cut, false, true));
+            SfIndex check;
+            sf_index_init(&check);
+            assert(sf_index_load(&check, &w));
+            check_version_cut(&check, big, sizeof big, pass == 1);
+            sf_index_free(&check);
+            assert(sf_wal_close(&w));
+        }
+    }
+    // A failed copy write (RLIMIT_FSIZE) leaves the old log and retries.
+    for (int reclaim = 0; reclaim < 2; reclaim++) {
+        copy_path(master, work);
+        assert(sf_wal_open(&wal, work, true, true) &&
+               sf_index_load(&index_state, &wal));
+        index_state.gc_candidate = 0;
+        struct rlimit saved;
+#ifdef SIGXFSZ
+        void (*old)(int) = signal(SIGXFSZ, SIG_IGN);
+#endif
+        bool limited = limit_file(1, &saved);
+        bool ok = reclaim ? sf_index_reclaim(&index_state, &wal, work)
+                          : sf_index_compact(&index_state, &wal, work);
+        if (limited)
+            assert(setrlimit(RLIMIT_FSIZE, &saved) == 0);
+#ifdef SIGXFSZ
+        signal(SIGXFSZ, old);
+#endif
+        assert(limited || ok);
+        if (limited)
+            assert(!ok);
+        if (limited) {
+            assert(sf_wal_close(&wal));
+            assert(sf_wal_open(&wal, work, false, true) &&
+                   sf_index_load(&index_state, &wal));
+        }
+        expect_value("/f", "new");
+        bool is_dir = false;
+        assert(!sf_index_exists(&index_state, "/g", &is_dir));
+        assert(reclaim ? sf_index_reclaim(&index_state, &wal, work)
+                       : sf_index_compact(&index_state, &wal, work));
+        assert(sf_wal_close(&wal));
+    }
+    // A directory sync failure after reclaim installs the matching index but
+    // refuses further appends until reopen; the copy still replays.
+    copy_path(master, work);
+    assert(sf_wal_open(&wal, work, true, true) &&
+           sf_index_load(&index_state, &wal));
+    index_state.gc_candidate = 0;
+    wal.fail_replace_sync = 0;
+    assert(!sf_index_reclaim(&index_state, &wal, work));
+    assert(wal.next_seq == UINT64_MAX);
+    assert(sf_wal_close(&wal) && sf_wal_open(&wal, work, false, true));
+    assert(sf_index_load(&index_state, &wal));
+    expect_value("/f", "new");
+    check_version_cut(&index_state, big, sizeof big, true);
+    assert(sf_wal_close(&wal));
+    assert(unlink(master) == 0 && unlink(work) == 0 && unlink(cut) == 0);
+    sf_index_init(&index_state);
+}
+
+// Failure at each commit path: allocations, WAL append, short write and sync
+// leave no stale index state and a replayable log.
+static void test_failure_injection_paths(void)
+{
+    char tmp[32];
+    fresh(tmp);
+    SfWal wal;
+    sf_index_init(&index_state);
+    assert(sf_wal_open(&wal, tmp, true, true) &&
+           sf_index_load(&index_state, &wal));
+    bool is_dir = false;
+    // create (dir/file), write, shrink, extend, remove, rename under WAL
+    // append failure; nothing changes and the retry succeeds.
+    wal.fail_append = 0;
+    assert(!sf_index_create(&index_state, &wal, "/d", true, NULL));
+    wal.fail_append = -1;
+    assert(!sf_index_exists(&index_state, "/d", &is_dir));
+    assert(sf_index_create(&index_state, &wal, "/d", true, NULL));
+    wal.fail_append = 0;
+    assert(!sf_index_create(&index_state, &wal, "/d/f", false, NULL));
+    wal.fail_append = -1;
+    assert(!sf_index_exists(&index_state, "/d/f", &is_dir));
+    assert(sf_index_create(&index_state, &wal, "/d/f", false, NULL));
+    wal.fail_append = 0;
+    assert(!sf_index_write(&index_state, &wal, "/d/f", 0, "abc", 3, NULL));
+    wal.fail_append = -1;
+    expect_value("/d/f", "");
+    assert(sf_index_write(&index_state, &wal, "/d/f", 0, "abc", 3, NULL));
+    wal.fail_append = 0;
+    assert(!sf_index_truncate(&index_state, &wal, "/d/f", 1, NULL));
+    wal.fail_append = -1;
+    expect_value("/d/f", "abc");
+    assert(sf_index_truncate(&index_state, &wal, "/d/f", 1, NULL));
+    expect_value("/d/f", "a");
+    wal.fail_append = 0;
+    assert(!sf_index_write(&index_state, &wal, "/d/f", 10, "z", 1, NULL));
+    wal.fail_append = -1;
+    uint64_t size = 0;
+    assert(sf_index_size(&index_state, "/d/f", &size) && size == 1);
+    assert(sf_index_write(&index_state, &wal, "/d/f", 10, "z", 1, NULL));
+    assert(sf_index_size(&index_state, "/d/f", &size) && size == 11);
+    wal.fail_append = 0;
+    assert(!sf_index_rename(&index_state, &wal, "/d/f", "/d/g", NULL, NULL));
+    wal.fail_append = -1;
+    assert(sf_index_exists(&index_state, "/d/f", &is_dir));
+    assert(sf_index_rename(&index_state, &wal, "/d/f", "/d/g", NULL, NULL));
+    wal.fail_append = 0;
+    assert(!sf_index_remove(&index_state, &wal, "/d/g", NULL));
+    wal.fail_append = -1;
+    assert(sf_index_exists(&index_state, "/d/g", &is_dir));
+    // Allocation failure on a rename needing a new slot changes nothing.
+    assert(sf_index_write(&index_state, &wal, "/src", 0, "S", 1, NULL));
+    sf_index_set_alloc_fail(&index_state, 0);
+    assert(!sf_index_rename(&index_state, &wal, "/src", "/newdst", NULL, NULL));
+    sf_index_set_alloc_fail(&index_state, -1);
+    assert(sf_index_exists(&index_state, "/src", &is_dir));
+    assert(!sf_index_exists(&index_state, "/newdst", &is_dir));
+    assert(sf_index_rename(&index_state, &wal, "/src", "/newdst", NULL, NULL));
+    // Remote conflict record: write and allocation failure reject cleanly.
+    uint8_t key[SF_WAL_KEY_MAX];
+    size_t key_len = path_key(key, "/conf");
+    static uint8_t value[64];
+    for (int origin = 0; origin < 2; origin++) {
+        char scratch[32];
+        fresh(scratch);
+        SfWal peer;
+        assert(sf_wal_open(&peer, scratch, true, true));
+        put_be64_test(value, 1);
+        put_be64_test(value + 8, 1000);
+        value[16] = 0;
+        value[17] = 0;
+        value[SF_VERSION_HEAD] = (uint8_t)('P' + origin);
+        SfStamp stamp = {(uint32_t)(300 + origin), 1, 10 + (uint64_t)origin};
+        assert(sf_wal_append_version(&peer, 3, &stamp, SF_WAL_PUT, key,
+                                     key_len, value, SF_VERSION_HEAD + 1,
+                                     NULL));
+        static uint8_t rec[SF_WAL_RECORD_MAX];
+        size_t rlen = 0;
+        assert(sf_wal_read(&peer, 1, rec, sizeof rec, &rlen));
+        assert(sf_wal_close(&peer));
+        uint64_t tip = wal.next_seq;
+        if (origin == 0) {
+            wal.fail_append = 0;
+            assert(sf_index_commit_remote(&index_state, &wal, rec, rlen) ==
+                   SF_INDEX_REMOTE_REJECTED);
+            wal.fail_append = -1;
+            assert(wal.next_seq == tip);
+            assert(!sf_index_exists(&index_state, "/conf", &is_dir));
+        } else {
+            sf_index_set_alloc_fail(&index_state, 0);
+            assert(sf_index_commit_remote(&index_state, &wal, rec, rlen) ==
+                   SF_INDEX_REMOTE_REJECTED);
+            sf_index_set_alloc_fail(&index_state, -1);
+            assert(wal.next_seq == tip);
+        }
+        assert(sf_index_commit_remote(&index_state, &wal, rec, rlen) ==
+               SF_INDEX_REMOTE_APPLIED);
+        assert(unlink(scratch) == 0);
+    }
+    // Sync failure at create/remove/rename returns false while the applied
+    // record stays replayable; a later sync makes it durable.
+    wal.fail_sync = 0;
+    assert(!sf_index_create(&index_state, &wal, "/d/sync", true, NULL));
+    wal.fail_sync = -1;
+    assert(sf_index_exists(&index_state, "/d/sync", &is_dir) && is_dir);
+    wal.fail_sync = 0;
+    assert(!sf_index_remove(&index_state, &wal, "/d/sync", NULL));
+    wal.fail_sync = -1;
+    assert(!sf_index_exists(&index_state, "/d/sync", &is_dir));
+    wal.fail_sync = 0;
+    assert(!sf_index_rename(&index_state, &wal, "/newdst", "/after", NULL,
+                            NULL));
+    wal.fail_sync = -1;
+    assert(sf_index_exists(&index_state, "/after", &is_dir));
+    assert(sf_wal_sync(&wal));
+    assert(sf_wal_close(&wal) && sf_wal_open(&wal, tmp, false, false) &&
+           sf_index_load(&index_state, &wal));
+    expect_value("/after", "S");
+    // Short writes (RLIMIT_FSIZE) at create, write, shrink, extend, remove and
+    // rename leave the old state and retry cleanly.
+    struct rlimit saved;
+#ifdef SIGXFSZ
+    void (*old)(int) = signal(SIGXFSZ, SIG_IGN);
+#endif
+    const char *ops[6] = {"create", "write", "shrink", "extend", "remove",
+                          "rename"};
+    for (int i = 0; i < 6; i++) {
+        if (sf_index_exists(&index_state, "/moved", &is_dir))
+            assert(sf_index_remove(&index_state, &wal, "/moved", NULL));
+        if (sf_index_exists(&index_state, "/short", &is_dir))
+            assert(sf_index_remove(&index_state, &wal, "/short", NULL));
+        assert(sf_index_write(&index_state, &wal, "/short", 0, "hello", 5,
+                              NULL));
+        uint64_t end = wal.valid_end;
+        bool limited = limit_file(end + 5, &saved);
+        bool ok = false;
+        if (!strcmp(ops[i], "create"))
+            ok = sf_index_create(&index_state, &wal, "/sd", true, NULL);
+        else if (!strcmp(ops[i], "write"))
+            ok = sf_index_write(&index_state, &wal, "/short", 0,
+                                "abcdefghijklmnop", 16, NULL);
+        else if (!strcmp(ops[i], "shrink"))
+            ok = sf_index_truncate(&index_state, &wal, "/short", 2, NULL);
+        else if (!strcmp(ops[i], "extend"))
+            ok = sf_index_write(&index_state, &wal, "/short", 20000, "e", 1,
+                                NULL);
+        else if (!strcmp(ops[i], "remove"))
+            ok = sf_index_remove(&index_state, &wal, "/short", NULL);
+        else
+            ok = sf_index_rename(&index_state, &wal, "/short", "/moved",
+                                 NULL, NULL);
+        if (limited)
+            assert(setrlimit(RLIMIT_FSIZE, &saved) == 0);
+        assert(limited || ok);
+        if (limited && !ok) {
+            // State stays as before the unfinished record.
+            if (!strcmp(ops[i], "create"))
+                assert(!sf_index_exists(&index_state, "/sd", &is_dir));
+            else if (!strcmp(ops[i], "remove"))
+                expect_value("/short", "hello");
+            else if (!strcmp(ops[i], "rename")) {
+                expect_value("/short", "hello");
+                assert(!sf_index_exists(&index_state, "/moved", &is_dir));
+            } else if (!strcmp(ops[i], "shrink") ||
+                       !strcmp(ops[i], "extend")) {
+                expect_value("/short", "hello");
+            }
+        }
+        // Finish the operation after the limit is gone.
+        if (!strcmp(ops[i], "create"))
+            assert(sf_index_exists(&index_state, "/sd", &is_dir) ||
+                   sf_index_create(&index_state, &wal, "/sd", true, NULL));
+        else if (!strcmp(ops[i], "write"))
+            assert(sf_index_write(&index_state, &wal, "/short", 0,
+                                  "abcdefghijklmnop", 16, NULL));
+        else if (!strcmp(ops[i], "shrink")) {
+            if (sf_index_size(&index_state, "/short", &size) && size != 2)
+                assert(sf_index_truncate(&index_state, &wal, "/short", 2,
+                                         NULL));
+        } else if (!strcmp(ops[i], "extend")) {
+            if (sf_index_size(&index_state, "/short", &size) && size < 20001)
+                assert(sf_index_write(&index_state, &wal, "/short", 20000, "e",
+                                      1, NULL));
+        } else if (!strcmp(ops[i], "remove")) {
+            if (sf_index_exists(&index_state, "/short", &is_dir))
+                assert(sf_index_remove(&index_state, &wal, "/short", NULL));
+        } else if (sf_index_exists(&index_state, "/short", &is_dir))
+            assert(sf_index_rename(&index_state, &wal, "/short", "/moved",
+                                   NULL, NULL));
+    }
+#ifdef SIGXFSZ
+    signal(SIGXFSZ, old);
+#endif
+    assert(sf_wal_close(&wal) && sf_wal_open(&wal, tmp, false, false) &&
+           sf_index_load(&index_state, &wal));
+    bool has_short = sf_index_exists(&index_state, "/short", &is_dir);
+    bool has_moved = sf_index_exists(&index_state, "/moved", &is_dir);
+    assert(has_short || has_moved);
+    assert(sf_wal_close(&wal) && unlink(tmp) == 0);
+    sf_index_init(&index_state);
+}
+
 // A directory sync failure after the replacement rename still installs the
 // index matching the new WAL, while writes stay refused.
 static void test_replace_sync_failure(void)
@@ -2366,6 +2902,9 @@ int main(int argc, char **argv)
     test_pending_reopen_discard();
     test_charge_transients();
     test_replace_sync_failure();
+    test_conflict_powerloss();
+    test_compact_reclaim_powerloss();
+    test_failure_injection_paths();
     test_generation();
     test_rename_atomic_powerloss();
     test_million_churn();
