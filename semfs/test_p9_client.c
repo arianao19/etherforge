@@ -920,6 +920,18 @@ static void test_semfsd(void)
            -EMFILE);
     for (unsigned i = 0; i < 30; i++)
         assert(sf_p9c_clunk_handle(&client, many[i]) == 0);
+    // A handle from before a reconnect cannot name a fid of the new socket.
+    uint32_t old_handle = 0, new_handle = 0;
+    assert(sf_p9c_open_handle(&client, "/notes/h", O_RDONLY, &old_handle) ==
+           0);
+    sf_p9c_close(&client);
+    assert(file_is("/notes/a", "kept", 4));
+    assert(sf_p9c_open_handle(&client, "/notes/h", O_RDWR, &new_handle) == 0);
+    assert(old_handle != new_handle);
+    assert(sf_p9c_write_handle(&client, old_handle, 0, "x", 1) == -EBADF);
+    assert(sf_p9c_clunk_handle(&client, old_handle) == -EBADF);
+    assert(sf_p9c_sync_handle(&client, new_handle) == 0);
+    assert(sf_p9c_clunk_handle(&client, new_handle) == 0);
     assert(kill(pid, SIGTERM) == 0 && waitpid(pid, NULL, 0) == pid);
     sf_p9c_close(&client);
 #ifndef _WIN32

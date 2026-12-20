@@ -324,6 +324,9 @@ static int handshake(SfP9Client *c)
     const uint8_t *qid = take(&b, 13);
     if (!body_done(&b) || !(qid[0] & 0x80))
         return broken(c);
+    c->generation = (c->generation + 1) & 0xffffffu;
+    if (!c->generation)
+        c->generation = 1;
     return 0;
 }
 
@@ -335,6 +338,7 @@ void sf_p9c_init(SfP9Client *c, const char *socket_path, int timeout_ms)
     c->msize = SF_P9_MAX_MSG;
     c->tag = 0;
     c->inflight = 0;
+    c->generation = 0;
     c->held_mask = 0;
 }
 
@@ -404,9 +408,16 @@ static int ready(SfP9Client *c)
 // it reaches the server.
 static int check_path(const char *path);
 
-static bool held_valid(const SfP9Client *c, uint32_t fid)
+static uint32_t held_fid(uint32_t handle)
 {
-    return fid >= HELD_FIRST && fid < HELD_LIMIT &&
+    return handle & 0xffu;
+}
+
+static bool held_valid(const SfP9Client *c, uint32_t handle)
+{
+    uint32_t fid = held_fid(handle);
+    return c->generation && (handle >> 8) == c->generation &&
+           fid >= HELD_FIRST && fid < HELD_LIMIT &&
            (c->held_mask & (UINT64_C(1) << fid));
 }
 
@@ -528,7 +539,7 @@ int sf_p9c_open_handle(SfP9Client *c, const char *path, int flags,
         c->held_mask &= ~(UINT64_C(1) << fid);
         return rc;
     }
-    *handle = fid;
+    *handle = (c->generation << 8) | fid;
     return 0;
 }
 
@@ -541,12 +552,13 @@ int sf_p9c_read_handle(SfP9Client *c, uint32_t handle, uint64_t offset,
         return -EBADF;
     if (c->fd < 0)
         return -ENOTCONN;
+    uint32_t fid = held_fid(handle);
     size_t max = c->msize - 11;
     size_t done = 0;
     while (done < len) {
         uint32_t chunk = (uint32_t)(len - done < max ? len - done : max);
         size_t pos = begin(c, SF_P9_TREAD);
-        if (!put32(c, &pos, handle) || !put64(c, &pos, offset + done) ||
+        if (!put32(c, &pos, fid) || !put64(c, &pos, offset + done) ||
             !put32(c, &pos, chunk))
             return broken(c);
         Body b;
@@ -576,12 +588,13 @@ int sf_p9c_write_handle(SfP9Client *c, uint32_t handle, uint64_t offset,
         return -EBADF;
     if (c->fd < 0)
         return -ENOTCONN;
+    uint32_t fid = held_fid(handle);
     size_t max = c->msize - 23;
     size_t done = 0;
     while (done < len) {
         size_t chunk = len - done < max ? len - done : max;
         size_t pos = begin(c, SF_P9_TWRITE);
-        if (!put32(c, &pos, handle) || !put64(c, &pos, offset + done) ||
+        if (!put32(c, &pos, fid) || !put64(c, &pos, offset + done) ||
             !put32(c, &pos, (uint32_t)chunk) ||
             !put(c, &pos, (const uint8_t *)buf + done, chunk))
             return broken(c);
@@ -630,7 +643,7 @@ int sf_p9c_truncate_handle(SfP9Client *c, uint32_t handle, uint64_t size)
         return -EBADF;
     if (size == UINT64_MAX)
         return -EFBIG;
-    int rc = send_wstat_fid(c, handle, "", 0, size);
+    int rc = send_wstat_fid(c, held_fid(handle), "", 0, size);
     return rc ? rc : wstat_fid_end(c);
 }
 
@@ -638,7 +651,7 @@ int sf_p9c_sync_handle(SfP9Client *c, uint32_t handle)
 {
     if (!held_valid(c, handle))
         return -EBADF;
-    int rc = send_wstat_fid(c, handle, "", 0, UINT64_MAX);
+    int rc = send_wstat_fid(c, held_fid(handle), "", 0, UINT64_MAX);
     return rc ? rc : wstat_fid_end(c);
 }
 
@@ -646,9 +659,10 @@ int sf_p9c_clunk_handle(SfP9Client *c, uint32_t handle)
 {
     if (!held_valid(c, handle))
         return -EBADF;
-    int rc = clunk_fid(c, handle);
+    uint32_t fid = held_fid(handle);
+    int rc = clunk_fid(c, fid);
     if (c->fd >= 0)
-        c->held_mask &= ~(UINT64_C(1) << handle);
+        c->held_mask &= ~(UINT64_C(1) << fid);
     return rc;
 }
 

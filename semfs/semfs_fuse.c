@@ -156,7 +156,7 @@ static int semfs_write(const char *path, const char *buf, size_t size,
     if (offset < 0)
         return -EINVAL;
     if ((uint64_t)offset > SF_FILE_MAX ||
-        size > SF_FILE_MAX - (size_t)offset)
+        size > SF_FILE_MAX - (uint64_t)offset)
         return -EFBIG;
     int rc = fi && fi->fh
                  ? sf_p9c_write_handle(&client, (uint32_t)fi->fh,

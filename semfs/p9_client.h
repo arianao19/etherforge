@@ -25,6 +25,7 @@ typedef struct {
     int inflight;
     uint8_t tx[SF_P9_MAX_MSG];
     uint8_t rx[SF_P9_MAX_MSG];
+    uint32_t generation; // bumped per connection; part of held handles
     uint64_t held_mask; // fids 2..31 kept open by handles (bit = fid)
 } SfP9Client;
 
