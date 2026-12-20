@@ -130,15 +130,21 @@ static bool head_parse(const uint8_t *h, Head *out)
 {
     unsigned version = h[4], op = h[5];
     uint32_t key_len = get32(h + 16), value_len = get32(h + 20);
-    bool data = op == SF_WAL_PUT || op == SF_WAL_DELETE || op == SF_WAL_RETIRE;
+    if (version != 1 && version != 2 && version != 3)
+        return false;
+    bool v3 = version == 3;
+    bool data = op == SF_WAL_PUT || op == SF_WAL_DELETE ||
+                (op == SF_WAL_RETIRE && !v3);
     bool meta = version == 2 && op >= SF_WAL_NOOP && op <= SF_WAL_HORIZON;
-    if (memcmp(h, magic, sizeof magic) || (version != 1 && version != 2) ||
-        get16(h + 6) || (!data && !meta) || key_len > SF_WAL_KEY_MAX ||
-        value_len > SF_WAL_VALUE_MAX ||
-        (data && op != SF_WAL_RETIRE && !key_len) ||
+    if (memcmp(h, magic, sizeof magic) || get16(h + 6) ||
+        (!data && !meta) || (v3 && op != SF_WAL_PUT && op != SF_WAL_DELETE) ||
+        key_len > SF_WAL_KEY_MAX || value_len > SF_WAL_VALUE_MAX ||
+        ((op == SF_WAL_PUT || op == SF_WAL_DELETE) && !key_len) ||
         (meta && (key_len || value_len)) ||
         (op == SF_WAL_RETIRE && (version != 2 || key_len || value_len != 12)) ||
-        (op == SF_WAL_DELETE && value_len) || !get64(h + 8))
+        (op == SF_WAL_DELETE && (v3 ? (value_len != 0 && value_len != 20)
+                                    : value_len != 0)) ||
+        !get64(h + 8))
         return false;
     out->op = op;
     out->header_len = version == 1 ? SF_WAL_HEADER : SF_WAL_HEADER_V2;
@@ -478,13 +484,24 @@ bool sf_wal_append_stamped(SfWal *wal, const SfStamp *stamp, unsigned op,
                            const void *key, size_t key_len, const void *value,
                            size_t value_len, uint64_t *seq_out)
 {
+    return sf_wal_append_version(wal, stamp ? 2 : 1, stamp, op, key, key_len,
+                                 value, value_len, seq_out);
+}
+
+bool sf_wal_append_version(SfWal *wal, unsigned version, const SfStamp *stamp,
+                           unsigned op, const void *key, size_t key_len,
+                           const void *value, size_t value_len,
+                           uint64_t *seq_out)
+{
     if (!wal || wal->fd < 0 || (key_len && !key) || (value_len && !value) ||
-        !wal->next_seq || wal->next_seq == UINT64_MAX)
+        !wal->next_seq || wal->next_seq == UINT64_MAX ||
+        (version != 1 && version != 2 && version != 3) ||
+        (version == 3 && !stamp) || (version == 1 && stamp))
         return false;
     uint64_t seq = wal->next_seq;
     uint8_t header[SF_WAL_HEADER_V2];
     memcpy(header, magic, sizeof magic);
-    header[4] = stamp ? 2 : 1;
+    header[4] = (uint8_t)version;
     header[5] = (uint8_t)op;
     put16(header + 6, 0);
     put64(header + 8, seq);
@@ -495,7 +512,7 @@ bool sf_wal_append_stamped(SfWal *wal, const SfStamp *stamp, unsigned op,
     Head head;
     if (!head_parse(header, &head))
         return false;
-    if (stamp) {
+    if (version != 1 && stamp) {
         put32(header + 28, stamp->origin);
         put64(header + 32, stamp->oseq);
         put64(header + 40, stamp->lamport);

@@ -198,8 +198,22 @@ static void sync_all(Node *from, Node *to)
 
 static void put(Node *n, const char *path, const char *text)
 {
-    assert(sf_index_write(&n->index, &n->wal, path, 0, text, strlen(text),
-                          NULL));
+    uint8_t key[SF_WAL_KEY_MAX];
+    size_t plen = strlen(path);
+    key[0] = 'p';
+    memcpy(key + 1, path, plen);
+    assert(sf_index_commit(&n->index, &n->wal, SF_WAL_PUT, key, plen + 1,
+                           (const uint8_t *)text, strlen(text), NULL));
+}
+
+static void del(Node *n, const char *path)
+{
+    uint8_t key[SF_WAL_KEY_MAX];
+    size_t plen = strlen(path);
+    key[0] = 'p';
+    memcpy(key + 1, path, plen);
+    assert(sf_index_commit(&n->index, &n->wal, SF_WAL_DELETE, key, plen + 1,
+                           NULL, 0, NULL));
 }
 
 static bool has(Node *n, const char *path, const char *text)
@@ -237,7 +251,7 @@ static void test_multi_node_merge(void)
     assert(sf_index_vv(&b->index, 101) == 2 && sf_index_vv(&a->index, 102) == 1);
 
     // b deletes x; a learns it; c learns everything relayed through a only.
-    assert(sf_index_remove(&b->index, &b->wal, "/x", NULL));
+    del(b, "/x");
     sync_all(b, a);
     assert(has(a, "/x", NULL));
     sync_all(a, c);

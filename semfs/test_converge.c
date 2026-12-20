@@ -105,8 +105,12 @@ static void local_write(unsigned i, unsigned step)
     char path[16], value[32];
     key_path(k, path);
     snprintf(value, sizeof value, "n%us%u", i, step);
-    if (!sf_index_write(&n->index, &n->wal, path, 0, value, strlen(value),
-                        NULL)) {
+    uint8_t key[SF_WAL_KEY_MAX];
+    size_t plen = strlen(path), klen = plen + 1;
+    key[0] = 'p';
+    memcpy(key + 1, path, plen);
+    if (!sf_index_commit(&n->index, &n->wal, SF_WAL_PUT, key, klen,
+                         (const uint8_t *)value, strlen(value), NULL)) {
         assert(!"local write failed"); // KEYS slots always fit
         return;
     }
@@ -126,7 +130,12 @@ static void local_delete(unsigned i)
     size_t len = 0;
     if (!sf_index_lookup(&n->index, path, &value, &len))
         return;
-    assert(sf_index_remove(&n->index, &n->wal, path, NULL));
+    uint8_t key[SF_WAL_KEY_MAX];
+    size_t plen = strlen(path);
+    key[0] = 'p';
+    memcpy(key + 1, path, plen);
+    assert(sf_index_commit(&n->index, &n->wal, SF_WAL_DELETE, key, plen + 1,
+                           NULL, 0, NULL));
     SfStamp stamp;
     last_stamp(n, &stamp);
     observe(k, true, NULL, &stamp);

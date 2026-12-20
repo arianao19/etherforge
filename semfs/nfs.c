@@ -210,7 +210,7 @@ typedef struct {
 
 typedef struct {
     bool is_dir;
-    uint64_t size, stamp, fileid;
+    uint64_t size, time_sec, fileid;
 } Attr;
 
 static void be64(uint8_t *p, uint64_t value)
@@ -299,22 +299,29 @@ static bool attr_get(const SfNfs *nfs, const char *path, Attr *attr)
     attr->size = 0;
     if (!is_dir)
         (void)sf_index_size(nfs->index, path, &attr->size);
-    attr->stamp = sf_index_stamp(nfs->index, path);
+    uint64_t stamp = sf_index_stamp(nfs->index, path);
+    if (is_dir) {
+        attr->time_sec = (uint32_t)stamp;
+    } else {
+        uint64_t mtime = sf_index_mtime(nfs->index, path);
+        attr->time_sec = mtime ? mtime : (uint32_t)stamp;
+    }
     attr->fileid = fnv64(path, strlen(path));
     return true;
 }
 
-// No times are stored. The stamp of the last change stands in for mtime and
-// ctime, as whole seconds: OpenBSD's client keeps a cached name, or a cached
-// miss, while the directory's seconds are unchanged.
-static uint64_t nfs_time(uint64_t stamp)
+// The version stores mtime (Unix seconds) and it is used for NFS times; a
+// legacy v2 value has none and falls back to the change stamp. Directories
+// have no version and use the change stamp; whole seconds, as OpenBSD's
+// client compares them.
+static uint64_t nfs_time(uint64_t seconds)
 {
-    return (uint64_t)(uint32_t)stamp << 32;
+    return seconds << 32;
 }
 
-static void put_time(Xout *o, uint64_t stamp)
+static void put_time(Xout *o, uint64_t seconds)
 {
-    put64(o, nfs_time(stamp));
+    put64(o, nfs_time(seconds));
 }
 
 static void put_fattr(Xout *o, const SfNfs *nfs, const Attr *a)
@@ -329,9 +336,9 @@ static void put_fattr(Xout *o, const SfNfs *nfs, const Attr *a)
     put64(o, 0); // rdev
     put64(o, FSID);
     put64(o, a->fileid);
-    put_time(o, a->stamp); // atime
-    put_time(o, a->stamp); // mtime
-    put_time(o, a->stamp); // ctime
+    put_time(o, a->time_sec); // atime
+    put_time(o, a->time_sec); // mtime
+    put_time(o, a->time_sec); // ctime
 }
 
 static void put_post_attr(Xout *o, const SfNfs *nfs, const char *path)
@@ -350,8 +357,8 @@ static void put_wcc(Xout *o, const SfNfs *nfs, const Attr *pre,
     put32(o, pre != NULL);
     if (pre) {
         put64(o, pre->size);
-        put_time(o, pre->stamp);
-        put_time(o, pre->stamp);
+        put_time(o, pre->time_sec);
+        put_time(o, pre->time_sec);
     }
     put_post_attr(o, nfs, path);
 }
@@ -506,11 +513,11 @@ static int nfs_setattr(Call *c)
     }
     Attr pre;
     attr_get(c->nfs, obj.path, &pre);
-    if (guard && guard_time != nfs_time(pre.stamp))
+    if (guard && guard_time != nfs_time(pre.time_sec))
         status = NFS3ERR_NOT_SYNC;
     else if (sattr.set_size && pre.is_dir)
         status = NFS3ERR_INVAL;
-    else if (sattr.set_size && sattr.size > SF_WAL_VALUE_MAX)
+    else if (sattr.set_size && sattr.size > SF_INLINE_MAX)
         status = NFS3ERR_FBIG;
     else if (sattr.set_size &&
              !sf_index_truncate(c->nfs->index, c->nfs->wal, obj.path,
@@ -650,7 +657,7 @@ static int nfs_write(Call *c)
     attr_get(c->nfs, obj.path, &pre);
     if (obj.is_dir)
         status = NFS3ERR_ISDIR;
-    else if (offset > SF_WAL_VALUE_MAX || len > SF_WAL_VALUE_MAX - offset)
+    else if (offset > SF_INLINE_MAX || len > SF_INLINE_MAX - offset)
         status = NFS3ERR_FBIG;
     // UNSTABLE stages in the path's session and is made durable by COMMIT.
     // DATA_SYNC and FILE_SYNC commit and flush before replying.
@@ -750,7 +757,7 @@ static int make_node(Call *c, bool mkdir)
         excl_remember(c->nfs, &obj, verf);
     }
     if (!status && sattr.set_size) {
-        if (sattr.size > SF_WAL_VALUE_MAX)
+        if (sattr.size > SF_INLINE_MAX)
             status = NFS3ERR_FBIG;
         else if (!sf_index_truncate(c->nfs->index, c->nfs->wal, obj.path,
                                     sattr.size, NULL))

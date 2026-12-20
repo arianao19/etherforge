@@ -521,7 +521,7 @@ int main(void)
 
     pos = frame_begin(SF_P9_TWRITE, 23);
     w32(&pos, 7);
-    w64(&pos, SF_WAL_VALUE_MAX);
+    w64(&pos, SF_INLINE_MAX);
     w32(&pos, 1);
     request[pos++] = 'x';
     exchange(frame_end(pos), SF_P9_RERROR, 23);

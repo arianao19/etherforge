@@ -23,13 +23,14 @@ _Static_assert(SF_WAL_VALUE_MAX >= 4096 && SF_WAL_VALUE_MAX <= 16777216,
 // Format in heartbeats: a peer with a different format is not synced.
 // Records stay v2 until stage 3 bumps the format and the record version.
 #ifndef SF_WAL_FORMAT
-#define SF_WAL_FORMAT 2
+#define SF_WAL_FORMAT 3
 #endif
 
-// v1 header is 28 bytes; v2 appends the stamp (origin, oseq, lamport): 48.
+// v1 header is 28 bytes; v2 and v3 append the stamp (origin, oseq, lamport): 48.
 enum {
     SF_WAL_HEADER = 28,
     SF_WAL_HEADER_V2 = 48,
+    SF_WAL_VERSION3 = 3,
     SF_WAL_KEY_MAX = 1024,
     SF_WAL_RECORD_MAX = SF_WAL_HEADER_V2 + SF_WAL_KEY_MAX + SF_WAL_VALUE_MAX,
     SF_WAL_CURSORS = 16 // sf_wal_read positions kept: sync links + resends
@@ -76,6 +77,12 @@ bool sf_wal_append(SfWal *wal, unsigned op, const void *key, size_t key_len,
 bool sf_wal_append_stamped(SfWal *wal, const SfStamp *stamp, unsigned op,
                            const void *key, size_t key_len, const void *value,
                            size_t value_len, uint64_t *seq_out);
+// Same with an explicit record version: 3 keeps the v2 48-byte header with
+// version byte 3 and needs a stamp.
+bool sf_wal_append_version(SfWal *wal, unsigned version, const SfStamp *stamp,
+                           unsigned op, const void *key, size_t key_len,
+                           const void *value, size_t value_len,
+                           uint64_t *seq_out);
 bool sf_wal_scan(SfWal *wal, SfWalApply apply, void *ctx);
 bool sf_wal_parse_record(const uint8_t *record, size_t len, unsigned *op_out,
                          uint64_t *seq_out, const uint8_t **key_out,

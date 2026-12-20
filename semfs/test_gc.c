@@ -21,7 +21,9 @@ static SfIndex index_state;
 
 enum { GC_SLOTS = 8, GC_KEYS = 256 };
 #define GC_CAP ((uint64_t)GC_SLOTS * sizeof(SfIndexSlot) + \
-                (uint64_t)(2 * GC_SLOTS) * sizeof(uint32_t) + GC_KEYS)
+                (uint64_t)(2 * GC_SLOTS) * sizeof(uint32_t) + GC_KEYS + \
+                (uint64_t)(2 * GC_SLOTS) * sizeof(SfHead) + \
+                (uint64_t)64 * sizeof(uint64_t))
 
 static void init_small(void)
 {
@@ -60,6 +62,16 @@ static void open_replicated(SfWal *wal, char *path)
                                  NULL));
     assert(sf_index_load(&index_state, wal));
     index_state.gc_candidate = 0; // peers have acked nothing yet
+}
+
+static bool put_v2_path(SfWal *wal, const char *path)
+{
+    uint8_t key[SF_WAL_KEY_MAX];
+    size_t len = strlen(path);
+    key[0] = 'p';
+    memcpy(key + 1, path, len);
+    return sf_index_commit(&index_state, wal, SF_WAL_PUT, key, len + 1,
+                           (const uint8_t *)"v", 1, NULL);
 }
 
 // A rename adds one key per moved tag/edge and its old keys stay as
@@ -109,7 +121,7 @@ static void test_remote_delete_full(void)
     char name[16];
     for (unsigned i = 0; i < GC_SLOTS; i++) {
         snprintf(name, sizeof name, "/f%u", i);
-        assert(put(&wal, name));
+        assert(put_v2_path(&wal, name));
     }
     assert(!put(&wal, "/one-more"));
     char other_path[] = "/tmp/semfs-gc4-XXXXXX";
@@ -296,7 +308,7 @@ int main(void)
     // The logged horizon never exceeds what exists: a later replicated run
     // must keep tombstones for writes it has not seen yet.
     assert(index_state.gc_horizon <= index_state.lamport);
-    init_small();
+    sf_index_init(&index_state);
     assert(sf_index_load(&index_state, &wal) &&
            index_state.gc_horizon <= index_state.lamport);
 
@@ -325,7 +337,7 @@ int main(void)
     }
     assert(index_state.origin_count == SF_INDEX_ORIGINS_MAX);
     assert(sf_wal_close(&other) && unlink(other_path) == 0);
-    init_small();
+    sf_index_init(&index_state);
     assert(sf_index_load(&index_state, &wal));
     assert(sf_wal_close(&wal) && unlink(path) == 0);
     test_rename_full();

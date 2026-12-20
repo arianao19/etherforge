@@ -464,12 +464,12 @@ static void test_operations(uint32_t msize)
     assert(sf_p9c_open(&client, "/none", O_RDONLY) == -ENOENT);
 
     // The largest file crosses msize on both write and read.
-    static uint8_t big[SF_WAL_VALUE_MAX];
+    static uint8_t big[SF_INLINE_MAX];
     for (size_t i = 0; i < sizeof big; i++)
         big[i] = (uint8_t)(i * 31 + i / 251);
     assert(sf_p9c_write(&client, "/d/f", 0, big, sizeof big) == 0);
     assert(file_is("/d/f", big, sizeof big));
-    static uint8_t back[SF_WAL_VALUE_MAX];
+    static uint8_t back[SF_INLINE_MAX];
     assert(sf_p9c_read(&client, "/d/f", 1000, back, sizeof back, &got) == 0 &&
            got == sizeof big - 1000 && !memcmp(back, big + 1000, got));
 

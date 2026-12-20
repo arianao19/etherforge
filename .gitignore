@@ -9,6 +9,7 @@
 /semfs/bench
 /semfs/test_auth
 /semfs/test_converge
+/semfs/test_model
 /semfs/test_fuzz
 /semfs/test_daemon
 /semfs/test_gc

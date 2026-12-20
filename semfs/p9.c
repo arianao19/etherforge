@@ -203,7 +203,8 @@ static bool put_qid(uint8_t *buf, size_t cap, size_t *pos, SfP9Qid qid)
 
 static bool encode_stat(uint8_t *buf, size_t cap, size_t *pos,
                         const char *path, const uint8_t *name,
-                        size_t name_len, bool is_dir, uint64_t length)
+                        size_t name_len, bool is_dir, uint64_t length,
+                        uint32_t mtime_sec)
 {
     size_t start = *pos;
     if (!put16(buf, cap, pos, 0) || !put16(buf, cap, pos, 0) ||
@@ -213,7 +214,7 @@ static bool encode_stat(uint8_t *buf, size_t cap, size_t *pos,
     uint32_t mode = (is_dir ? UINT32_C(0x80000000) : 0) |
                     (is_dir ? 0755u : 0644u);
     if (!put_qid(buf, cap, pos, qid) || !put32(buf, cap, pos, mode) ||
-        !put32(buf, cap, pos, 0) || !put32(buf, cap, pos, 0) ||
+        !put32(buf, cap, pos, mtime_sec) || !put32(buf, cap, pos, mtime_sec) ||
         !put64(buf, cap, pos, length) ||
         !put_string(buf, cap, pos, name, name_len) ||
         !put_string(buf, cap, pos, "semfs", 5) ||
@@ -293,9 +294,16 @@ static bool stat_for_path(SfP9Session *session, uint8_t *buf, size_t cap,
     if (!sf_index_exists(session->index, path, &is_dir))
         return false;
     uint64_t length = 0;
-    if (!is_dir && !sf_index_size(session->index, path, &length))
-        return false;
-    return encode_stat(buf, cap, pos, path, name, name_len, is_dir, length);
+    uint64_t mtime = 0;
+    if (!is_dir) {
+        if (!sf_index_size(session->index, path, &length))
+            return false;
+        mtime = sf_index_mtime(session->index, path);
+        if (!mtime)
+            mtime = (uint32_t)sf_index_stamp(session->index, path);
+    }
+    return encode_stat(buf, cap, pos, path, name, name_len, is_dir, length,
+                       (uint32_t)mtime);
 }
 
 static bool name_of_path(const char *path, size_t path_len,
@@ -606,7 +614,7 @@ static bool handle_write(SfP9Session *session, Reader *r, uint8_t *out,
     if (entry->is_dir || entry->mode == 0)
         return reply_error(out, cap, tag, "bad write target", out_len);
     if (entry->path_len + 1 > SF_WAL_KEY_MAX ||
-        offset > SF_WAL_VALUE_MAX || count > SF_WAL_VALUE_MAX - offset)
+        offset > SF_INLINE_MAX || count > SF_INLINE_MAX - offset)
         return reply_error(out, cap, tag, "too large", out_len);
     if (!sf_index_stage_write(session->index, session->wal, entry->path,
                               offset, data, count))

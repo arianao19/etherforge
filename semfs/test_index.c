@@ -207,6 +207,175 @@ static void test_alloc_failure(void)
     assert(sf_wal_close(&wal) && unlink(tmp) == 0);
 }
 
+static void put_be64_test(uint8_t *p, uint64_t v)
+{
+    for (unsigned i = 0; i < 8; i++)
+        p[i] = (uint8_t)(v >> (56 - 8 * i));
+}
+
+static void put_be32_test(uint8_t *p, uint32_t v)
+{
+    for (unsigned i = 0; i < 4; i++)
+        p[i] = (uint8_t)(v >> (24 - 8 * i));
+}
+
+static void remote_v3(SfWal *target, uint32_t origin, uint64_t oseq,
+                      uint64_t lamport, const char *path, const char *data,
+                      size_t len, uint64_t mtime, bool has_base,
+                      const SfStamp *base)
+{
+    char scratch[32];
+    fresh(scratch);
+    SfWal peer;
+    assert(sf_wal_open(&peer, scratch, true, true));
+    static uint8_t value[SF_WAL_VALUE_MAX];
+    size_t hdr = SF_VERSION_HEAD + (has_base ? SF_VERSION_BASE : 0);
+    assert(hdr + len <= sizeof value);
+    put_be64_test(value, len);
+    put_be64_test(value + 8, mtime);
+    value[16] = has_base ? 1 : 0;
+    value[17] = 0;
+    if (has_base) {
+        put_be32_test(value + 18, base->origin);
+        put_be64_test(value + 22, base->oseq);
+        put_be64_test(value + 30, base->lamport);
+    }
+    memcpy(value + hdr, data, len);
+    uint8_t key[SF_WAL_KEY_MAX];
+    size_t plen = strlen(path);
+    key[0] = 'p';
+    memcpy(key + 1, path, plen);
+    SfStamp stamp = {origin, oseq, lamport};
+    assert(sf_wal_append_version(&peer, 3, &stamp, SF_WAL_PUT, key, plen + 1,
+                                 value, hdr + len, NULL));
+    static uint8_t record[SF_WAL_RECORD_MAX];
+    size_t rlen = 0;
+    assert(sf_wal_read(&peer, 1, record, sizeof record, &rlen));
+    assert(sf_index_commit_remote(&index_state, target, record, rlen) ==
+           SF_INDEX_REMOTE_APPLIED);
+    assert(sf_wal_close(&peer) && unlink(scratch) == 0);
+}
+
+static void test_conflicts(void)
+{
+    char tmp[32];
+    fresh(tmp);
+    SfWal wal;
+    sf_index_init(&index_state);
+    assert(sf_wal_open(&wal, tmp, true, true) &&
+           sf_index_load(&index_state, &wal));
+    remote_v3(&wal, 101, 1, 1, "/dir/report.txt", "one", 3, 1000000000,
+              false, NULL);
+    remote_v3(&wal, 202, 1, 2, "/dir/report.txt", "two", 3, 1000000000,
+              false, NULL);
+    const char *c1 = "/dir/report.sync-conflict-20010909-014640-00000065.txt";
+    const char *c2 = "/dir/report.sync-conflict-20010909-014640-000000ca.txt";
+    expect_value("/dir/report.txt", "two");
+    expect_value(c1, "one");
+    // Main is the higher (lamport, origin): origin 202. Only origin 101's
+    // conflict name exists; the other name is absent.
+    const uint8_t *v = NULL;
+    size_t vl = 0;
+    assert(!sf_index_lookup(&index_state, c2, &v, &vl));
+    bool is_dir = false;
+    assert(sf_index_exists(&index_state, c1, &is_dir) && !is_dir);
+    uint64_t size = 0;
+    assert(sf_index_size(&index_state, c1, &size) && size == 3);
+    uint8_t buf[4];
+    size_t got = 0;
+    assert(sf_index_read(&index_state, c1, 1, buf, 2, &got) ==
+               SF_INDEX_READ_OK &&
+           got == 2 && !memcmp(buf, "ne", 2));
+    // A real path with the same name as a derived one hides it.
+    remote_v3(&wal, 303, 1, 3, c1, "real", 4, 1000000000, false, NULL);
+    expect_value(c1, "real");
+    // Removing the real file exposes the derived conflict head again.
+    assert(sf_index_remove(&index_state, &wal, c1, NULL));
+    expect_value(c1, "one");
+    // Remove the conflict head from /dir/report.txt through its derived name;
+    // the shown head stays.
+    assert(sf_index_remove(&index_state, &wal, c1, NULL));
+    assert(!sf_index_exists(&index_state, c1, &is_dir));
+    expect_value("/dir/report.txt", "two");
+    assert(sf_wal_close(&wal) && unlink(tmp) == 0);
+
+    // Writing to a conflict name materializes it as a real file first.
+    fresh(tmp);
+    sf_index_init(&index_state);
+    assert(sf_wal_open(&wal, tmp, true, true) &&
+           sf_index_load(&index_state, &wal));
+    remote_v3(&wal, 101, 1, 1, "/w.txt", "one", 3, 1000000000, false, NULL);
+    remote_v3(&wal, 202, 1, 2, "/w.txt", "two", 3, 1000000000, false, NULL);
+    const char *wc = "/w.sync-conflict-20010909-014640-00000065.txt";
+    assert(sf_index_stage_write(&index_state, &wal, wc, 1, "X", 1));
+    assert(sf_index_session_commit(&index_state, &wal, wc));
+    expect_value(wc, "oXe");
+    expect_value("/w.txt", "two");
+    assert(sf_wal_close(&wal) && unlink(tmp) == 0);
+
+    // Delete of the shown name promotes the conflict head to that name.
+    fresh(tmp);
+    sf_index_init(&index_state);
+    assert(sf_wal_open(&wal, tmp, true, true) &&
+           sf_index_load(&index_state, &wal));
+    remote_v3(&wal, 101, 1, 1, "/p.txt", "one", 3, 1000000000, false, NULL);
+    remote_v3(&wal, 202, 1, 2, "/p.txt", "two", 3, 1000000000, false, NULL);
+    assert(sf_index_remove(&index_state, &wal, "/p.txt", NULL));
+    expect_value("/p.txt", "one");
+    assert(!sf_index_exists(&index_state,
+                            "/p.sync-conflict-20010909-014640-00000065.txt",
+                            &is_dir));
+    assert(sf_wal_close(&wal) && unlink(tmp) == 0);
+
+    // Two extra heads with the same mtime and origin get -<oseq> appended.
+    fresh(tmp);
+    sf_index_init(&index_state);
+    assert(sf_wal_open(&wal, tmp, true, true) &&
+           sf_index_load(&index_state, &wal));
+    remote_v3(&wal, 101, 1, 1, "/f", "a", 1, 1000000000, false, NULL);
+    remote_v3(&wal, 101, 2, 2, "/f", "b", 1, 1000000000, false, NULL);
+    remote_v3(&wal, 101, 3, 3, "/f", "c", 1, 1000000000, false, NULL);
+    expect_value("/f", "c");
+    expect_value("/f.sync-conflict-20010909-014640-00000065-1", "a");
+    expect_value("/f.sync-conflict-20010909-014640-00000065-2", "b");
+    assert(sf_wal_close(&wal) && unlink(tmp) == 0);
+
+    // A long stem is cut so the whole name fits in 255 bytes.
+    fresh(tmp);
+    sf_index_init(&index_state);
+    assert(sf_wal_open(&wal, tmp, true, true) &&
+           sf_index_load(&index_state, &wal));
+    char long_path[270], long_conflict[280];
+    long_path[0] = '/';
+    memset(long_path + 1, 'y', 250);
+    memcpy(long_path + 251, ".txt", 5);
+    remote_v3(&wal, 101, 1, 1, long_path, "one", 3, 1000000000, false, NULL);
+    remote_v3(&wal, 202, 1, 2, long_path, "two", 3, 1000000000, false, NULL);
+    SfIndexEntry entries[4];
+    size_t count = 0;
+    assert(sf_index_list(&index_state, "/", entries, 4, &count) && count == 2);
+    int saw_long = 0, saw_main = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (entries[i].name_len == 255) {
+            char check[256];
+            memcpy(check, entries[i].name, 255);
+            check[255] = 0;
+            assert(strstr(check, ".sync-conflict-20010909-014640-00000065") !=
+                   NULL);
+            assert(!strcmp(check + 251, ".txt") || strstr(check, ".txt") != NULL);
+            snprintf(long_conflict, sizeof long_conflict, "/%s", check);
+            saw_long++;
+        } else if (entries[i].name_len == strlen(long_path) - 1) {
+            saw_main++;
+        }
+    }
+    assert(saw_long == 1 && saw_main == 1);
+    expect_value(long_conflict, "one");
+    expect_value(long_path, "two");
+    assert(sf_wal_close(&wal) && unlink(tmp) == 0);
+    sf_index_init(&index_state);
+}
+
 // One million entries: heap growth, replay, delete churn and slot reuse.
 static void test_million_churn(void)
 {
@@ -225,8 +394,13 @@ static void test_million_churn(void)
     uint64_t key_cap = 256;
     while (key_cap < (uint64_t)N * 9)
         key_cap *= 2;
+    uint64_t dot_cap = 8;
+    while (dot_cap < (uint64_t)2 * N + 1)
+        dot_cap *= 2;
     uint64_t cap = (uint64_t)N * sizeof(SfIndexSlot) +
-                   (uint64_t)(2 * N) * sizeof(uint32_t) + key_cap;
+                   (uint64_t)(2 * N) * sizeof(uint32_t) + key_cap +
+                   (uint64_t)N * 2 * sizeof(SfHead) +
+                   dot_cap * sizeof(uint64_t);
     sf_index_init_mem(&index_state, cap);
     assert(sf_index_load(&index_state, &wal) && index_state.entry_count == N);
     for (unsigned i = 0; i < N; i++) {
@@ -379,9 +553,26 @@ static void test_session_powerloss(void)
                 key[1] == '/' && key[2] == 'p' && key[3] >= '0' &&
                 key[3] < '0' + FILES) {
                 unsigned f = (unsigned)(key[3] - '0');
-                assert(vl <= MAX_LEN);
-                memcpy(state[r][f], val, vl);
-                state_len[r][f] = vl;
+                const uint8_t *body = val;
+                size_t n = vl;
+                if (rec[4] == 3) {
+                    assert(vl >= SF_VERSION_HEAD);
+                    uint64_t sz = (uint64_t)val[0] << 56 |
+                                  (uint64_t)val[1] << 48 |
+                                  (uint64_t)val[2] << 40 |
+                                  (uint64_t)val[3] << 32 |
+                                  (uint64_t)val[4] << 24 |
+                                  (uint64_t)val[5] << 16 |
+                                  (uint64_t)val[6] << 8 | val[7];
+                    size_t hdr = SF_VERSION_HEAD +
+                                 (val[16] ? SF_VERSION_BASE : 0);
+                    assert(val[17] == 0 && hdr + sz == vl);
+                    body = val + hdr;
+                    n = (size_t)sz;
+                }
+                assert(n <= MAX_LEN);
+                memcpy(state[r][f], body, n);
+                state_len[r][f] = n;
                 state_present[r][f] = true;
             }
             off += (uint64_t)(rec[4] == 1 ? SF_WAL_HEADER : SF_WAL_HEADER_V2) +
@@ -729,19 +920,19 @@ static void test_edges_of_limits(void)
     path[SF_WAL_KEY_MAX - 1] = 'x';
     assert(!sf_index_write(&index_state, &wal, path, 0, "v", 1, NULL));
     assert(!sf_index_write(&index_state, &wal, "", 0, "v", 1, NULL));
-    static uint8_t big[SF_WAL_VALUE_MAX];
+    static uint8_t big[SF_INLINE_MAX];
     memset(big, 'b', sizeof big);
     assert(sf_index_write(&index_state, &wal, "/max", 0, big, sizeof big,
                           NULL));
     assert(!sf_index_write(&index_state, &wal, "/max", 1, big, sizeof big,
                            NULL));
     // An offset past the largest value is refused even with nothing to write.
-    assert(!sf_index_write(&index_state, &wal, "/max", SF_WAL_VALUE_MAX + 1,
+    assert(!sf_index_write(&index_state, &wal, "/max", SF_INLINE_MAX + 1,
                            NULL, 0, NULL));
     assert(!sf_index_write(&index_state, &wal, "/max", UINT64_C(1) << 40, NULL,
                            0, NULL));
     assert(!sf_index_truncate(&index_state, &wal, "/max",
-                              SF_WAL_VALUE_MAX + 1, NULL));
+                              SF_INLINE_MAX + 1, NULL));
     assert(sf_index_truncate(&index_state, &wal, "/max", 2, NULL));
     expect_value("/max", "bb");
 
@@ -897,7 +1088,10 @@ static void test_replay_over_capacity(void)
     uint8_t key[32];
     char name[16];
     uint64_t cap8 = (uint64_t)8 * sizeof(SfIndexSlot) +
-                    (uint64_t)16 * sizeof(uint32_t) + 256;
+                    (uint64_t)16 * sizeof(uint32_t) + 256 +
+                    (uint64_t)16 * sizeof(SfHead) +
+                    (uint64_t)8 * sizeof(uint64_t) +
+                    (uint64_t)8 * sizeof(uint64_t);
     assert(sf_wal_open(&wal, tmp, true, true));
     for (unsigned i = 0; i < 9; i++) {
         snprintf(name, sizeof name, "/n%u", i);
@@ -1095,6 +1289,23 @@ static void test_rename_args(void)
     assert(sf_wal_close(&wal) && unlink(tmp) == 0);
 }
 
+static bool put_v2(SfIndex *index, SfWal *wal, const char *path,
+                   const void *value, size_t len)
+{
+    uint8_t key[SF_WAL_KEY_MAX];
+    size_t key_len = path_key(key, path);
+    return sf_index_commit(index, wal, SF_WAL_PUT, key, key_len, value, len,
+                           NULL);
+}
+
+static bool del_v2(SfIndex *index, SfWal *wal, const char *path)
+{
+    uint8_t key[SF_WAL_KEY_MAX];
+    size_t key_len = path_key(key, path);
+    return sf_index_commit(index, wal, SF_WAL_DELETE, key, key_len, NULL, 0,
+                           NULL);
+}
+
 static bool keep_all(void *ctx, unsigned op, const SfStamp *stamp,
                      const uint8_t *key, size_t key_len)
 {
@@ -1115,22 +1326,19 @@ static void test_compact(void)
     static char big[4096];
     memset(big, 'x', sizeof big);
     for (int i = 0; i < 50; i++)
-        assert(sf_index_write(&index_state, &wal, "/k", 0, big, sizeof big,
-                              NULL));
-    assert(sf_index_write(&index_state, &wal, "/gone", 0, big, sizeof big,
-                          NULL));
-    assert(sf_index_remove(&index_state, &wal, "/gone", NULL));
-    assert(sf_index_write(&index_state, &wal, "/re", 0, "1", 1, NULL));
-    assert(sf_index_remove(&index_state, &wal, "/re", NULL));
-    assert(sf_index_write(&index_state, &wal, "/re", 0, "2", 1, NULL));
+        assert(put_v2(&index_state, &wal, "/k", big, sizeof big));
+    assert(put_v2(&index_state, &wal, "/gone", big, sizeof big));
+    assert(del_v2(&index_state, &wal, "/gone"));
+    assert(put_v2(&index_state, &wal, "/re", "1", 1));
+    assert(del_v2(&index_state, &wal, "/re"));
+    assert(put_v2(&index_state, &wal, "/re", "2", 1));
     for (int i = 0; i < 80; i++) { // kept data larger than the copy buffer
         char path[16];
         snprintf(path, sizeof path, "/many/%d", i);
-        assert(sf_index_write(&index_state, &wal, path, 0, big, sizeof big,
-                              NULL));
+        assert(put_v2(&index_state, &wal, path, big, sizeof big));
     }
-    assert(sf_index_truncate(&index_state, &wal, "/k", 0, NULL));
-    assert(sf_index_write(&index_state, &wal, "/k", 0, "end", 3, NULL));
+    assert(put_v2(&index_state, &wal, "/k", "", 0));
+    assert(put_v2(&index_state, &wal, "/k", "end", 3));
     uint64_t next = wal.next_seq, lamport = index_state.lamport;
     off_t size = lseek(wal.fd, 0, SEEK_END);
     int fd = open(side, O_WRONLY | O_CREAT | O_EXCL, 0600);
@@ -1170,7 +1378,7 @@ static void test_compact(void)
     struct stat st;
     assert(stat(side, &st) == 0 && st.st_size == 0 && unlink(side) == 0);
     // Appends continue on the new file; compacting twice changes nothing.
-    assert(sf_index_write(&index_state, &wal, "/k", 0, "more", 4, NULL));
+    assert(put_v2(&index_state, &wal, "/k", "more", 4));
     assert(sf_wal_close(&wal) && sf_wal_open(&wal, tmp, false, false) &&
            sf_index_load(&index_state, &wal));
     expect_value("/k", "more");
@@ -1242,6 +1450,7 @@ int main(int argc, char **argv)
     test_alloc_failure();
     test_sessions();
     test_session_powerloss();
+    test_conflicts();
     test_million_churn();
     char tmp[] = "/tmp/semfs-index-XXXXXX";
     int fd = mkstemp(tmp);
@@ -1346,7 +1555,9 @@ int main(int argc, char **argv)
     memset(big, 'v', sizeof big);
     assert(sf_wal_open(&wal, tmp, true, true));
     uint64_t cap8 = (uint64_t)8 * sizeof(SfIndexSlot) +
-                    (uint64_t)16 * sizeof(uint32_t) + 256;
+                    (uint64_t)16 * sizeof(uint32_t) + 256 +
+                    (uint64_t)16 * sizeof(SfHead) +
+                    (uint64_t)128 * sizeof(uint64_t);
     sf_index_init_mem(&index_state, cap8);
     assert(sf_index_load(&index_state, &wal));
     for (int i = 0; i < 20; i++) {
@@ -1378,7 +1589,7 @@ int main(int argc, char **argv)
     assert(sf_index_truncate(&index_state, &wal, "/grow", 1, NULL));
     assert(sf_index_write(&index_state, &wal, "/grow", 0, "s", 1, NULL));
     assert(!sf_index_truncate(&index_state, &wal, "/nope", 0, NULL));
-    assert(!sf_index_write(&index_state, &wal, "/grow", SF_WAL_VALUE_MAX, "z",
+    assert(!sf_index_write(&index_state, &wal, "/grow", SF_INLINE_MAX, "z",
                            1, NULL));
 
     // A second process cannot open a WAL that is already held, and its

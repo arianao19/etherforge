@@ -1980,6 +1980,59 @@ static size_t fake_record_frame(uint8_t *payload, unsigned version)
     return 20 + sizeof record;
 }
 
+// --conflicts lists derived conflict heads, including one hidden by a real
+// path of the same name.
+static void test_conflicts_cli(void)
+{
+    char wal[48], peer[48];
+    temp_name(wal, sizeof wal, "cf");
+    temp_name(peer, sizeof peer, "cfp");
+    SfWal w, pw;
+    static SfIndex idx, pidx;
+    assert(sf_wal_open(&w, wal, true, true) && sf_index_load(&idx, &w));
+    assert(sf_wal_open(&pw, peer, true, true) && sf_index_load(&pidx, &pw));
+    assert(sf_index_write(&idx, &w, "/report.txt", 0, "shown", 5, NULL));
+    assert(sf_index_write(&pidx, &pw, "/report.txt", 0, "other", 5, NULL));
+    static uint8_t record[SF_WAL_RECORD_MAX];
+    size_t rlen = 0;
+    assert(sf_wal_read(&pw, pw.next_seq - 1, record, sizeof record, &rlen));
+    assert(sf_index_commit_remote(&idx, &w, record, rlen) ==
+           SF_INDEX_REMOTE_APPLIED);
+    assert(sf_wal_close(&pw) && unlink(peer) == 0);
+    SfIndexEntry entries[4];
+    size_t count = 0;
+    assert(sf_index_list(&idx, "/", entries, 4, &count));
+    char derived[256] = "";
+    for (size_t i = 0; i < count; i++)
+        if (entries[i].name_len > 14 &&
+            contains_text(entries[i].name, entries[i].name_len,
+                          ".sync-conflict-")) {
+            assert(entries[i].name_len < sizeof derived);
+            memcpy(derived, entries[i].name, entries[i].name_len);
+            derived[entries[i].name_len] = 0;
+        }
+    assert(derived[0]);
+    // A real file with the same name hides the derived one.
+    char key[300];
+    snprintf(key, sizeof key, "p/%s", derived);
+    assert(sf_index_commit(&idx, &w, SF_WAL_PUT, (const uint8_t *)key,
+                           strlen(key), (const uint8_t *)"real", 4, NULL) &&
+           sf_wal_sync(&w));
+    assert(sf_index_conflicts(&idx, (SfConflictFn)0, NULL) == false);
+    assert(sf_wal_close(&w));
+    char cmd[160], line[512];
+    snprintf(cmd, sizeof cmd, SEMFSD " --wal %s --conflicts", wal);
+    FILE *out = popen(cmd, "r");
+    assert(out);
+    bool listed = false;
+    while (fgets(line, sizeof line, out))
+        if (strstr(line, derived) && strstr(line, "hidden") &&
+            strstr(line, "from /report.txt"))
+            listed = true;
+    assert(pclose(out) == 0 && listed);
+    assert(unlink(wal) == 0);
+}
+
 // A fake peer (raw wirebus DATA packets): the daemon sends FM = format in its
 // heartbeats; a peer with another format gets one log line per run and no
 // record of its log is merged. An unparseable record is logged once per link.
@@ -2143,7 +2196,9 @@ static void test_capacity(const char *key_path)
     pid_t pid[2];
     static char text[2][5][24];
     uint64_t index_cap = (uint64_t)4096 * sizeof(SfIndexSlot) +
-                         (uint64_t)8192 * sizeof(uint32_t) + 32768;
+                         (uint64_t)8192 * sizeof(uint32_t) + 65536 +
+                         (uint64_t)4096 * 2 * sizeof(SfHead) +
+                         (uint64_t)8192 * sizeof(uint64_t);
     char *args[2][18];
     for (unsigned i = 0; i < 2; i++) {
         snprintf(text[i][0], 24, "%u", port[i]);
@@ -2564,6 +2619,7 @@ int main(int argc, char **argv)
     test_catch_up();
     test_startup();
     test_format_handshake();
+    test_conflicts_cli();
     char key_path[] = "/tmp/semfsd-fkey-XXXXXX";
     int key_fd = mkstemp(key_path); // 0600
     uint8_t key[32];

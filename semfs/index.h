@@ -19,15 +19,49 @@ typedef struct {
     unsigned type;
 } SfIndexEntry;
 
-// A dead slot is a tombstone: its stamp still decides last-writer-wins.
-// Values live only in the WAL: the slot keeps the record offset and length.
+// A version header in a v3 commit: size u64, mtime u64, has_base u8,
+// depth u8, optional base stamp (20 bytes), then inline bytes or ids.
+enum {
+    SF_VERSION_HEAD = 18,
+    SF_VERSION_BASE = 20,
+    SF_VERSION_HEAD_BASE = 38,
+    SF_DEPTH_MAX = 3,
+    SF_CHUNK_SIZE = 65536,
+    SF_PAGE_IDS = 1024,
+    SF_FILE_MAX_SHIFT = 46
+};
+// Largest inline (depth 0) file: a full record minus header with a base.
+#define SF_INLINE_MAX (SF_WAL_VALUE_MAX - SF_VERSION_HEAD_BASE)
+_Static_assert(SF_WAL_VALUE_MAX >= 4096 && SF_INLINE_MAX > 0,
+               "record must hold a version header and content");
+
+// One version head of a path. Dots (origin, oseq) are unique cluster-wide.
 typedef struct {
-    uint32_t key_off, key_len;
+    SfStamp stamp;
     uint64_t rec_off;
     uint32_t rec_len, val_len;
-    uint32_t origin;  // stamp of the record that last set this key
-    uint64_t oseq, lamport;
+    uint64_t size, mtime;
+    uint8_t kind; // record version: 2 (legacy) or 3 (commit/delete)
+    bool live;    // false: tombstone
+} SfHead;
+
+// A dead slot is a tombstone: its stamp still decides last-writer-wins.
+// Values live only in the WAL: each head keeps its record offset and length.
+// The mirror fields hold the main head (highest live head, else the highest
+// tombstone) for the common code paths.
+typedef struct {
+    uint32_t key_off, key_len;
+    SfHead *heads;
+    uint32_t head_count, head_cap;
+    uint64_t rec_off;
+    uint32_t rec_len, val_len;
+    uint64_t size, mtime, oseq;
+    uint32_t origin;  // stamp of the main head
+    uint64_t lamport;
+    uint8_t kind;
     bool live;
+    bool has_v2_kill;
+    SfStamp v2_kill; // highest v2 base stamp a v3 record replaced
 } SfIndexSlot;
 
 struct SfSession;
@@ -39,6 +73,8 @@ struct SfIndex {
     uint8_t *read_buf; // one record, for lookups and reads
     SfIndexEntry *list; // scratch for sf_index_list_scratch
     SfIndexEntry *list_stage; // staging for sorting and de-duplicating
+    char *derived; // scratch for derived conflict names
+    uint32_t derived_cap, derived_used;
     struct SfSession *sessions; // uncommitted staged writes per path
     uint32_t slot_cap, hash_cap, key_cap;
     uint32_t key_used, entry_count, list_cap, stage_cap;
@@ -54,6 +90,8 @@ struct SfIndex {
     uint32_t origins[SF_INDEX_ORIGINS_MAX];   // version vector: per origin,
     uint64_t vv[SF_INDEX_ORIGINS_MAX];        // highest contiguous oseq
     uint64_t retired[SF_INDEX_ORIGINS_MAX];   // 0 active, else last oseq + 1
+    uint64_t *dots[SF_INDEX_ORIGINS_MAX];     // per origin: oseq-1 -> WAL
+    uint32_t dot_cap[SF_INDEX_ORIGINS_MAX];   // offset | v3 format bit
     uint64_t gc_horizon;   // tombstones stamped <= this may be dropped
     uint64_t gc_candidate; // horizon to log before the next compaction
     uint64_t gc_watermark; // highest stamp of a dropped tombstone
@@ -162,6 +200,13 @@ bool sf_index_exists(const SfIndex *index, const char *path, bool *is_dir);
 // Highest Lamport stamp on path and everything below it, live or deleted: it
 // moves whenever that entry or its subtree changes (NFS mtime). 0 if none.
 uint64_t sf_index_stamp(const SfIndex *index, const char *path);
+// Stored version mtime (Unix seconds) of a file, or 0 if none/legacy.
+uint64_t sf_index_mtime(const SfIndex *index, const char *path);
+// Enumerates derived conflict names (live heads not shown under the path).
+typedef void (*SfConflictFn)(void *ctx, const char *derived, const char *path,
+                             bool hidden, uint32_t origin, uint64_t oseq,
+                             uint64_t mtime);
+bool sf_index_conflicts(const SfIndex *index, SfConflictFn emit, void *ctx);
 bool sf_index_list(const SfIndex *index, const char *dir,
                    SfIndexEntry *entries, size_t capacity, size_t *count);
 // Listing into a buffer owned by the index, valid until its next call.

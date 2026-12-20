@@ -61,6 +61,7 @@ typedef struct {
     int nfs_port;      // 0: no NFS listener
     bool members;      // admin: list writers and exit
     bool compact;      // admin: drop data of overwritten writes
+    bool conflicts;    // admin: list derived conflict heads
     uint32_t retire;   // admin: retire this writer and exit
     uint64_t index_mem; // index heap cap in bytes; 0: default
 } Options;
@@ -342,6 +343,7 @@ static bool parse_options(int argc, char **argv, Options *options)
                  "       semfsd --wal PATH --members\n"
                  "       semfsd --wal PATH --retire ORIGIN   (daemon stopped)\n"
                  "       semfsd --wal PATH --compact         (daemon stopped)\n"
+                 "       semfsd --wal PATH --conflicts       (daemon stopped)\n"
                  "       [--index-mem BYTES]  index heap cap (default: 25% RAM, "
 "min 64 MiB, max 1 GiB on 32-bit)");
             exit(0);
@@ -355,6 +357,8 @@ static bool parse_options(int argc, char **argv, Options *options)
             options->members = true;
         } else if (!strcmp(argv[i], "--compact")) {
             options->compact = true;
+        } else if (!strcmp(argv[i], "--conflicts")) {
+            options->conflicts = true;
         } else if (!strcmp(argv[i], "--index-mem")) {
             if (!option_value(argc, argv, &i, &value) ||
                 !parse_u64(value, &options->index_mem) || !options->index_mem)
@@ -401,11 +405,13 @@ static bool parse_options(int argc, char **argv, Options *options)
             return false;
         }
     }
-    if (options->members || options->retire || options->compact)
+    if (options->members || options->retire || options->compact ||
+        options->conflicts)
         return options->wal_path && !options->socket_path &&
                !options->nfs_port && !options->sync_port &&
                !options->peer_count &&
-               options->members + !!options->retire + options->compact == 1;
+               options->members + !!options->retire + options->compact +
+                       options->conflicts == 1;
     if (!options->wal_path || !options->socket_path)
         return false;
     if (!options->sync_port)
@@ -2078,6 +2084,16 @@ static void run_daemon(Daemon *daemon)
     }
 }
 
+static void print_conflict(void *ctx, const char *derived, const char *path,
+                           bool hidden, uint32_t origin, uint64_t oseq,
+                           uint64_t mtime)
+{
+    (void)ctx;
+    printf("%s\tfrom %s\torigin=%" PRIu32 " oseq=%" PRIu64
+           " mtime=%" PRIu64 "%s\n",
+           derived, path, origin, oseq, mtime, hidden ? " hidden" : "");
+}
+
 // Offline membership admin on a WAL the daemon is not holding (WAL lock).
 static int admin(const Options *options)
 {
@@ -2108,6 +2124,8 @@ static int admin(const Options *options)
             fprintf(stderr, "semfsd: cannot compact %s\n", options->wal_path);
             status = 1;
         }
+    } else if (options->conflicts) {
+        (void)sf_index_conflicts(index, print_conflict, NULL);
     } else if (options->retire) {
         uint64_t last = 0;
         if (sf_index_retire(index, wal, options->retire, NULL) &&
@@ -2147,7 +2165,8 @@ int main(int argc, char **argv)
         fprintf(stderr, "invalid arguments; use --help\n");
         return 2;
     }
-    if (options.members || options.retire || options.compact)
+    if (options.members || options.retire || options.compact ||
+        options.conflicts)
         return admin(&options);
     // Before the socket exists: a SIGTERM right after a client could connect
     // killed the process outright (no fsync, socket left behind).

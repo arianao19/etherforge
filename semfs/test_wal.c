@@ -590,8 +590,11 @@ static void test_known_crc(void)
     assert(!memcmp(rec + 24, "\x56\x72\xb0\xbc", 4));
     assert(sf_wal_parse_record(rec, len, NULL, NULL, NULL, NULL, NULL, NULL));
     // An unknown version is refused even when its CRC matches.
-    rec[4] = 3;
-    put_be32(rec + 24, UINT32_C(0x7c5a88de));
+    static uint8_t covered[4096];
+    rec[4] = 4;
+    memcpy(covered, rec, 24);
+    memcpy(covered + 24, rec + 28, len - 28);
+    put_be32(rec + 24, sf_wal_crc32(covered, len - 4));
     assert(!sf_wal_parse_record(rec, len, NULL, NULL, NULL, NULL, NULL, NULL));
     assert(sf_wal_close(&wal) && unlink(path) == 0);
 }
@@ -814,9 +817,66 @@ static void test_compact_edges(void)
     assert(sf_wal_close(&wal) && unlink(path) == 0);
 }
 
+// v3 records share the 48-byte header with version byte 3; an old v2-only
+// parser refuses that byte and, because the origin is never 0, treats it as
+// corruption rather than a torn tail (nothing is truncated). Torn v3 tails
+// still repair like v2 ones.
+static void test_v3_records(void)
+{
+    char path[] = "/tmp/semfs-walv3-XXXXXX";
+    int fd = mkstemp(path);
+    assert(fd >= 0 && close(fd) == 0 && unlink(path) == 0);
+    SfWal wal;
+    assert(sf_wal_open(&wal, path, true, true));
+    SfStamp stamp = {7, 1, 1};
+    static uint8_t value[10];
+    memset(value, 'v', sizeof value);
+    uint64_t seq = 0;
+    assert(sf_wal_append_version(&wal, 3, &stamp, SF_WAL_PUT, "p/x", 3, value,
+                                 sizeof value, &seq) &&
+           seq == 1);
+    // DELETE takes no value or a 20-byte base stamp.
+    assert(!sf_wal_append_version(&wal, 3, &stamp, SF_WAL_DELETE, "p/x", 3,
+                                  value, sizeof value, NULL));
+    static uint8_t base[20];
+    memset(base, 0x11, sizeof base);
+    assert(sf_wal_append_version(&wal, 3, &stamp, SF_WAL_DELETE, "p/x", 3,
+                                 base, sizeof base, &seq) &&
+           seq == 2);
+    static uint8_t record[SF_WAL_RECORD_MAX];
+    size_t len = 0;
+    assert(sf_wal_read(&wal, 1, record, sizeof record, &len) &&
+           len == SF_WAL_HEADER_V2 + 3 + sizeof value && record[4] == 3 &&
+           (record[28] | record[29] | record[30] | record[31]) != 0);
+    unsigned op = 0;
+    assert(sf_wal_parse_record(record, len, &op, NULL, NULL, NULL, NULL,
+                               NULL) &&
+           op == SF_WAL_PUT);
+    assert(sf_wal_close(&wal));
+    assert(sf_wal_open(&wal, path, false, false) && wal.next_seq == 3);
+    assert(sf_wal_close(&wal));
+
+    // Torn v3 tail: refuse without repair, cut with repair.
+    off_t end = 0;
+    {
+        SfWal raw;
+        assert(sf_wal_open(&raw, path, false, false));
+        end = lseek(raw.fd, 0, SEEK_END);
+        assert(sf_wal_close(&raw));
+    }
+    assert(end > 5);
+    fd = open(path, O_WRONLY);
+    assert(fd >= 0 && ftruncate(fd, end - 5) == 0 && close(fd) == 0);
+    assert(!sf_wal_open(&wal, path, false, false));
+    assert(sf_wal_open(&wal, path, false, true) && wal.next_seq == 2);
+    assert(sf_wal_close(&wal));
+    assert(unlink(path) == 0);
+}
+
 int main(void)
 {
     test_changed_under_us();
+    test_v3_records();
     test_held_limit();
     test_sync_dir();
     test_truncate_then_read();
