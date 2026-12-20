@@ -1901,6 +1901,117 @@ static void test_faults(const char *key_path)
     assert(own[0] == seen[1] && own[1] == seen[0]);
 }
 
+// A multi-fragment record over UDP only (no TCP catch-up) at the default
+// fault-proxy rates: per-fragment resend must keep four 64 KiB values moving
+// without falling back to whole-record retries.
+static void test_fragment_faults(const char *key_path)
+{
+    char wal_a[48], wal_b[48], sock_a[56], sock_b[56];
+    temp_name(wal_a, sizeof wal_a, "ga");
+    temp_name(wal_b, sizeof wal_b, "gb");
+    snprintf(sock_a, sizeof sock_a, "%s.sock", wal_a);
+    snprintf(sock_b, sizeof sock_b, "%s.sock", wal_b);
+    static SfWal w;
+    static SfIndex idx;
+    static uint8_t value[SF_WAL_VALUE_MAX];
+    assert(sf_wal_open(&w, wal_a, true, true) && sf_index_load(&idx, &w) &&
+           sf_index_ensure_self(&idx, &w));
+    for (unsigned i = 0; i < 4; i++) {
+        char key[16];
+        int n = snprintf(key, sizeof key, "p/big%u", i);
+        memset(value, (int)(i * 31 + 7), sizeof value);
+        assert(sf_index_commit(&idx, &w, SF_WAL_PUT, (const uint8_t *)key,
+                               (size_t)n, value, sizeof value, NULL));
+    }
+    assert(sf_index_write(&idx, &w, "/done", 0, "Y", 1, NULL));
+    assert(sf_wal_close(&w));
+
+    uint16_t ports[4];
+    for (unsigned i = 0; i < 4; i++) {
+        bool fresh;
+        do {
+            ports[i] = free_port();
+            fresh = true;
+            for (unsigned j = 0; j < i; j++)
+                fresh = fresh && ports[j] != ports[i];
+        } while (!fresh);
+    }
+    uint16_t port_a = ports[0], port_b = ports[1], face_a = ports[2],
+             face_b = ports[3];
+    int plan[4] = {PLAN_PASS, PLAN_PASS, PLAN_PASS, PLAN_PASS};
+    int report[2];
+    assert(pipe(report) == 0);
+    fflush(NULL);
+#ifdef _WIN32
+    static char numbers[8][16];
+    char *again[11] = {"test_daemon", "--proxy"};
+    const int values[8] = {face_a,  face_b,  port_a,  port_b,
+                           plan[0], plan[1], plan[2], plan[3]};
+    for (unsigned i = 0; i < 8; i++) {
+        snprintf(numbers[i], sizeof numbers[i], "%d", values[i]);
+        again[2 + i] = numbers[i];
+    }
+    pid_t proxy = os_spawn(os_self(), again, -1, report[1], -1);
+    assert(proxy >= 0);
+#else
+    pid_t proxy = fork();
+    assert(proxy >= 0);
+    if (!proxy) {
+        close(report[0]);
+        proxy_run(face_a, face_b, port_a, port_b, plan, 4, report[1]);
+    }
+#endif
+    close(report[1]);
+    sync_key = key_path;
+    pid_t pid_b = spawn_daemon(wal_b, sock_b, port_b, face_a, 602, 601);
+    close(connect_retry(sock_b));
+    pid_t pid_a = spawn_daemon(wal_a, sock_a, port_a, face_b, 601, 602);
+    close(connect_retry(sock_a));
+    uint64_t start = wb_monotonic_ns();
+    bool done = false;
+    for (unsigned attempt = 0; attempt < 500 && !done; attempt++) {
+        done = read_named(sock_b, "done", "Y", 1);
+        if (!done)
+            sleep_ms(10);
+    }
+    double seconds = (double)(wb_monotonic_ns() - start) / 1e9;
+    assert(done);
+    printf("4x64 KiB UDP sync through faults: %.2f s\n", seconds);
+    assert(seconds < 5.0);
+    stop_daemon(pid_a);
+    stop_daemon(pid_b);
+    sync_key = NULL;
+    assert(kill(proxy, SIGTERM) == 0 && waitpid(proxy, NULL, 0) == proxy);
+    uint8_t message[1 + sizeof(ProxyStats)];
+    assert(read(report[0], message, sizeof message) == (ssize_t)sizeof message &&
+           message[0] == 'Z');
+    close(report[0]);
+    ProxyStats stats;
+    memcpy(&stats, message + 1, sizeof stats);
+    assert(!stats.connections); // UDP only: TCP catch-up never opened a stream
+    assert(stats.dropped && stats.corrupted);
+
+    assert(sf_wal_open(&w, wal_b, false, false) && sf_index_load(&idx, &w));
+    for (unsigned i = 0; i < 4; i++) {
+        const uint8_t *got = NULL;
+        size_t got_len = 0;
+        char path[16];
+        snprintf(path, sizeof path, "/big%u", i);
+        assert(sf_index_lookup(&idx, path, &got, &got_len));
+        assert(got_len == sizeof value);
+        for (size_t at = 0; at < got_len; at++)
+            assert(got[at] == (uint8_t)(i * 31 + 7));
+    }
+    assert(sf_wal_close(&w) && unlink(wal_a) == 0 && unlink(wal_b) == 0);
+    char epoch[64];
+    snprintf(epoch, sizeof epoch, "%s.epoch", wal_a);
+    assert(unlink(epoch) == 0);
+    snprintf(epoch, sizeof epoch, "%s.epoch", wal_b);
+    assert(unlink(epoch) == 0);
+    (void)unlink(sock_a);
+    (void)unlink(sock_b);
+}
+
 static unsigned count_lines(const char *path, const char *needle)
 {
     char line[256];
@@ -2792,6 +2903,7 @@ int main(int argc, char **argv)
     if (getenv("SEMFS_LARGE"))
         test_large_sync(UINT64_C(1) << 30, key_path);
     test_faults(key_path);
+    test_fragment_faults(key_path);
     test_capacity(key_path);
     test_peer_restart(NULL);
     test_peer_restart(key_path);

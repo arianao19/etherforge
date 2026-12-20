@@ -403,6 +403,25 @@ static void test_frame_checks(void)
            requested == UINT64_C(0x0102030405060708));
     assert(!sf_sync_encode_resend(7, NULL, sizeof control, &control_len));
     assert(!sf_sync_encode_resend(7, control, sizeof control, NULL));
+    uint8_t frag_control[SF_SYNC_FRAG_RESEND_LEN];
+    const uint8_t want_frag[SF_SYNC_FRAG_RESEND_LEN] = {
+        'S', 'F', 1, 1, 2, 3, 4, 5, 6, 7, 8, 0x12, 0x34};
+    uint16_t wanted_frag = 0;
+    assert(sf_sync_encode_frag_resend(UINT64_C(0x0102030405060708), 0x1234,
+                                      frag_control, sizeof frag_control,
+                                      &control_len) &&
+           control_len == sizeof want_frag &&
+           !memcmp(frag_control, want_frag, sizeof want_frag));
+    assert(sf_sync_decode_frag_resend(want_frag, sizeof want_frag, &requested,
+                                      &wanted_frag) &&
+           requested == UINT64_C(0x0102030405060708) &&
+           wanted_frag == 0x1234);
+    assert(!sf_sync_encode_frag_resend(0, 1, frag_control,
+                                       sizeof frag_control, &control_len));
+    assert(!sf_sync_encode_frag_resend(7, 1, frag_control,
+                                       sizeof frag_control - 1, &control_len));
+    assert(!sf_sync_decode_frag_resend(want_frag, sizeof want_frag - 1,
+                                       &requested, &wanted_frag));
 
     Node *a = make_node(0, 301), *b = make_node(1, 302);
     // Nothing to send still reports how far the peer is covered.
@@ -441,7 +460,8 @@ static void test_frame_checks(void)
     assert(sf_sync_rx_apply(&rx, &b->wal, NULL, s[0].bytes, s[0].len,
                             &seq) == SF_SYNC_INVALID);
     assert(APPLY(s[0]) == SF_SYNC_INCOMPLETE);
-    assert(APPLY(s[2]) == SF_SYNC_INVALID); // fragment 1 skipped
+    assert(APPLY(s[2]) == SF_SYNC_FRAG_GAP); // fragment 1 skipped
+    assert(rx.active && rx.seq == 2 && rx.next_frag == 1);
     assert(!rx.unparseable); // a bad fragment is not an unparseable record
     assert(APPLY(edited(&s[1], 19, 4)) == SF_SYNC_INVALID); // count changed
     assert(!rx.unparseable);
@@ -460,8 +480,22 @@ static void test_frame_checks(void)
     assert(APPLY(edited(one, 2, 2)) == SF_SYNC_INVALID); // version
     assert(!rx.unparseable);
     assert(APPLY(s[1]) == SF_SYNC_INCOMPLETE);
+    // A later record arriving first waits for the older one to finish.
+    assert(APPLY(small.items[0]) == SF_SYNC_FRAG_GAP);
+    assert(rx.active && rx.seq == 2 && rx.next_frag == 2);
+    assert(!has(b, "/f/1", "v"));
     assert(APPLY(s[2]) == SF_SYNC_OK && seq == 2);
     assert(APPLY(small.items[0]) == SF_SYNC_OK && seq == 3);
+    // A lost first fragment starts a record at fragment 0.
+    SfSyncRx missing;
+    sf_sync_rx_init(&missing);
+    missing.agreed = 1;
+    assert(sf_sync_rx_apply(&missing, &b->wal, &b->index, s[1].bytes,
+                            s[1].len, &seq) == SF_SYNC_FRAG_GAP);
+    assert(missing.active && missing.seq == 2 && missing.next_frag == 0);
+    assert(sf_sync_rx_apply(&missing, &b->wal, &b->index, s[0].bytes,
+                            s[0].len, &seq) == SF_SYNC_INCOMPLETE);
+    assert(missing.next_frag == 1);
     // Three whole records in one payload: frame offsets past the first two.
     Fragment three = {.len = 0};
     for (unsigned i = 1; i <= 3; i++) {
@@ -664,7 +698,7 @@ int main(void)
     assert(sf_sync_rx_apply(&sync_rx, &dest, &dest_index,
                            second_inbox.items[1].bytes,
                            second_inbox.items[1].len, &seq) ==
-           SF_SYNC_INVALID);
+           SF_SYNC_FRAG_GAP); // fragment 0 not here yet
     assert(sf_sync_rx_apply(&sync_rx, &dest, &dest_index,
                            second_inbox.items[0].bytes,
                            second_inbox.items[0].len, &seq) ==
@@ -756,6 +790,9 @@ int main(void)
     assert(sf_sync_rx_apply(&sync_rx, &dest, &dest_index, frame, frame_len,
                             &seq) == SF_SYNC_INVALID);
     assert(dest.next_seq == 16);
+    assert(!sf_sync_encode_frag_resend(7, 1, control,
+                                       SF_SYNC_FRAG_RESEND_LEN - 1,
+                                       &control_len));
 
     assert(sf_wal_close(&source));
     assert(sf_wal_close(&dest));

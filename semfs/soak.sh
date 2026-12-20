@@ -388,9 +388,6 @@ class Proxy:
         self.proc = None
         self.env = os.environ.copy()
         self.env["SEMFS_PROXY_SECONDS"] = str(duration + 7200)
-        # 15% of the default fault rates: multi-fragment records still make
-        # progress while drops, duplicates, corruptions and delays continue.
-        self.env["SEMFS_PROXY_FAULT_PERCENT"] = "15"
 
     def start(self):
         log = open(self.log, "ab")
@@ -510,10 +507,7 @@ def main():
         bytes_written = 0
         unique_next = 0
         conflict_next = 0
-        restart_cycle = list(range(3))
-        rng.shuffle(restart_cycle)
-        restart_interval = max(60.0, duration / 6.0)
-        next_restart = time.monotonic() + rng.uniform(20, min(120.0, restart_interval))
+        next_restart = time.monotonic() + rng.uniform(20, 60)
         next_conflict = time.monotonic() + rng.uniform(15, 35)
         last_log = time.monotonic()
 
@@ -558,10 +552,7 @@ def main():
 
         def restart_one():
             nonlocal restarts
-            idx = restart_cycle.pop(0)
-            if not restart_cycle:
-                restart_cycle.extend(range(3))
-                rng.shuffle(restart_cycle)
+            idx = rng.randrange(3)
             old = nodes[idx]
             old.kill9()
             old.start()
@@ -575,10 +566,8 @@ def main():
                     conflicts += 1
                 next_conflict = time.monotonic() + conflict_duration
             if now >= next_restart:
-                if now - start_time < duration * 0.8:
-                    restart_one()
-                next_restart = time.monotonic() + rng.uniform(
-                    restart_interval * 0.8, restart_interval * 1.2)
+                restart_one()
+                next_restart = time.monotonic() + rng.uniform(75, 120)
             node = rng.choice(nodes)
             name = "u%06d" % unique_next
             unique_next += 1

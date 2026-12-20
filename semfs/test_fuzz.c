@@ -357,7 +357,7 @@ static void fuzz_sync(unsigned iters)
                 }
                 r = sf_sync_rx_apply(&rx, &dest, &dest_index, payload, plen,
                                      NULL);
-                assert(r <= SF_SYNC_INVALID);
+                assert(r <= SF_SYNC_FRAG_GAP);
             }
             break;
         }
@@ -370,14 +370,15 @@ static void fuzz_sync(unsigned iters)
             }
             // DUPLICATE: an earlier link already brought this dot.
             assert(r == SF_SYNC_OK || r == SF_SYNC_DUPLICATE ||
-                   r == SF_SYNC_INVALID);
-            if (r == SF_SYNC_INVALID || src.next_seq > 200) {
+                   r == SF_SYNC_INVALID || r == SF_SYNC_FRAG_GAP);
+            if (r == SF_SYNC_INVALID || r == SF_SYNC_FRAG_GAP ||
+                src.next_seq > 200) {
                 assert(sf_wal_close(&src) && unlink(src_path) == 0);
                 link = false;
             }
             break;
         }
-        assert(r <= SF_SYNC_INVALID);
+        assert(r <= SF_SYNC_FRAG_GAP);
     }
     if (link)
         assert(sf_wal_close(&src) && unlink(src_path) == 0);

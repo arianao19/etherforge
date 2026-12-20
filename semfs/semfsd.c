@@ -105,10 +105,14 @@ typedef struct {
     uint8_t record[SF_WAL_RECORD_MAX];
     uint64_t next_seq, active_seq, next_send;
     size_t record_len;
-    uint16_t frag_index, frag_count;
+    uint16_t frag_index, frag_count, start_frag;
     bool active;
-    bool resend_pending;
+    bool resend_pending, resend_frag_only;
     uint64_t resend_seq, last_resend;
+    uint16_t resend_frag;
+    uint64_t frag_try_seq;
+    uint16_t frag_try_at;
+    unsigned frag_tries;
     SfAuth bulk_auth;    // TCP catch-up keys: own channel, own counter
     bool bulk_in;        // the peer streams its log to us over TCP
     uint64_t bulk_retry; // no outgoing catch-up to this peer before then
@@ -1339,8 +1343,25 @@ static void tx_step(Daemon *daemon, Link *link, uint64_t now)
         return;
     }
     if (link->resend_pending && now >= link->last_resend + 20000) {
-        if (sf_sync_encode_resend(link->resend_seq, payload, sizeof payload,
-                                  &payload_len)) {
+        bool frag = link->resend_frag_only;
+        if (frag &&
+            (link->frag_try_seq != link->resend_seq ||
+             link->frag_try_at != link->resend_frag)) {
+            link->frag_try_seq = link->resend_seq;
+            link->frag_try_at = link->resend_frag;
+            link->frag_tries = 1;
+        } else if (frag && ++link->frag_tries > 4) {
+            // A peer that predates SF ignores it; after a few tries fall back
+            // to restarting the whole record.
+            frag = false;
+            link->frag_tries = 0;
+        }
+        bool encoded = frag
+            ? sf_sync_encode_frag_resend(link->resend_seq, link->resend_frag,
+                                          payload, sizeof payload, &payload_len)
+            : sf_sync_encode_resend(link->resend_seq, payload, sizeof payload,
+                                    &payload_len);
+        if (encoded) {
             WbPacket data, parity;
             if (!link_send(link, now, payload, payload_len, &data, &parity))
                 return;
@@ -1370,7 +1391,9 @@ static void tx_step(Daemon *daemon, Link *link, uint64_t now)
                 link->record_len = len;
                 link->frag_count =
                     (uint16_t)((len + SF_SYNC_CHUNK - 1) / SF_SYNC_CHUNK);
-                link->frag_index = 0;
+                link->frag_index =
+                    link->start_frag < link->frag_count ? link->start_frag : 0;
+                link->start_frag = 0;
             }
         }
     }
@@ -1426,6 +1449,22 @@ static void request_resend(Link *link)
         return; // the TCP stream is in order; asked once when it ends
     // Resume right after the peer's last record merged here.
     link->resend_seq = link->rx.agreed + 1;
+    link->resend_frag_only = false;
+    link->frag_tries = 0;
+    link->resend_pending = true;
+}
+
+static void request_frag_resend(Link *link)
+{
+    if (link->bulk_in)
+        return;
+    if (!link->rx.active || link->rx.next_frag >= link->rx.frag_count) {
+        request_resend(link);
+        return;
+    }
+    link->resend_seq = link->rx.seq;
+    link->resend_frag = link->rx.next_frag;
+    link->resend_frag_only = true;
     link->resend_pending = true;
 }
 
@@ -1481,7 +1520,9 @@ static enum SfSyncResult merge_payload(Daemon *daemon, Link *link,
                         "not merged\n",
                 link->session, (unsigned)link->rx.unparseable_version);
     }
-    if (applied == SF_SYNC_GAP)
+    if (applied == SF_SYNC_FRAG_GAP)
+        request_frag_resend(link);
+    else if (applied == SF_SYNC_GAP)
         request_resend(link);
     else if (applied == SF_SYNC_INVALID && seq) {
         SfStamp stamp = {0};
@@ -1541,7 +1582,10 @@ static void sync_rx_play(Daemon *daemon, Link *link, uint64_t now)
         if (result == WB_WAIT)
             break;
         if (result == WB_GAP) {
-            request_resend(link);
+            if (link->rx.active)
+                request_frag_resend(link);
+            else
+                request_resend(link);
             continue;
         }
         if ((data.len == 2 || data.len >= 10) && data.bytes[0] == 'S' &&
@@ -1580,10 +1624,14 @@ static void sync_rx_play(Daemon *daemon, Link *link, uint64_t now)
             if (data.len < 10 || tip) {
                 // Peer is idle with records we have not merged: something was
                 // lost; tx_step rate-limits the request.
-                if (tip > link->rx.agreed + 1)
-                    request_resend(link);
-                else
+                if (tip > link->rx.agreed + 1) {
+                    if (link->rx.active)
+                        request_frag_resend(link);
+                    else
+                        request_resend(link);
+                } else {
                     link->caught_up = true;
+                }
             }
             merge_gossip(daemon, link, data.bytes, data.len);
             // A fresh node writes once caught up with every peer: its stamps
@@ -1602,6 +1650,18 @@ static void sync_rx_play(Daemon *daemon, Link *link, uint64_t now)
                 !bulk_sending(daemon, link)) {
                 link->next_seq = requested;
                 link->active = false;
+                link->start_frag = 0;
+            }
+            continue;
+        }
+        uint16_t requested_frag = 0;
+        if (sf_sync_decode_frag_resend(data.bytes, data.len, &requested,
+                                       &requested_frag)) {
+            if (requested <= daemon->wal.next_seq &&
+                !bulk_sending(daemon, link)) {
+                link->next_seq = requested;
+                link->active = false;
+                link->start_frag = requested_frag;
             }
             continue;
         }

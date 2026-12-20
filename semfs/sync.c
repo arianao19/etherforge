@@ -144,6 +144,39 @@ bool sf_sync_decode_resend(const uint8_t *payload, size_t len, uint64_t *seq)
     return true;
 }
 
+// Ask for one fragment of a split record instead of restarting the record at
+// fragment 0; a long record on a lossy path would otherwise need many whole
+// retries to get a single lost chunk through.
+bool sf_sync_encode_frag_resend(uint64_t seq, uint16_t frag_index,
+                                uint8_t *payload, size_t capacity,
+                                size_t *payload_len)
+{
+    if (!seq || !payload || !payload_len ||
+        capacity < SF_SYNC_FRAG_RESEND_LEN)
+        return false;
+    payload[0] = 'S';
+    payload[1] = 'F';
+    payload[2] = 1;
+    put64(payload + 3, seq);
+    put16(payload + 11, frag_index);
+    *payload_len = SF_SYNC_FRAG_RESEND_LEN;
+    return true;
+}
+
+bool sf_sync_decode_frag_resend(const uint8_t *payload, size_t len,
+                                uint64_t *seq, uint16_t *frag_index)
+{
+    if (!payload || !seq || !frag_index || len != SF_SYNC_FRAG_RESEND_LEN ||
+        payload[0] != 'S' || payload[1] != 'F' || payload[2] != 1)
+        return false;
+    uint64_t requested = get64(payload + 3);
+    if (!requested)
+        return false;
+    *seq = requested;
+    *frag_index = get16(payload + 11);
+    return true;
+}
+
 static enum SfSyncResult apply_record(SfSyncRx *rx, SfWal *wal,
                                       SfIndex *index, uint64_t *seq_out)
 {
@@ -195,6 +228,8 @@ static enum SfSyncResult apply_frame(SfSyncRx *rx, SfWal *wal, SfIndex *index,
     if (!chunk || chunk != expected)
         return SF_SYNC_INVALID;
     if (!frag_index) {
+        if (rx->active && rx->seq != seq)
+            return SF_SYNC_FRAG_GAP; // finish the older record first
         if (total > sizeof rx->record)
             return SF_SYNC_INVALID;
         rx->active = true;
@@ -203,10 +238,22 @@ static enum SfSyncResult apply_frame(SfSyncRx *rx, SfWal *wal, SfIndex *index,
         rx->received = 0;
         rx->frag_count = frag_count;
         rx->next_frag = 0;
-    } else if (!rx->active || rx->seq != seq || rx->total != total ||
-               rx->frag_count != frag_count ||
-               rx->next_frag != frag_index) {
-        return SF_SYNC_INVALID;
+    } else if (!rx->active) {
+        // The first fragment is missing, but later ones name the record.
+        if (seq != rx->agreed + 1)
+            return SF_SYNC_INVALID;
+        rx->active = true;
+        rx->seq = seq;
+        rx->total = total;
+        rx->received = 0;
+        rx->frag_count = frag_count;
+        rx->next_frag = 0;
+        return SF_SYNC_FRAG_GAP;
+    } else if (rx->seq != seq || rx->total != total ||
+               rx->frag_count != frag_count) {
+        return seq > rx->seq ? SF_SYNC_FRAG_GAP : SF_SYNC_INVALID;
+    } else if (rx->next_frag != frag_index) {
+        return frag_index > rx->next_frag ? SF_SYNC_FRAG_GAP : SF_SYNC_INVALID;
     }
     if (chunk > rx->total - rx->received)
         return SF_SYNC_INVALID;
