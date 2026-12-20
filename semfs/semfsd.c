@@ -112,6 +112,11 @@ typedef struct {
     uint64_t reread;     // last record refused once and read again from 1
     uint64_t peer_run;   // run id in the peer's heartbeats; 0: none seen yet
     uint32_t run_epoch;  // highest peer epoch whose restart reset `rx`
+    bool handshake;      // first heartbeat seen
+    uint32_t peer_format;
+    bool format_logged;
+    uint64_t format_logged_run;
+    bool bad_record_logged;
 } Link;
 
 // TCP catch-up. wirebus plays one packet per 2.5 ms slot, ~400 KB/s, which
@@ -1044,10 +1049,12 @@ static bool nfs_write(NfsClient *client)
 }
 
 // Heartbeat: 'S' 'H' tip[8] count[1] then count x (origin[4] n[8] lamport[8]).
-// Older peers send 2 or 10 bytes (no gossip); both are still accepted. An
-// entry with origin 0 carries the sender's run id in n; older nodes skip it.
+// Older peers send 2 or 10 bytes (no gossip); both are still accepted. The
+// first origin-0 entry carries the sender's run id in n, the next one "FM"
+// 0x0000 + format u32; older nodes skip origin-0 entries and read only the
+// first, and a sender without the FM entry is format 2.
 enum { SF_GOSSIP_HEAD = 11, SF_GOSSIP_ENTRY = 20 };
-_Static_assert(SF_GOSSIP_HEAD + (SF_INDEX_ORIGINS_MAX + 2) * SF_GOSSIP_ENTRY <=
+_Static_assert(SF_GOSSIP_HEAD + (SF_INDEX_ORIGINS_MAX + 3) * SF_GOSSIP_ENTRY <=
                    SF_SYNC_HEADER + SF_SYNC_CHUNK,
                "gossip must fit one heartbeat payload");
 
@@ -1094,8 +1101,35 @@ static size_t encode_heartbeat(const Daemon *daemon, uint8_t *payload)
     put_be(payload + len + 12, 0, 8);
     len += SF_GOSSIP_ENTRY;
     count++;
+    put_be(payload + len, 0, 4);
+    put_be(payload + len + 4,
+           (uint64_t)'F' << 56 | (uint64_t)'M' << 48 | SF_WAL_FORMAT, 8);
+    put_be(payload + len + 12, 0, 8);
+    len += SF_GOSSIP_ENTRY;
+    count++;
     payload[10] = (uint8_t)count;
     return len;
+}
+
+// Format from the FM entry; absent means an older node, format 2.
+static uint32_t heartbeat_format(const uint8_t *p, size_t len)
+{
+    if (len < SF_GOSSIP_HEAD ||
+        len != SF_GOSSIP_HEAD + (size_t)p[10] * SF_GOSSIP_ENTRY)
+        return 2;
+    for (size_t at = SF_GOSSIP_HEAD; at < len; at += SF_GOSSIP_ENTRY)
+        if (!get_be(p + at, 4) && p[at + 4] == 'F' && p[at + 5] == 'M' &&
+            !p[at + 6] && !p[at + 7]) {
+            uint32_t format = (uint32_t)get_be(p + at + 8, 4);
+            return format ? format : 2;
+        }
+    return 2;
+}
+
+// Our own format matches; before the first heartbeat only heartbeats flow.
+static bool link_synced(const Link *link)
+{
+    return link->handshake && link->peer_format == SF_WAL_FORMAT;
 }
 
 // H = min over known nodes of a snapshot lamport whose writes we all hold:
@@ -1216,6 +1250,19 @@ static void tx_step(Daemon *daemon, Link *link, uint64_t now)
     link->next_send += 2500;
     uint8_t payload[SF_SYNC_HEADER + SF_SYNC_CHUNK];
     size_t payload_len = 0;
+    bool synced = link_synced(link);
+    if (!synced) {
+        // Only heartbeats until the peer's format is known and equal: no
+        // record or catch-up stream crosses a format mismatch (I7).
+        payload_len = encode_heartbeat(daemon, payload);
+        WbPacket data, parity;
+        if (!link_send(link, now, payload, payload_len, &data, &parity))
+            return;
+        if (!send_udp(daemon, link, &data) ||
+            (parity.len && !send_udp(daemon, link, &parity)))
+            return;
+        return;
+    }
     if (link->resend_pending && now >= link->last_resend + 20000) {
         if (sf_sync_encode_resend(link->resend_seq, payload, sizeof payload,
                                   &payload_len)) {
@@ -1315,6 +1362,10 @@ static void peer_restarted(Link *link)
     link->peer_run = 0;
     link->rejected = 0;
     link->reread = 0;
+    link->handshake = false;
+    link->format_logged = false;
+    link->format_logged_run = 0;
+    link->bad_record_logged = false;
     request_resend(link);
 }
 
@@ -1346,6 +1397,14 @@ static enum SfSyncResult merge_payload(Daemon *daemon, Link *link,
     uint64_t seq = 0;
     enum SfSyncResult applied = sf_sync_rx_apply(
         &link->rx, &daemon->wal, &daemon->index, bytes, len, &seq);
+    if (applied == SF_SYNC_INVALID && !seq && !link->bad_record_logged &&
+        link->rx.total >= SF_WAL_HEADER) {
+        link->bad_record_logged = true;
+        fprintf(stderr, "semfsd: peer session %" PRIu32
+                        " sent an unparseable record (version %u); "
+                        "not merged\n",
+                link->session, (unsigned)link->rx.record[4]);
+    }
     if (applied == SF_SYNC_GAP)
         request_resend(link);
     else if (applied == SF_SYNC_INVALID && seq) {
@@ -1420,6 +1479,25 @@ static void sync_rx_play(Daemon *daemon, Link *link, uint64_t now)
                 peer_restarted(link);
             if (run)
                 link->peer_run = run;
+            uint32_t format = heartbeat_format(data.bytes, data.len);
+            if (!link->handshake) {
+                link->handshake = true;
+                link->peer_format = format;
+            }
+            if (link->peer_format != SF_WAL_FORMAT) {
+                if (!link->format_logged ||
+                    link->format_logged_run != link->peer_run) {
+                    link->format_logged = true;
+                    link->format_logged_run = link->peer_run;
+                    fprintf(stderr, "semfsd: peer session %" PRIu32
+                                    " uses WAL format %" PRIu32
+                                    ", this node %u: not syncing; "
+                                    "run the same format on both\n",
+                            link->session, link->peer_format,
+                            (unsigned)SF_WAL_FORMAT);
+                }
+                continue;
+            }
             uint64_t tip = data.len >= 10 ? get_be(data.bytes + 2, 8) : 0;
             // Peer is idle with records we have not merged: something was
             // lost; tx_step rate-limits the request.
@@ -1447,7 +1525,7 @@ static void sync_rx_play(Daemon *daemon, Link *link, uint64_t now)
             }
             continue;
         }
-        if (!link->bulk_in) // else TCP delivers these records in order
+        if (link_synced(link) && !link->bulk_in) // else TCP delivers in order
             (void)merge_payload(daemon, link, data.bytes, data.len);
     }
 }
@@ -1609,7 +1687,8 @@ static void bulk_send(Daemon *daemon, uint64_t now)
     static uint8_t payload[BULK_PAYLOAD];
     Bulk *bulk = &daemon->bulk_out;
     Link *link = bulk->link;
-    if (!bulk_flush(bulk, now) || now - bulk->since > 5000000) {
+    if (!bulk_flush(bulk, now) || now - bulk->since > 5000000 ||
+        !link_synced(link)) {
         bulk_close(daemon, bulk, now);
         return;
     }
@@ -1703,6 +1782,10 @@ static void bulk_receive(Daemon *daemon, uint64_t now)
         link->resend_pending = false;
     }
     Link *link = bulk->link;
+    if (!link_synced(link)) {
+        bulk_close(daemon, bulk, now);
+        return;
+    }
     for (unsigned pass = 0; pass < 4; pass++) { // ~256 KiB, as bulk_send
         ssize_t got = recv(bulk->fd, bulk->buf + bulk->len,
                            sizeof bulk->buf - bulk->len, 0);
@@ -1762,7 +1845,7 @@ static void sync_service(Daemon *daemon)
         // Not back to a peer mid-stream: that echo is its own log, which
         // would halve both sides' catch-up rate; it follows the stream.
         if (daemon->bulk_out.fd < 0 && daemon->auth_on && !link->bulk_in &&
-            now >= link->bulk_retry &&
+            link_synced(link) && now >= link->bulk_retry &&
             daemon->wal.next_seq > link->next_seq + BULK_MIN)
             bulk_connect(daemon, link, now);
         WbPacket packet;

@@ -14,6 +14,8 @@ All notable changes are listed here. Dates are UTC. Format: [Keep a Changelog](h
 - `semfs/test_crash.sh`: SIGKILL test on a real v9fs or FUSE mount (`MOUNT=v9fs|fuse|winfsp`). `test_powerloss`: power-cut check.
 - `semfsd --compact`: rewrites overwritten writes as 48-byte `NOOP` headers with the same seq and stamp, checks the copy replays to the same index, then renames it into place.
 - `semfs/p9_client.[ch]`: blocking 9P2000 client with a reply timeout and strict reply checks; `test_p9_client` runs it against `semfsd`.
+- semfsd: sync heartbeats carry the WAL format (`FM` entry). Peers of different formats refuse each other at the handshake: no record or catch-up stream crosses, and each side logs once per peer and run. A peer record that fails to parse is logged once per link with the peer and the record's version byte. Tests: `test_daemon` fake-peer run.
+- `semfs/bench`: measures SHA-256, CRC-32, 64 KiB append plus durable flush, streamed writes plus one flush, and GETATTR, READDIR, lookup and replay time.
 
 ### Changed
 

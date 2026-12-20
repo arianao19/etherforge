@@ -20,6 +20,12 @@
 _Static_assert(SF_WAL_VALUE_MAX >= 4096 && SF_WAL_VALUE_MAX <= 16777216,
                "SF_WAL_VALUE_MAX must be 4 KiB..16 MiB");
 
+// Format in heartbeats: a peer with a different format is not synced.
+// Records stay v2 until stage 3 bumps the format and the record version.
+#ifndef SF_WAL_FORMAT
+#define SF_WAL_FORMAT 2
+#endif
+
 // v1 header is 28 bytes; v2 appends the stamp (origin, oseq, lamport): 48.
 enum {
     SF_WAL_HEADER = 28,
@@ -59,6 +65,7 @@ typedef bool (*SfWalApply)(void *ctx, unsigned op, uint64_t seq,
                            size_t key_len, const uint8_t *value,
                            size_t value_len);
 
+uint32_t sf_wal_crc32(const void *data, size_t len);
 bool sf_wal_open(SfWal *wal, const char *path, bool create, bool repair_tail);
 // stamp NULL writes a v1 record (PUT/DELETE only).
 bool sf_wal_append(SfWal *wal, unsigned op, const void *key, size_t key_len,

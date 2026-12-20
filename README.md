@@ -346,6 +346,7 @@ sh mesh.sh 30 42                                           # 3-node test (needs 
 | Concurrency | One thread per process; `semfs_fuse` is forced to `-s` and serves one FUSE call at a time | Deliberate: the write path is bound by flushing to media (see Benchmark) and lookup takes under 1 µs, so locks would add cost without adding throughput |
 | NetBSD FUSE | Through base librefuse, a file renamed onto an existing one reads back cut to the old size, and the test's cleanup then hung | A librefuse bug that `semfs_fuse` cannot work around: `puffs_fuse_node_read` caps each read at the node's cached `pn_va.va_size`, and only write and truncate update it. `puffs_fuse_node_lookup` reuses the node still named by the path (the replaced file) without copying in the attributes it just fetched, and getattr fills only the kernel's copy. A file grown by a sync from another node reads cut the same way |
 | Upgrade from WAL v1 | Nodes syncing on the old version must be in sync with each other before upgrading | v1 records have no stamp, so they are treated as one shared history |
+| Mixed WAL formats | Heartbeats carry the WAL format (`FM` entry). A peer with another format is refused at the handshake: no record or catch-up stream crosses, and each side logs once per peer and run. Heartbeats continue so both sides can see it. A peer older than this check does not log it | Run the same format on both nodes. No link mixes formats |
 | chrono | Own child processes only; no syscall tracing or PMU | See [chrono/DESIGN.md](chrono/DESIGN.md) |
 
 ### Capacity

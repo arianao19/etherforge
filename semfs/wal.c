@@ -97,6 +97,13 @@ static uint32_t crc_update(uint32_t crc, const uint8_t *p, size_t len)
     return crc;
 }
 
+uint32_t sf_wal_crc32(const void *data, size_t len)
+{
+    uint32_t crc = UINT32_C(0xffffffff);
+    crc = crc_update(crc, data, len);
+    return ~crc;
+}
+
 // Covers everything but the crc field itself (bytes 24..27).
 static uint32_t crc_record(const uint8_t *header, size_t header_len,
                            const uint8_t *key, size_t key_len,

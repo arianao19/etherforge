@@ -57,8 +57,8 @@ test_fuzz: test_fuzz.c auth.c sync.c p9.c index.c wal.c auth.h sync.h p9.h index
 test_gc: test_gc.c index.c wal.c index.h wal.h $(WB_DIR)/os_win.c $(WB_DIR)/os.h
 	$(CC) $(CFLAGS) -DSF_INDEX_MAX_ENTRIES=8 -o $@ test_gc.c index.c wal.c $(WB_DIR)/os_win.c $(LDLIBS)
 
-bench: bench.c index.c wal.c index.h wal.h $(WB_DIR)/monotime.h $(WB_DIR)/os_win.c $(WB_DIR)/os.h
-	$(CC) $(CFLAGS) -o $@ bench.c index.c wal.c $(WB_DIR)/os_win.c $(LDLIBS)
+bench: bench.c auth.c auth.h index.c wal.c index.h wal.h $(WB_DIR)/monotime.h $(WB_DIR)/os_win.c $(WB_DIR)/os.h
+	$(CC) $(CFLAGS) -o $@ bench.c auth.c index.c wal.c $(WB_DIR)/os_win.c $(LDLIBS)
 
 test_powerloss: test_powerloss.c index.c wal.c index.h wal.h $(WB_DIR)/os_win.c $(WB_DIR)/os.h
 	$(CC) $(CFLAGS) -o $@ test_powerloss.c index.c wal.c $(WB_DIR)/os_win.c $(LDLIBS)

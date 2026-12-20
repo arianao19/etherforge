@@ -1879,6 +1879,217 @@ static unsigned count_lines(const char *path, const char *needle)
     return count;
 }
 
+static void be32(uint8_t *p, uint32_t value)
+{
+    for (unsigned i = 0; i < 4; i++)
+        p[i] = (uint8_t)(value >> (24 - 8 * i));
+}
+
+static void be64(uint8_t *p, uint64_t value)
+{
+    for (unsigned i = 0; i < 8; i++)
+        p[i] = (uint8_t)(value >> (56 - 8 * i));
+}
+
+static uint64_t get_be64(const uint8_t *p)
+{
+    uint64_t value = 0;
+    for (unsigned i = 0; i < 8; i++)
+        value = value << 8 | p[i];
+    return value;
+}
+
+static void fake_send(int fd, uint16_t port, uint32_t session, uint32_t seq,
+                      const uint8_t *payload, size_t len)
+{
+    uint8_t packet[1400];
+    assert(len <= sizeof packet - 16);
+    memcpy(packet, "WB", 2);
+    packet[2] = 2;
+    packet[3] = 1; // WB_DATA
+    be32(packet + 4, seq);
+    be32(packet + 8, 0);
+    be32(packet + 12, session);
+    memcpy(packet + 16, payload, len);
+    struct sockaddr_in to;
+    memset(&to, 0, sizeof to);
+    to.sin_family = AF_INET;
+    to.sin_addr.s_addr = htonl(UINT32_C(0x7f000001));
+    to.sin_port = htons(port);
+    assert(sendto(fd, packet, 16 + len, 0, (const struct sockaddr *)&to,
+                  sizeof to) == (ssize_t)(16 + len));
+}
+
+static size_t fake_heartbeat(uint8_t *payload, uint64_t run, uint32_t format)
+{
+    payload[0] = 'S';
+    payload[1] = 'H';
+    be64(payload + 2, 0);
+    size_t at = 11;
+    unsigned count = 0;
+    // Run id first, then the FM entry: older nodes read only the first
+    // origin-0 entry and skip the rest.
+    be32(payload + at, 0);
+    be64(payload + at + 4, run);
+    be64(payload + at + 12, 0);
+    at += 20;
+    count++;
+    be32(payload + at, 0);
+    payload[at + 4] = 'F';
+    payload[at + 5] = 'M';
+    payload[at + 6] = payload[at + 7] = 0;
+    be32(payload + at + 8, format);
+    be64(payload + at + 12, 0);
+    at += 20;
+    count++;
+    payload[10] = (uint8_t)count;
+    return at;
+}
+
+static size_t fake_record_frame(uint8_t *payload, unsigned version)
+{
+    uint8_t record[48];
+    memset(record, 0, sizeof record);
+    memcpy(record, "SFW1", 4);
+    record[4] = (uint8_t)version;
+    record[5] = SF_WAL_PUT;
+    be64(record + 8, 1);
+    be32(record + 16, 1);
+    be32(record + 20, 0);
+    payload[0] = 'S';
+    payload[1] = 'S';
+    payload[2] = 1;
+    payload[3] = 0;
+    be64(payload + 4, 1);
+    be32(payload + 12, sizeof record);
+    payload[16] = payload[17] = 0;
+    payload[18] = 0;
+    payload[19] = 1;
+    memcpy(payload + 20, record, sizeof record);
+    return 20 + sizeof record;
+}
+
+// A fake peer (raw wirebus DATA packets): the daemon sends FM = format in its
+// heartbeats; a peer with another format gets one log line per run and no
+// record of its log is merged. An unparseable record is logged once per link.
+static void test_format_handshake(void)
+{
+    for (unsigned phase = 0; phase < 2; phase++) {
+        char wal[48], sock[56], log[56];
+        temp_name(wal, sizeof wal, phase ? "fh2" : "fh");
+        snprintf(log, sizeof log, "%s.log", wal);
+        snprintf(sock, sizeof sock, "%s.sock", wal);
+        uint16_t own = free_port(), peer_port = free_port();
+        while (peer_port == own)
+            peer_port = free_port();
+        int fake = socket(AF_INET, SOCK_DGRAM, 0);
+        assert(fake >= 0);
+        struct sockaddr_in address;
+        memset(&address, 0, sizeof address);
+        address.sin_family = AF_INET;
+        address.sin_addr.s_addr = htonl(UINT32_C(0x7f000001));
+        address.sin_port = htons(peer_port);
+        assert(bind(fake, (const struct sockaddr *)&address,
+                    sizeof address) == 0);
+        char own_text[16], peer_text[32];
+        snprintf(own_text, sizeof own_text, "%u", own);
+        snprintf(peer_text, sizeof peer_text, "127.0.0.1:%u", peer_port);
+        char *args[] = {"semfsd", "--wal", wal, "--socket", sock,
+                        "--sync-port", own_text, "--sync-session", "100",
+                        "--sync-peer", peer_text, "--sync-peer-session",
+                        "200", NULL};
+        pid_t pid = spawn_args(args, log);
+        int fd = connect_retry(sock);
+        close(fd);
+
+        // Our heartbeat carries the run id first and FM = this node's format.
+        uint8_t packet[1400];
+        bool seen = false;
+        for (unsigned tries = 0; tries < 200 && !seen; tries++) {
+            struct pollfd p = {fake, POLLIN, 0};
+            if (poll(&p, 1, 10) <= 0)
+                continue;
+            ssize_t got = recv(fake, packet, sizeof packet, 0);
+            if (got < 16 + 31 || packet[0] != 'W' || packet[1] != 'B' ||
+                packet[2] != 2 || packet[3] != 1 ||
+                memcmp(packet + 16, "SH", 2))
+                continue;
+            const uint8_t *h = packet + 16;
+            size_t hlen = (size_t)got - 16;
+            assert(hlen == 11 + (size_t)h[10] * 20);
+            unsigned at = 11;
+            uint64_t run = 0;
+            bool run_seen = false, fm_seen = false;
+            for (unsigned i = 0; i < h[10]; i++, at += 20) {
+                bool zero_origin = !h[at] && !h[at + 1] && !h[at + 2] &&
+                                   !h[at + 3];
+                if (!zero_origin)
+                    continue;
+                if (!run_seen) {
+                    run = get_be64(h + at + 4);
+                    run_seen = true;
+                } else if (h[at + 4] == 'F' && h[at + 5] == 'M' &&
+                           !h[at + 6] && !h[at + 7]) {
+                    uint32_t format = (uint32_t)(get_be64(h + at + 8) >> 32);
+                    assert(format == SF_WAL_FORMAT);
+                    fm_seen = true;
+                }
+            }
+            assert(run && fm_seen);
+            seen = true;
+        }
+        assert(seen);
+
+        uint8_t payload[128];
+        size_t len = 0;
+        if (phase == 0) {
+            // Back to back: wirebus batches arrivals under T/2 and plays them
+            // in order; spacing them by sleeps would make them late and drop.
+            len = fake_heartbeat(payload, 0x1234, SF_WAL_FORMAT);
+            fake_send(fake, own, 200, 1, payload, len);
+            // A version the node does not parse: one log line, nothing merged.
+            len = fake_record_frame(payload, SF_WAL_FORMAT + 1);
+            fake_send(fake, own, 200, 2, payload, len);
+            fake_send(fake, own, 200, 3, payload, len);
+            sleep_ms(150);
+            char needle[64];
+            snprintf(needle, sizeof needle, "(version %u)",
+                     (unsigned)(SF_WAL_FORMAT + 1));
+            assert(count_lines(log, "unparseable record") == 1);
+            assert(count_lines(log, needle) == 1);
+        } else {
+            uint32_t wrong = SF_WAL_FORMAT == 2 ? 3 : 2;
+            char needle[96];
+            snprintf(needle, sizeof needle,
+                     "uses WAL format %" PRIu32 ", this node %u: not syncing",
+                     wrong, (unsigned)SF_WAL_FORMAT);
+            len = fake_heartbeat(payload, 0x1234, wrong);
+            fake_send(fake, own, 200, 1, payload, len);
+            fake_send(fake, own, 200, 2, payload, len);
+            len = fake_heartbeat(payload, 0x5678, wrong); // new run: logs again
+            fake_send(fake, own, 200, 3, payload, len);
+            // A record offered by the mismatched peer is still refused.
+            len = fake_record_frame(payload, 2);
+            fake_send(fake, own, 200, 4, payload, len);
+            sleep_ms(150);
+            assert(count_lines(log, needle) == 2);
+        }
+        close(fake);
+        stop_daemon(pid);
+        // Nothing from the fake peer reached the WAL: only IDENT (if any).
+        SfWal w;
+        assert(sf_wal_open(&w, wal, false, false));
+        uint64_t records = w.next_seq - 1;
+        assert(records <= 1);
+        assert(sf_wal_close(&w));
+        assert(unlink(wal) == 0 && unlink(log) == 0);
+        (void)unlink(sock);
+        char epoch[80];
+        snprintf(epoch, sizeof epoch, "%s.epoch", wal);
+        (void)unlink(epoch);
+    }
+}
+
 // A node started with the wrong key gets nothing (every packet and the TCP
 // hello fail verification) until it restarts with the right one. Then: two
 // nodes whose data together exceed the index (4096 live entries). The
@@ -2336,6 +2547,7 @@ int main(int argc, char **argv)
     test_three_node_chain();
     test_catch_up();
     test_startup();
+    test_format_handshake();
     char key_path[] = "/tmp/semfsd-fkey-XXXXXX";
     int key_fd = mkstemp(key_path); // 0600
     uint8_t key[32];
