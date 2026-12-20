@@ -1299,9 +1299,8 @@ static void test_fs_info(const Fh *root)
     assert(r32() == OK && rpost(NULL));
     uint64_t tbytes = r64(), fbytes = r64(), abytes = r64();
     uint64_t tfiles = r64(), ffiles = r64(), afiles = r64();
-    assert(tbytes == SF_INDEX_VALUE_BYTES && fbytes <= tbytes &&
-           abytes == fbytes && tfiles == SF_INDEX_MAX_ENTRIES &&
-           ffiles < tfiles && afiles == ffiles);
+    assert(tbytes > 0 && fbytes <= tbytes && abytes == fbytes &&
+           tfiles > 0 && ffiles < tfiles && afiles == ffiles);
     (void)r32();
     done();
     begin(NFS, 3, 19); // FSINFO
@@ -1485,7 +1484,7 @@ static void test_fuzz(const Fh *root, unsigned rounds)
     memcpy(corpus[n], call, call_len);
     corpus_len[n++] = call_len;
     // Writes during the fuzz go to /dev/null: fast, and nothing is kept.
-    int saved = wal.fd;
+    SfWal before = wal;
     wal.fd = open("/dev/null", O_WRONLY);
     assert(wal.fd >= 0);
     static const uint32_t edge[] = {0, 1, 3, 4, 64, 65, 255, 256, 400,
@@ -1539,7 +1538,8 @@ static void test_fuzz(const Fh *root, unsigned rounds)
            answered, accepted);
     assert(accepted > rounds / 10);
     close(wal.fd);
-    wal.fd = saved;
+    wal = before; // the real log and index are unchanged by the fuzz writes
+    assert(sf_index_load(&index_store, &wal));
 }
 
 // A change stamp past 2^32 (a peer's lamport clock can get there) keeps its

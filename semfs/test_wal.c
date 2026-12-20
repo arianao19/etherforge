@@ -29,10 +29,12 @@ typedef struct {
     SfStamp stamp[16];
 } Trace;
 
-static bool apply(void *ctx, unsigned op, uint64_t seq, const SfStamp *stamp,
-                  const uint8_t *key, size_t key_len, const uint8_t *value,
-                  size_t value_len)
+static bool apply(void *ctx, unsigned op, uint64_t seq, unsigned version,
+                  const SfStamp *stamp, const uint8_t *key, size_t key_len,
+                  const uint8_t *value, size_t value_len, uint64_t offset,
+                  uint32_t record_len)
 {
+    (void)version, (void)offset, (void)record_len;
     Trace *trace = ctx;
     assert(trace->count < 16 && key_len <= sizeof trace->key[0] &&
            value_len <= sizeof trace->value[0]);
@@ -188,12 +190,13 @@ static void test_read_window(void)
 }
 
 static bool count_records(void *ctx, unsigned op, uint64_t seq,
-                          const SfStamp *stamp, const uint8_t *key,
-                          size_t key_len, const uint8_t *value,
-                          size_t value_len)
+                          unsigned version, const SfStamp *stamp,
+                          const uint8_t *key, size_t key_len,
+                          const uint8_t *value, size_t value_len,
+                          uint64_t offset, uint32_t record_len)
 {
-    (void)op, (void)stamp, (void)key, (void)key_len, (void)value;
-    (void)value_len;
+    (void)op, (void)version, (void)stamp, (void)key, (void)key_len,
+        (void)value, (void)value_len, (void)offset, (void)record_len;
     unsigned *count = ctx;
     assert(seq == ++*count);
     return true;
@@ -238,11 +241,12 @@ static void test_failed_append(void)
     assert(sf_wal_close(&wal) && unlink(path) == 0);
 }
 
-static bool check_big(void *ctx, unsigned op, uint64_t seq, const SfStamp *stamp,
-                      const uint8_t *key, size_t key_len, const uint8_t *value,
-                      size_t value_len)
+static bool check_big(void *ctx, unsigned op, uint64_t seq, unsigned version,
+                      const SfStamp *stamp, const uint8_t *key, size_t key_len,
+                      const uint8_t *value, size_t value_len, uint64_t offset,
+                      uint32_t record_len)
 {
-    (void)stamp;
+    (void)version, (void)stamp, (void)offset, (void)record_len;
     unsigned *count = ctx;
     assert(op == SF_WAL_PUT && seq == ++*count && key_len == 1 && *key == 'b');
     assert(value_len == SF_WAL_VALUE_MAX - 777 * seq);

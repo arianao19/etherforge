@@ -15,7 +15,8 @@ All notable changes are listed here. Dates are UTC. Format: [Keep a Changelog](h
 - `semfsd --compact`: rewrites overwritten writes as 48-byte `NOOP` headers with the same seq and stamp, checks the copy replays to the same index, then renames it into place.
 - `semfs/p9_client.[ch]`: blocking 9P2000 client with a reply timeout and strict reply checks; `test_p9_client` runs it against `semfsd`.
 - semfsd: sync heartbeats carry the WAL format (`FM` entry). Peers of different formats refuse each other at the handshake: no record or catch-up stream crosses, and each side logs once per peer and run. A peer record that fails to parse is logged once per link with the peer and the record's version byte. Tests: `test_daemon` fake-peer run.
-- `semfs/bench`: measures SHA-256, CRC-32, 64 KiB append plus durable flush, streamed writes plus one flush, and GETATTR, READDIR, lookup and replay time.
+- `semfs/bench`: measures SHA-256, CRC-32, 64 KiB append plus durable flush, streamed writes plus one flush, and GETATTR, READDIR, lookup, read and replay time with RSS.
+- semfs: the index keeps WAL record offsets instead of copying file contents into RAM; slots, hash and keys grow on the heap by doubling under `--index-mem` (default 25% of physical RAM, at least 64 MiB, at most 1 GiB on 32-bit). The 4096-entry and 4 MiB value limits are gone (`SF_INDEX_MAX_ENTRIES`, `SF_INDEX_KEY_BYTES`, `SF_INDEX_VALUE_BYTES`). Reads check the record CRC and key; a flipped value byte fails with `EIO`. Index-full writes are refused before the WAL append; a log needing more than the cap fails to open. Tests: offset reads after compaction, flipped bytes, injected allocation failure, 1M-entry churn.
 
 ### Changed
 

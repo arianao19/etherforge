@@ -62,6 +62,7 @@ typedef struct {
     bool members;      // admin: list writers and exit
     bool compact;      // admin: drop data of overwritten writes
     uint32_t retire;   // admin: retire this writer and exit
+    uint64_t index_mem; // index heap cap in bytes; 0: default
 } Options;
 
 typedef struct {
@@ -238,6 +239,23 @@ static bool parse_u32(const char *text, uint32_t *value)
     return true;
 }
 
+static bool parse_u64(const char *text, uint64_t *value)
+{
+    if (!text || !*text || !value)
+        return false;
+    uint64_t result = 0;
+    for (; *text; text++) {
+        if (*text < '0' || *text > '9')
+            return false;
+        uint64_t digit = (uint64_t)(*text - '0');
+        if (result > (UINT64_MAX - digit) / 10)
+            return false;
+        result = result * 10 + digit;
+    }
+    *value = result;
+    return true;
+}
+
 // HOST:PORT, [IPV6]:PORT or a hostname; resolved once at startup.
 static bool parse_peer(const char *text, PeerOption *peer)
 {
@@ -322,7 +340,9 @@ static bool parse_options(int argc, char **argv, Options *options)
                  "[--sync-key FILE]] [--nfs-port PORT]\n"
                  "       semfsd --wal PATH --members\n"
                  "       semfsd --wal PATH --retire ORIGIN   (daemon stopped)\n"
-                 "       semfsd --wal PATH --compact         (daemon stopped)");
+                 "       semfsd --wal PATH --compact         (daemon stopped)\n"
+                 "       [--index-mem BYTES]  index heap cap (default: 25% RAM, "
+"min 64 MiB, max 1 GiB on 32-bit)");
             exit(0);
         } else if (!strcmp(argv[i], "--wal")) {
             if (!option_value(argc, argv, &i, &options->wal_path))
@@ -334,6 +354,10 @@ static bool parse_options(int argc, char **argv, Options *options)
             options->members = true;
         } else if (!strcmp(argv[i], "--compact")) {
             options->compact = true;
+        } else if (!strcmp(argv[i], "--index-mem")) {
+            if (!option_value(argc, argv, &i, &value) ||
+                !parse_u64(value, &options->index_mem) || !options->index_mem)
+                return false;
         } else if (!strcmp(argv[i], "--retire")) {
             if (!option_value(argc, argv, &i, &value) ||
                 !parse_u32(value, &options->retire) || !options->retire)
@@ -697,6 +721,8 @@ static bool daemon_init(Daemon *daemon, const Options *options)
     if (!sf_wal_open(&daemon->wal, options->wal_path, true, true))
         return false;
     bool fresh = daemon->wal.next_seq == 1;
+    if (options->index_mem)
+        sf_index_init_mem(&daemon->index, options->index_mem);
     if (!sf_index_load(&daemon->index, &daemon->wal)) {
         sf_wal_close(&daemon->wal);
         return false;
@@ -2041,10 +2067,17 @@ static int admin(const Options *options)
 {
     SfWal *wal = &daemon_state.wal;
     SfIndex *index = &daemon_state.index;
-    if (!sf_wal_open(wal, options->wal_path, false, true) ||
-        !sf_index_load(index, wal)) {
+    if (!sf_wal_open(wal, options->wal_path, false, true)) {
         fprintf(stderr, "semfsd: cannot open %s (in use or corrupt)\n",
                 options->wal_path);
+        return 1;
+    }
+    if (options->index_mem)
+        sf_index_init_mem(index, options->index_mem);
+    if (!sf_index_load(index, wal)) {
+        fprintf(stderr, "semfsd: cannot open %s (in use or corrupt)\n",
+                options->wal_path);
+        sf_wal_close(wal);
         return 1;
     }
     int status = 0;

@@ -852,6 +852,16 @@ bool os_random(void *buf, size_t len)
                                           BCRYPT_USE_SYSTEM_PREFERRED_RNG));
 }
 
+bool os_phys_mem(uint64_t *bytes)
+{
+    MEMORYSTATUSEX status;
+    status.dwLength = sizeof status;
+    if (!bytes || !GlobalMemoryStatusEx(&status))
+        return false;
+    *bytes = status.ullTotalPhys;
+    return true;
+}
+
 int os_mkstemp(char *template)
 {
     static const char letters[] =

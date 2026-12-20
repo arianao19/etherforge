@@ -1178,6 +1178,9 @@ static void test_startup(void)
         {"semfsd", "--wal", W, "--socket", S, "--bogus", NULL},
         {"semfsd", "--wal", W, "--socket", S, "--sync-port", "", NULL},
         {"semfsd", "--wal", W, "--socket", S, "--sync-port", "0", NULL},
+        {"semfsd", "--wal", W, "--socket", S, "--index-mem", "0", NULL},
+        {"semfsd", "--wal", W, "--socket", S, "--index-mem", "x", NULL},
+        {"semfsd", "--wal", W, "--socket", S, "--index-mem", NULL},
         {"semfsd", "--wal", W, "--socket", S, "--sync-port", "65536", NULL},
         {"semfsd", "--wal", W, "--socket", S, "--sync-port", "31x", NULL},
         {"semfsd", "--wal", W, "--socket", S, "--sync-port", "99999999999",
@@ -2131,7 +2134,7 @@ static void test_capacity(const char *key_path)
     write_file(wrong_key, other, sizeof other, 0600);
     pid_t pid[2];
     static char text[2][4][16];
-    char *args[2][16];
+    char *args[2][18];
     for (unsigned i = 0; i < 2; i++) {
         snprintf(text[i][0], 16, "%u", port[i]);
         snprintf(text[i][1], 16, "127.0.0.1:%u", port[1 - i]);
@@ -2140,9 +2143,8 @@ static void test_capacity(const char *key_path)
         char *list[] = {"semfsd", "--wal", wal[i], "--socket", sock[i],
                         "--sync-port", text[i][0], "--sync-peer", text[i][1],
                         "--sync-session", text[i][2], "--sync-peer-session",
-                        text[i][3], "--sync-key", i ? wrong_key
-                                                    : (char *)key_path,
-                        NULL};
+                        text[i][3], "--index-mem", "262144", "--sync-key",
+                        i ? wrong_key : (char *)key_path, NULL};
         memcpy(args[i], list, sizeof list);
         pid[i] = spawn_args(args[i], log[i]);
     }
@@ -2151,7 +2153,7 @@ static void test_capacity(const char *key_path)
     assert(!read_named(sock[1], "a0", "12345678", 8));
     assert(!read_named(sock[0], "b0", "12345678", 8));
     stop_daemon(pid[1]);
-    args[1][14] = (char *)key_path;
+    args[1][16] = (char *)key_path;
     pid[1] = spawn_args(args[1], log[1]);
     assert(wait_named(sock[1], "a0", "12345678"));
     assert(wait_named(sock[0], "b0", "12345678"));
@@ -2171,7 +2173,7 @@ static void test_capacity(const char *key_path)
         uint64_t own = sf_index_vv(&idx, origin[i]);
         uint64_t got = sf_index_vv(&idx, origin[1 - i]);
         assert(own == files[i] && got < files[1 - i]);
-        assert(idx.entry_count <= SF_INDEX_MAX_ENTRIES);
+        assert(idx.entry_count == 4096);
         printf("node %c full: %u live entries, %" PRIu64 " of the peer's %u "
                "records merged\n",
                'a' + i, (unsigned)idx.entry_count, got, files[1 - i]);
@@ -2208,13 +2210,14 @@ typedef struct {
     uint64_t dots;
 } DotCount;
 
-static bool count_dots(void *ctx, unsigned op, uint64_t seq,
+static bool count_dots(void *ctx, unsigned op, uint64_t seq, unsigned version,
                        const SfStamp *stamp, const uint8_t *key,
-                       size_t key_len, const uint8_t *value, size_t value_len)
+                       size_t key_len, const uint8_t *value, size_t value_len,
+                       uint64_t offset, uint32_t record_len)
 {
     DotCount *count = ctx;
-    (void)op, (void)seq, (void)key, (void)key_len, (void)value,
-        (void)value_len;
+    (void)op, (void)seq, (void)version, (void)key, (void)key_len, (void)value,
+        (void)value_len, (void)offset, (void)record_len;
     count->dots += stamp && stamp->origin == count->origin && stamp->oseq;
     return true;
 }

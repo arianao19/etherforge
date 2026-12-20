@@ -248,6 +248,8 @@ int os_poll(struct pollfd *fds, nfds_t count, int timeout);
 // Windows only, no POSIX name.
 // Fills buf from the system CSPRNG (BCryptGenRandom).
 bool os_random(void *buf, size_t len);
+// Total physical memory in bytes; false if the system cannot say.
+bool os_phys_mem(uint64_t *bytes);
 // argv as UTF-8 (the CRT passes the ANSI code page), stdout and stderr in
 // binary mode so lines end in \n as on POSIX. Call first in main.
 void os_main_init(int *argc, char ***argv);

@@ -293,13 +293,8 @@ static bool stat_for_path(SfP9Session *session, uint8_t *buf, size_t cap,
     if (!sf_index_exists(session->index, path, &is_dir))
         return false;
     uint64_t length = 0;
-    if (!is_dir) {
-        const uint8_t *value = NULL;
-        size_t value_len = 0;
-        if (!sf_index_lookup(session->index, path, &value, &value_len))
-            return false;
-        length = value_len;
-    }
+    if (!is_dir && !sf_index_size(session->index, path, &length))
+        return false;
     return encode_stat(buf, cap, pos, path, name, name_len, is_dir, length);
 }
 
@@ -494,11 +489,10 @@ static bool read_directory(SfP9Session *session, const SfP9Fid *entry,
                            uint64_t offset, uint32_t count, uint8_t *out,
                            size_t cap, uint16_t tag, size_t *out_len)
 {
-    static SfIndexEntry children[SF_INDEX_MAX_ENTRIES]; // single-threaded
     size_t child_count = 0;
-    if (!sf_index_list(session->index, entry->path, children,
-                       SF_INDEX_MAX_ENTRIES, &child_count))
+    if (!sf_index_list_scratch(session->index, entry->path, &child_count))
         return reply_error(out, cap, tag, "list failed", out_len);
+    const SfIndexEntry *children = session->index->list;
     // 9P directory reads return whole stat entries; offset must be an entry boundary.
     size_t limit = cap - 11 < count ? cap - 11 : count;
     size_t pos = 11;
@@ -558,24 +552,33 @@ static bool handle_read(SfP9Session *session, Reader *r, uint8_t *out,
                               out_len);
     if (entry->mode == 1)
         return reply_error(out, cap, tag, "not open for read", out_len);
-    const uint8_t *value = NULL;
-    size_t value_len = 0;
-    if (!sf_index_lookup(session->index, entry->path, &value, &value_len))
+    uint64_t value_len = 0;
+    if (!sf_index_size(session->index, entry->path, &value_len))
         return reply_error(out, cap, tag, "not found", out_len);
     size_t data_len = 0;
     if (offset < value_len) {
-        size_t available = value_len - (size_t)offset;
-        data_len = count < available ? count : available;
+        uint64_t available = value_len - offset;
+        data_len = count < available ? count : (size_t)available;
     }
+    if (cap < 11)
+        return false;
     if (data_len > cap - 11)
         data_len = cap - 11;
+    size_t got = 0;
+    if (data_len) {
+        int result = sf_index_read(session->index, entry->path, offset,
+                                   out + 11, data_len, &got);
+        if (result != SF_INDEX_READ_OK)
+            return reply_error(out, cap, tag,
+                               result == SF_INDEX_READ_MISSING ? "not found"
+                                                               : "read failed",
+                               out_len);
+    }
     size_t pos = 0;
     if (!reply_start(out, cap, SF_P9_RREAD, tag, &pos) ||
-        !put32(out, cap, &pos, (uint32_t)data_len) ||
-        // offset past the end: no pointer at all (value + offset would be UB).
-        !put_bytes(out, cap, &pos, data_len ? value + (size_t)offset : NULL,
-                   data_len))
+        !put32(out, cap, &pos, (uint32_t)got))
         return false;
+    pos += got;
     return reply_done(out, &pos, out_len);
 }
 

@@ -61,9 +61,10 @@ typedef struct {
 } SfWal;
 
 typedef bool (*SfWalApply)(void *ctx, unsigned op, uint64_t seq,
-                           const SfStamp *stamp, const uint8_t *key,
-                           size_t key_len, const uint8_t *value,
-                           size_t value_len);
+                           unsigned version, const SfStamp *stamp,
+                           const uint8_t *key, size_t key_len,
+                           const uint8_t *value, size_t value_len,
+                           uint64_t offset, uint32_t record_len);
 
 uint32_t sf_wal_crc32(const void *data, size_t len);
 bool sf_wal_open(SfWal *wal, const char *path, bool create, bool repair_tail);

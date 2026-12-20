@@ -19,6 +19,7 @@
 #endif
 
 static SfIndex index_state;
+static void fresh(char *path);
 
 static bool key_is(const SfIndexRef *ref, const char *text)
 {
@@ -110,6 +111,140 @@ static void expect_value(const char *path, const char *expected)
     assert(len == strlen(expected) && !memcmp(value, expected, len));
 }
 
+static void test_read_checks(void)
+{
+    char tmp[32];
+    fresh(tmp);
+    SfWal wal;
+    sf_index_init(&index_state);
+    assert(sf_wal_open(&wal, tmp, true, true) &&
+           sf_index_load(&index_state, &wal));
+    assert(sf_index_write(&index_state, &wal, "/x", 0, "abcdef", 6, NULL));
+    uint64_t size = 0;
+    assert(sf_index_size(&index_state, "/x", &size) && size == 6);
+    uint8_t buf[8];
+    size_t got = 0;
+    assert(sf_index_read(&index_state, "/x", 2, buf, 3, &got) ==
+               SF_INDEX_READ_OK &&
+           got == 3 && !memcmp(buf, "cde", 3));
+    assert(sf_index_read(&index_state, "/x", 10, buf, 3, &got) ==
+               SF_INDEX_READ_OK &&
+           got == 0);
+    assert(sf_index_read(&index_state, "/missing", 0, buf, 3, &got) ==
+           SF_INDEX_READ_MISSING);
+    SfIndexSlot *slot = NULL;
+    for (uint32_t i = 0; i < index_state.entry_count && !slot; i++) {
+        SfIndexSlot *s = &index_state.slots[i];
+        if (s->live && s->key_len == 3 &&
+            !memcmp(index_state.keys + s->key_off, "p/x", 3))
+            slot = s;
+    }
+    assert(slot);
+    off_t at = (off_t)(slot->rec_off + SF_WAL_HEADER_V2 + 3);
+    uint8_t byte = 0;
+    assert(pread(wal.fd, &byte, 1, at) == 1);
+    byte ^= 1;
+    assert(pwrite(wal.fd, &byte, 1, at) == 1);
+    assert(sf_index_read(&index_state, "/x", 0, buf, 6, &got) ==
+           SF_INDEX_READ_IO);
+    const uint8_t *value = NULL;
+    size_t len = 0;
+    assert(!sf_index_lookup(&index_state, "/x", &value, &len));
+    assert(sf_index_size(&index_state, "/x", &size) && size == 6);
+    assert(sf_wal_close(&wal) && unlink(tmp) == 0);
+}
+
+// Allocation failure at each growth point leaves the index and WAL unchanged.
+static void test_alloc_failure(void)
+{
+    for (int fail = 0; fail < 2; fail++) {
+        char tmp[32];
+        fresh(tmp);
+        SfWal wal;
+        sf_index_init(&index_state);
+        assert(sf_wal_open(&wal, tmp, true, true) &&
+               sf_index_load(&index_state, &wal));
+        char name[16];
+        for (unsigned i = 0; i < 8; i++) {
+            snprintf(name, sizeof name, "/a%u", i);
+            assert(sf_index_write(&index_state, &wal, name, 0, "v", 1, NULL));
+        }
+        uint64_t tip = wal.next_seq;
+        uint32_t entries = index_state.entry_count;
+        uint32_t cap = index_state.slot_cap;
+        sf_index_set_alloc_fail(&index_state, fail);
+        assert(!sf_index_write(&index_state, &wal, "/full", 0, "x", 1, NULL));
+        assert(index_state.entry_count == entries &&
+               index_state.slot_cap == cap && wal.next_seq == tip);
+        bool is_dir = false;
+        assert(!sf_index_exists(&index_state, "/full", &is_dir));
+        expect_value("/a0", "v");
+        sf_index_set_alloc_fail(&index_state, -1);
+        assert(sf_index_write(&index_state, &wal, "/full", 0, "x", 1, NULL));
+        assert(sf_wal_close(&wal) && unlink(tmp) == 0);
+    }
+    // Key arena growth, alone.
+    char tmp[32];
+    fresh(tmp);
+    SfWal wal;
+    sf_index_init(&index_state);
+    assert(sf_wal_open(&wal, tmp, true, true) &&
+           sf_index_load(&index_state, &wal));
+    assert(sf_index_write(&index_state, &wal, "/a", 0, "v", 1, NULL));
+    char long_path[300];
+    long_path[0] = '/';
+    memset(long_path + 1, 'k', sizeof long_path - 2);
+    long_path[sizeof long_path - 1] = 0;
+    uint64_t tip = wal.next_seq;
+    sf_index_set_alloc_fail(&index_state, 0);
+    assert(!sf_index_write(&index_state, &wal, long_path, 0, "x", 1, NULL));
+    bool is_dir = false;
+    assert(!sf_index_exists(&index_state, long_path, &is_dir));
+    expect_value("/a", "v");
+    assert(wal.next_seq == tip);
+    sf_index_set_alloc_fail(&index_state, -1);
+    assert(sf_index_write(&index_state, &wal, long_path, 0, "x", 1, NULL));
+    assert(sf_wal_close(&wal) && unlink(tmp) == 0);
+}
+
+// One million entries: heap growth, replay, delete churn and slot reuse.
+static void test_million_churn(void)
+{
+    enum { N = 1048576 }; // power of two: fills the slot table exactly
+    char tmp[32];
+    fresh(tmp);
+    SfWal wal;
+    uint8_t key[32];
+    char name[16];
+    assert(sf_wal_open(&wal, tmp, true, true));
+    for (unsigned i = 0; i < N; i++) {
+        snprintf(name, sizeof name, "/k%06u", i);
+        assert(sf_wal_append(&wal, SF_WAL_PUT, key, path_key(key, name), "v",
+                             1, NULL));
+    }
+    uint64_t key_cap = 256;
+    while (key_cap < (uint64_t)N * 9)
+        key_cap *= 2;
+    uint64_t cap = (uint64_t)N * sizeof(SfIndexSlot) +
+                   (uint64_t)(2 * N) * sizeof(uint32_t) + key_cap;
+    sf_index_init_mem(&index_state, cap);
+    assert(sf_index_load(&index_state, &wal) && index_state.entry_count == N);
+    for (unsigned i = 0; i < N; i++) {
+        snprintf(name, sizeof name, "/k%06u", i);
+        assert(sf_wal_append(&wal, SF_WAL_DELETE, key, path_key(key, name),
+                             NULL, 0, NULL));
+    }
+    assert(sf_wal_append(&wal, SF_WAL_PUT, key, path_key(key, "/z"), "z", 1,
+                         NULL));
+    assert(sf_index_load(&index_state, &wal));
+    assert(index_state.entry_count == 1);
+    bool is_dir = false;
+    assert(sf_index_exists(&index_state, "/z", &is_dir) && !is_dir);
+    assert(!sf_index_exists(&index_state, "/k000000", &is_dir));
+    assert(sf_wal_close(&wal) && unlink(tmp) == 0);
+    sf_index_init(&index_state);
+}
+
 static void test_fs_ops(const char *tmp)
 {
     SfWal wal;
@@ -178,9 +313,9 @@ static void test_fs_ops(const char *tmp)
     assert(sf_index_backlinks(&index_state, "/h", refs, 4, &count) &&
            count == 0);
     assert(sf_index_write(&index_state, &wal, "/h", 0, "data", 4, NULL));
-    // Create/remove churn past the slot limit reuses dead slots.
+    // Create/remove churn past the initial heap capacities.
     char name[32];
-    for (unsigned i = 0; i < SF_INDEX_MAX_ENTRIES + 10; i++) {
+    for (unsigned i = 0; i < 100; i++) {
         snprintf(name, sizeof name, "/tmp%u", i);
         assert(sf_index_create(&index_state, &wal, name, false, NULL));
         assert(sf_index_remove(&index_state, &wal, name, NULL));
@@ -224,22 +359,21 @@ static void cv_check(void)
     }
 }
 
-// Overwrites of values of many sizes fill the value arena again and again,
-// ~13 MB in all: each compaction slides the live values down in arena order,
-// which after the first round no longer matches slot order. Every value
-// must survive each round and replay.
+// Overwrites of values of many sizes: values live only in the WAL now, and
+// every version must survive, including across a reload.
 static void test_value_compaction(void)
 {
     char tmp[32];
     fresh(tmp);
     SfWal wal;
+    sf_index_init(&index_state);
     assert(sf_wal_open(&wal, tmp, true, true) &&
            sf_index_load(&index_state, &wal));
     static uint8_t value[SF_WAL_VALUE_MAX];
     uint8_t key[SF_WAL_KEY_MAX];
-    uint32_t seed = 12345, compactions = 0;
+    uint32_t seed = 12345;
     uint64_t appended = 0;
-    for (unsigned step = 0; appended < 13000000 || compactions < 3; step++) {
+    for (unsigned step = 0; appended < 13000000; step++) {
         seed = seed * 1103515245u + 12345u;
         unsigned k = step < CV_KEYS ? step : (seed >> 8) % CV_KEYS;
         uint32_t len = 20000 + (seed >> 4) % (SF_WAL_VALUE_MAX - 20000);
@@ -249,15 +383,12 @@ static void test_value_compaction(void)
         cv_gen[k]++;
         for (size_t at = 0; at < len; at++)
             value[at] = cv_byte(k, cv_gen[k], at);
-        uint32_t used = index_state.value_used;
         assert(sf_index_commit(&index_state, &wal, SF_WAL_PUT, key, key_len,
                                value, len, NULL));
         cv_len[k] = len;
         appended += len;
-        if (index_state.value_used < used + len) { // compacted
-            compactions++;
+        if (step >= CV_KEYS - 1 && step % 16 == 0)
             cv_check();
-        }
     }
     cv_check();
     assert(sf_wal_close(&wal) && sf_wal_open(&wal, tmp, false, false) &&
@@ -505,13 +636,16 @@ static void test_stamp(void)
 }
 
 // Same FNV-1a as index.c: finds keys whose probe chain wraps the table end.
+// The empty index grows to 8 slots and a 16-bucket hash on its first write,
+// and five keys keep it there.
+enum { TEST_HASH_SLOTS = 16 };
 static uint32_t bucket_of(const char *path)
 {
     uint32_t h = UINT32_C(2166136261);
     h = (h ^ 'p') * UINT32_C(16777619);
     for (const char *p = path; *p; p++)
         h = (h ^ (uint8_t)*p) * UINT32_C(16777619);
-    return h % SF_INDEX_HASH_SLOTS;
+    return h % TEST_HASH_SLOTS;
 }
 
 static void test_hash_wrap(void)
@@ -525,7 +659,7 @@ static void test_hash_wrap(void)
     unsigned found = 0;
     for (unsigned i = 0; found < 3; i++) {
         snprintf(names[found], sizeof names[0], "/w%u", i);
-        if (bucket_of(names[found]) == SF_INDEX_HASH_SLOTS - 1)
+        if (bucket_of(names[found]) == TEST_HASH_SLOTS - 1)
             found++;
     }
     for (unsigned i = 0; i < 3; i++)
@@ -546,7 +680,7 @@ static void test_hash_wrap(void)
     found = 0;
     for (unsigned i = 0; found < 2; i++) {
         snprintf(names[found], sizeof names[0], "/x%u", i);
-        if (bucket_of(names[found]) == SF_INDEX_HASH_SLOTS - 2)
+        if (bucket_of(names[found]) == TEST_HASH_SLOTS - 2)
             found++;
     }
     for (unsigned i = 0; i < 2; i++)
@@ -557,9 +691,8 @@ static void test_hash_wrap(void)
     assert(sf_wal_close(&wal) && unlink(tmp) == 0);
 }
 
-// Replay of a log this build cannot hold (written by a build with bigger
-// arenas, or by hand) fails as a whole and leaves an empty index: semfsd
-// refuses to start rather than serve part of the log.
+// Replay of a log under a small --index-mem cap fails as a whole and leaves
+// an empty index; the live index refuses writes that need more room.
 static void test_replay_over_capacity(void)
 {
     char tmp[32];
@@ -567,52 +700,26 @@ static void test_replay_over_capacity(void)
     SfWal wal;
     uint8_t key[32];
     char name[16];
+    uint64_t cap8 = (uint64_t)8 * sizeof(SfIndexSlot) +
+                    (uint64_t)16 * sizeof(uint32_t) + 256;
     assert(sf_wal_open(&wal, tmp, true, true));
-    for (unsigned i = 0; i <= SF_INDEX_MAX_ENTRIES; i++) {
+    for (unsigned i = 0; i < 9; i++) {
         snprintf(name, sizeof name, "/n%u", i);
         assert(sf_wal_append(&wal, SF_WAL_PUT, key, path_key(key, name), "",
                              0, NULL));
     }
+    sf_index_init_mem(&index_state, cap8);
     assert(!sf_index_load(&index_state, &wal));
     assert(index_state.entry_count == 0 && index_state.last_seq == 0);
-    assert(sf_wal_close(&wal) && unlink(tmp) == 0);
-
-    // Value arena exactly full: /a 1 byte, then maximal values, then the rest
-    // (defaults: 63 x 64 KiB and 64 KiB - 1).
-    static uint8_t big[SF_WAL_VALUE_MAX];
-    memset(big, 'v', sizeof big);
-    assert(sf_wal_open(&wal, tmp, true, true));
-    assert(sf_wal_append(&wal, SF_WAL_PUT, key, path_key(key, "/a"), "1", 1,
-                         NULL));
-    size_t rest = SF_INDEX_VALUE_BYTES - 1;
-    for (unsigned i = 0; rest; i++) {
-        size_t len = rest < sizeof big ? rest : sizeof big;
-        snprintf(name, sizeof name, "/v%u", i);
-        assert(sf_wal_append(&wal, SF_WAL_PUT, key, path_key(key, name), big,
-                             len, NULL));
-        rest -= len;
-    }
-    assert(sf_index_load(&index_state, &wal) &&
-           index_state.value_bytes == SF_INDEX_VALUE_BYTES);
-    uint64_t seq = 0;
-    assert(sf_wal_append(&wal, SF_WAL_PUT, key, path_key(key, "/a"), "12", 2,
-                         &seq)); // grows a value: no room
-    assert(!sf_index_load(&index_state, &wal));
-    assert(sf_wal_truncate(&wal, seq));
-    assert(sf_wal_append(&wal, SF_WAL_PUT, key, path_key(key, "/c"), "1", 1,
-                         &seq)); // new key with a value: no room
-    assert(!sf_index_load(&index_state, &wal));
-    assert(sf_wal_truncate(&wal, seq));
-    assert(sf_wal_append(&wal, SF_WAL_PUT, key, path_key(key, "/a"), "2", 1,
-                         &seq)); // same size: fits in place
-    assert(sf_index_load(&index_state, &wal));
-    expect_value("/a", "2");
-    // The live index refuses the same writes before they reach the WAL.
+    assert(sf_wal_truncate(&wal, 9));
+    assert(sf_index_load(&index_state, &wal) && index_state.entry_count == 8);
     uint64_t tip = wal.next_seq;
-    assert(!sf_index_write(&index_state, &wal, "/a", 0, "12", 2, NULL));
-    assert(!sf_index_write(&index_state, &wal, "/c", 0, "1", 1, NULL));
-    assert(wal.next_seq == tip); // refused before even the IDENT record
+    assert(!sf_index_write(&index_state, &wal, "/over", 0, "x", 1, NULL));
+    assert(wal.next_seq == tip);
+    assert(sf_index_write(&index_state, &wal, "/n0", 0, "z", 1, NULL));
+    expect_value("/n0", "z");
     assert(sf_wal_close(&wal) && unlink(tmp) == 0);
+    sf_index_init(&index_state);
 }
 
 // Records replay must reject; each is cut off again before the next.
@@ -643,8 +750,8 @@ static void test_replay_rejects(void)
         assert(sf_wal_truncate(&wal, seq));
     }
     assert(sf_index_load(&index_state, &wal) && index_state.self == 5);
-    assert(!sf_index_apply(&index_state, 9, wal.next_seq, &write1, NULL, 0,
-                           NULL, 0));
+    assert(!sf_index_apply(&index_state, 9, wal.next_seq, 2, &write1, NULL, 0,
+                           NULL, 0, 0, 0));
     assert(sf_wal_close(&wal) && unlink(tmp) == 0);
 }
 
@@ -765,10 +872,18 @@ static void test_rename_args(void)
     unsigned hits = 0;
     for (uint32_t i = 0; i < index_state.entry_count; i++) {
         const SfIndexSlot *slot = &index_state.slots[i];
-        if (slot->live && slot->key_len == sizeof moved - 1 &&
-            !memcmp(index_state.keys + slot->key_off, moved, slot->key_len))
-            hits += slot->val_len == 3 &&
-                    !memcmp(index_state.values + slot->val_off, "red", 3);
+        if (!slot->live || slot->key_len != sizeof moved - 1 ||
+            memcmp(index_state.keys + slot->key_off, moved, slot->key_len))
+            continue;
+        uint8_t rec[SF_WAL_RECORD_MAX];
+        assert(slot->rec_len <= sizeof rec &&
+               pread(wal.fd, rec, slot->rec_len, (off_t)slot->rec_off) ==
+                   (ssize_t)slot->rec_len);
+        const uint8_t *v = NULL;
+        size_t vl = 0;
+        assert(sf_wal_parse_record(rec, slot->rec_len, NULL, NULL, NULL, NULL,
+                                   &v, &vl));
+        hits += vl == 3 && !memcmp(v, "red", 3);
     }
     assert(hits == 1); // the tag's value moved with it
     // Listing: a name that prefixes another sorts first; a raw key for "/"
@@ -927,6 +1042,9 @@ int main(int argc, char **argv)
     test_disk_full();
     test_rollback();
     test_rename_args();
+    test_read_checks();
+    test_alloc_failure();
+    test_million_churn();
     char tmp[] = "/tmp/semfs-index-XXXXXX";
     int fd = mkstemp(tmp);
     assert(fd >= 0);
@@ -994,20 +1112,21 @@ int main(int argc, char **argv)
     uint8_t key[SF_WAL_KEY_MAX];
     size_t key_len = path_key(key, "/dup");
     const SfStamp v1 = {0, 15, 15}; // next legacy record after seq 14
-    assert(!sf_index_apply(&index_state, SF_WAL_PUT, 14, &v1, key, key_len,
-                           (const uint8_t *)"x", 1));
-    assert(!sf_index_apply(&index_state, SF_WAL_PUT, 13, &v1, key, key_len,
-                           (const uint8_t *)"x", 1));
-    assert(!sf_index_apply(&index_state, SF_WAL_PUT, 15, &v1,
-                           (const uint8_t *)"?", 1,
-                           (const uint8_t *)"x", 1));
+    assert(!sf_index_apply(&index_state, SF_WAL_PUT, 14, 1, &v1, key, key_len,
+                           (const uint8_t *)"x", 1, 0, 0));
+    assert(!sf_index_apply(&index_state, SF_WAL_PUT, 13, 1, &v1, key, key_len,
+                           (const uint8_t *)"x", 1, 0, 0));
+    assert(!sf_index_apply(&index_state, SF_WAL_PUT, 15, 1, &v1,
+                           (const uint8_t *)"?", 1, (const uint8_t *)"x", 1,
+                           0, 0));
     size_t bad_len = path_key(key, "/bad/../path");
-    assert(!sf_index_apply(&index_state, SF_WAL_PUT, 15, &v1, key, bad_len,
-                           (const uint8_t *)"x", 1));
+    assert(!sf_index_apply(&index_state, SF_WAL_PUT, 15, 1, &v1, key, bad_len,
+                           (const uint8_t *)"x", 1, 0, 0));
     key_len = path_key(key, "/dup");
-    assert(sf_index_apply(&index_state, SF_WAL_PUT, 15, &v1, key, key_len,
-                          (const uint8_t *)"dup", 3));
-    expect_value("/dup", "dup");
+    assert(sf_index_apply(&index_state, SF_WAL_PUT, 15, 1, &v1, key, key_len,
+                          (const uint8_t *)"dup", 3, 0, 0));
+    bool dup_dir = false;
+    assert(sf_index_exists(&index_state, "/dup", &dup_dir) && !dup_dir);
 
     assert(sf_wal_close(&wal));
     int raw = open(tmp, O_WRONLY | O_APPEND);
@@ -1024,10 +1143,13 @@ int main(int argc, char **argv)
     assert(sf_wal_close(&wal));
     assert(unlink(tmp) == 0);
 
-    // Repeated rewrites reuse arena space; over-capacity writes never reach the WAL.
+    // Over-capacity writes never reach the WAL.
     static uint8_t big[60000];
     memset(big, 'v', sizeof big);
     assert(sf_wal_open(&wal, tmp, true, true));
+    uint64_t cap8 = (uint64_t)8 * sizeof(SfIndexSlot) +
+                    (uint64_t)16 * sizeof(uint32_t) + 256;
+    sf_index_init_mem(&index_state, cap8);
     assert(sf_index_load(&index_state, &wal));
     for (int i = 0; i < 20; i++) {
         size_t len = i % 2 ? 10 : sizeof big;
@@ -1046,7 +1168,7 @@ int main(int argc, char **argv)
                             NULL))
             break;
     }
-    assert(filled == (SF_INDEX_VALUE_BYTES - 11) / sizeof big);
+    assert(filled == 7);
     assert(wal.next_seq == before);
     // pwrite: overwrite keeps the tail, writing past the end zero-fills the hole.
     assert(sf_index_truncate(&index_state, &wal, "/grow", 3, NULL));
@@ -1088,6 +1210,7 @@ int main(int argc, char **argv)
            value_len == sizeof big && value[59999] == 'v');
     assert(sf_wal_close(&wal));
     assert(unlink(tmp) == 0);
+    sf_index_init(&index_state);
     test_fs_ops(tmp);
     puts("index tests passed");
     return 0;

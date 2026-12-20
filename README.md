@@ -320,7 +320,7 @@ sh mesh.sh 30 42                                           # 3-node test (needs 
 | Aspect | Guarantee |
 |---|---|
 | Integrity | Every WAL record has a CRC32. A torn tail (interrupted append, or zero-fill after a crash) is cut off on open. A corrupt record with a valid record after it makes open fail without cutting anything, so those records survive. A complete record whose length field is damaged is recognized by its CRC and also makes open fail. Other damage to the *last* record looks the same as a torn append and is cut |
-| Atomicity | Capacity preflight before append, so the WAL and the index never diverge. Replay succeeds for a WAL written by a build with the same or larger limits (`SF_INDEX_*`, `SF_WAL_VALUE_MAX`); a smaller build refuses to load it |
+| Atomicity | Capacity preflight before append, so the WAL and the index never diverge. Replay succeeds for a WAL written by a build with the same or larger limits (`--index-mem`, `SF_WAL_VALUE_MAX`); a build with a smaller cap refuses to load it |
 | Durability | 9P/FUSE writes reach media before success is returned, so they survive power loss: `fsync`, or `F_FULLFSYNC` on macOS (where `fsync` only reaches the disk cache; on a filesystem that refuses `F_FULLFSYNC` it falls back to `fsync`). A failed flush returns an error, but the record is already in the log and can still appear after a restart. The WAL and the epoch file are flushed before anything goes to a peer, so a crash never takes back a write or nonce another node has seen |
 | Single writer | Inter-process `fcntl` lock + in-process dev/inode registry. A second writer fails instead of overwriting |
 | Sync consistency | Nodes that have received each other's logs hold the same contents per key and equal version vectors (strong eventual consistency), tested against a random oracle (`test_converge`) |
@@ -333,7 +333,7 @@ sh mesh.sh 30 42                                           # 3-node test (needs 
 
 | Area | Limit | Reason / workaround |
 |---|---|---|
-| Capacity | Fixed at compile time (defaults below). Writes over the limit are rejected before reaching the WAL | Heap-free arena. Raise it through `CPPFLAGS`, see [Capacity](#capacity) |
+| Capacity | The index keeps WAL record offsets on the heap, capped by `--index-mem` (default 25% of physical RAM, at least 64 MiB, at most 1 GiB on 32-bit). Past the cap writes are rejected before reaching the WAL, and a log needing more than the cap fails to open | Heap growth by doubling, bounded by the cap, see [Capacity](#capacity). File size is still limited by `SF_WAL_VALUE_MAX` |
 | Large files in sync | A record is sent whole. If one fragment is lost, the whole record is resent | With a large `SF_WAL_VALUE_MAX` on a lossy network, sync slows down (data stays correct) |
 | N-node sync | Max. 8 direct peers and 32 origins (writer nodes) over the WAL's lifetime. Records from a 33rd origin are rejected before reaching the WAL (the WAL still replays); retired origins keep their slot | Fixed arena limit; raise `SF_SYNC_PEERS_MAX`/`SF_INDEX_ORIGINS_MAX` through `CPPFLAGS` |
 | Sync throughput | Live records: about 400 KB/s per link (one 1020-byte payload per 2.5 ms slot). A peer more than 1000 records behind gets the backlog over one TCP stream (86 MB/s on localhost). "Behind" is the sender's position on that link, which starts over at every restart, so a restarted node with more than 1000 records streams its log to each peer once and the peers drop the duplicates; one catch-up stream in each direction per daemon, other peers wait their turn | `wirebus` is paced for latency. Without `--sync-key`, or with the TCP port blocked, catch-up stays on `wirebus`: same result, slower |
@@ -351,14 +351,12 @@ sh mesh.sh 30 42                                           # 3-node test (needs 
 
 ### Capacity
 
-| Macro | Default | Meaning |
-|---|---|---|
-| `SF_INDEX_MAX_ENTRIES` | 4096 | Number of paths/tags/edges, deleted ones included until tombstone GC frees their slots. A rename needs one free slot plus one per moved tag or edge |
-| `SF_INDEX_KEY_BYTES` | 256 KiB | Total bytes of path/tag/edge names |
-| `SF_INDEX_VALUE_BYTES` | 4 MiB | Total live file contents (compacted automatically) |
-| `SF_WAL_VALUE_MAX` | 64 KiB | Maximum size of one file (4 KiB to 16 MiB). Must be the same on all syncing nodes: a node with a smaller limit rejects larger records (fail-closed) |
+The index holds one slot per path/tag/edge (deleted ones stay until tombstone GC frees them), its hash table, and the path/tag/edge names on the heap. Slots store the WAL record offset, length and cached file size; file contents are not kept in RAM. Arrays grow by doubling up to the cap:
 
-Example: files up to 1 MiB with a 64 MiB index.
+| Setting | Default | Meaning |
+|---|---|---|
+| `--index-mem BYTES` | 25% of physical RAM, at least 64 MiB, at most 1 GiB on 32-bit | Cap on all index heap memory. Past it writes fail as index full before the WAL append; a log needing more than the cap fails to open |
+| `SF_WAL_VALUE_MAX` | 64 KiB | Maximum size of one record value: file size for now (4 KiB to 16 MiB). Must be the same on all syncing nodes: a node with a smaller limit rejects larger records (fail-closed) |
 
 ```sh
 make -C semfs clean

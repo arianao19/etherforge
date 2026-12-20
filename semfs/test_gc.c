@@ -1,4 +1,4 @@
-// Tombstone GC under a tiny index (built with -DSF_INDEX_MAX_ENTRIES=8):
+// Tombstone GC under a tiny index (8 slots):
 // tombstones are kept until a horizon covers them, the horizon is logged in
 // the WAL before compaction uses it, replay repeats the same drops, and an
 // unknown writer stamped under a dropped tombstone is refused.
@@ -17,9 +17,16 @@
 #include <unistd.h>
 #endif
 
-_Static_assert(SF_INDEX_MAX_ENTRIES == 8, "build with -DSF_INDEX_MAX_ENTRIES=8");
-
 static SfIndex index_state;
+
+enum { GC_SLOTS = 8, GC_KEYS = 256 };
+#define GC_CAP ((uint64_t)GC_SLOTS * sizeof(SfIndexSlot) + \
+                (uint64_t)(2 * GC_SLOTS) * sizeof(uint32_t) + GC_KEYS)
+
+static void init_small(void)
+{
+    sf_index_init_mem(&index_state, GC_CAP);
+}
 
 static bool put(SfWal *wal, const char *path)
 {
@@ -47,6 +54,7 @@ static void open_replicated(SfWal *wal, char *path)
     int fd = mkstemp(path);
     assert(fd >= 0 && close(fd) == 0 && unlink(path) == 0);
     assert(sf_wal_open(wal, path, true, true));
+    init_small();
     SfStamp ident = {55, 0, 0};
     assert(sf_wal_append_stamped(wal, &ident, SF_WAL_IDENT, NULL, 0, NULL, 0,
                                  NULL));
@@ -99,7 +107,7 @@ static void test_remote_delete_full(void)
     SfWal wal;
     open_replicated(&wal, path);
     char name[16];
-    for (unsigned i = 0; i < SF_INDEX_MAX_ENTRIES; i++) {
+    for (unsigned i = 0; i < GC_SLOTS; i++) {
         snprintf(name, sizeof name, "/f%u", i);
         assert(put(&wal, name));
     }
@@ -199,6 +207,7 @@ int main(void)
     SfStamp ident = {77, 0, 0};
     assert(sf_wal_append_stamped(&wal, &ident, SF_WAL_IDENT, NULL, 0, NULL, 0,
                                  NULL));
+    init_small();
     assert(sf_index_load(&index_state, &wal));
     index_state.gc_candidate = 0; // replicated mode: nothing provably stable
 
@@ -275,7 +284,7 @@ int main(void)
     assert(sf_wal_close(&other) && unlink(other_path) == 0);
 
     // Standalone (no peers): every tombstone is collectable at once.
-    sf_index_init(&index_state);
+    init_small();
     assert(sf_index_load(&index_state, &wal));
     assert(index_state.gc_candidate == UINT64_MAX);
     for (unsigned i = 0; i < 5; i++) {
@@ -287,7 +296,7 @@ int main(void)
     // The logged horizon never exceeds what exists: a later replicated run
     // must keep tombstones for writes it has not seen yet.
     assert(index_state.gc_horizon <= index_state.lamport);
-    sf_index_init(&index_state);
+    init_small();
     assert(sf_index_load(&index_state, &wal) &&
            index_state.gc_horizon <= index_state.lamport);
 
@@ -316,7 +325,7 @@ int main(void)
     }
     assert(index_state.origin_count == SF_INDEX_ORIGINS_MAX);
     assert(sf_wal_close(&other) && unlink(other_path) == 0);
-    sf_index_init(&index_state);
+    init_small();
     assert(sf_index_load(&index_state, &wal));
     assert(sf_wal_close(&wal) && unlink(path) == 0);
     test_rename_full();

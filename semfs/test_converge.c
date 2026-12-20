@@ -299,11 +299,10 @@ int main(int argc, char **argv)
     unsigned steps = argc > 2 ? (unsigned)strtoul(argv[2], NULL, 10) : 300;
     for (unsigned seed = 1; seed <= seeds; seed++)
         run_seed(seed, steps);
-    printf("converge tests passed: %u seeds x %u steps, %u nodes, entries %u; "
+    printf("converge tests passed: %u seeds x %u steps, %u nodes; "
            "writes %u deletes %u merged %u (noop %u) restarts %u gc %u "
            "compactions %u\n",
-           seeds, steps, NODES, (unsigned)SF_INDEX_MAX_ENTRIES, stats_writes,
-           stats_deletes, stats_merged, stats_noops, stats_restarts, stats_gc,
-           stats_compactions);
+           seeds, steps, NODES, stats_writes, stats_deletes, stats_merged,
+           stats_noops, stats_restarts, stats_gc, stats_compactions);
     return 0;
 }

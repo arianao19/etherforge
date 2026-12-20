@@ -53,9 +53,9 @@ test_converge: test_converge.c index.c wal.c index.h wal.h $(WB_DIR)/os_win.c $(
 test_fuzz: test_fuzz.c auth.c sync.c p9.c index.c wal.c auth.h sync.h p9.h index.h wal.h $(WB_DIR)/transport.c $(WB_DIR)/transport.h $(WB_DIR)/frame.h $(WB_DIR)/os_win.c $(WB_DIR)/os.h
 	$(CC) $(CFLAGS) -o $@ test_fuzz.c auth.c sync.c p9.c index.c wal.c $(WB_DIR)/transport.c $(WB_DIR)/os_win.c $(LDLIBS)
 
-# Tiny index so tombstone GC and capacity limits are actually exercised.
+# Tiny index cap so tombstone GC and capacity limits are actually exercised.
 test_gc: test_gc.c index.c wal.c index.h wal.h $(WB_DIR)/os_win.c $(WB_DIR)/os.h
-	$(CC) $(CFLAGS) -DSF_INDEX_MAX_ENTRIES=8 -o $@ test_gc.c index.c wal.c $(WB_DIR)/os_win.c $(LDLIBS)
+	$(CC) $(CFLAGS) -o $@ test_gc.c index.c wal.c $(WB_DIR)/os_win.c $(LDLIBS)
 
 bench: bench.c auth.c auth.h index.c wal.c index.h wal.h $(WB_DIR)/monotime.h $(WB_DIR)/os_win.c $(WB_DIR)/os.h
 	$(CC) $(CFLAGS) -o $@ bench.c auth.c index.c wal.c $(WB_DIR)/os_win.c $(LDLIBS)

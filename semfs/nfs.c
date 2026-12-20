@@ -295,12 +295,8 @@ static bool attr_get(const SfNfs *nfs, const char *path, Attr *attr)
         return false;
     attr->is_dir = is_dir;
     attr->size = 0;
-    if (!is_dir) {
-        const uint8_t *value = NULL;
-        size_t value_len = 0;
-        if (sf_index_lookup(nfs->index, path, &value, &value_len))
-            attr->size = value_len;
-    }
+    if (!is_dir)
+        (void)sf_index_size(nfs->index, path, &attr->size);
     attr->stamp = sf_index_stamp(nfs->index, path);
     attr->fileid = fnv64(path, strlen(path));
     return true;
@@ -592,31 +588,41 @@ static int nfs_read(Call *c)
         return GARBAGE_ARGS;
     if (!status && obj.is_dir)
         status = NFS3ERR_ISDIR;
+    static uint8_t io_buf[SF_NFS_IO_MAX]; // single-threaded server
+    uint64_t size = 0;
+    size_t len = 0, got = 0;
+    if (!status) {
+        if (!sf_index_size(c->nfs->index, obj.path, &size))
+            size = 0;
+        if (offset < size) {
+            uint64_t available = size - offset;
+            len = available < count ? (size_t)available : count;
+        }
+        if (len > SF_NFS_IO_MAX)
+            len = SF_NFS_IO_MAX;
+        // status, post_op_attr, count, eof, data length and padding fit.
+        size_t room = c->o->cap - c->o->pos;
+        room = room > 112 ? (room - 112) & ~(size_t)3 : 0;
+        if (len > room)
+            len = room;
+        if (len) {
+            int r = sf_index_read(c->nfs->index, obj.path, offset, io_buf, len,
+                                  &got);
+            if (r == SF_INDEX_READ_IO)
+                status = NFS3ERR_IO;
+            else if (r == SF_INDEX_READ_MISSING)
+                status = NFS3ERR_STALE;
+            len = got;
+        }
+    }
     put32(c->o, status);
     put_post_attr(c->o, c->nfs, status == NFS3ERR_ISDIR || !status ? obj.path
                                                                    : NULL);
     if (status)
         return ACCEPT_SUCCESS;
-    const uint8_t *value = NULL;
-    size_t size = 0;
-    if (!sf_index_lookup(c->nfs->index, obj.path, &value, &size))
-        size = 0;
-    size_t len = 0;
-    if (offset < size) {
-        len = size - (size_t)offset;
-        if (len > count)
-            len = count;
-    }
-    if (len > SF_NFS_IO_MAX)
-        len = SF_NFS_IO_MAX;
-    // count, eof, data length and padding must still fit.
-    size_t room = c->o->cap - c->o->pos;
-    room = room > 15 ? (room - 15) & ~(size_t)3 : 0;
-    if (len > room)
-        len = room;
     put32(c->o, (uint32_t)len);
     put32(c->o, offset + len >= size);
-    put_opaque(c->o, len ? value + (size_t)offset : NULL, len);
+    put_opaque(c->o, len ? io_buf : NULL, len);
     return ACCEPT_SUCCESS;
 }
 
@@ -865,31 +871,44 @@ static int nfs_rename(Call *c)
 // sorted by it, so a cookie names a place that does not move when other
 // entries come and go: no entry is skipped or repeated across calls unless
 // it was itself added or removed. "." and ".." take cookies 1 and 2.
-typedef struct {
-    uint64_t cookie;
-    const uint8_t *name;
-    size_t name_len;
-} DirSlot;
-
-static SfIndexEntry dir_entries[SF_INDEX_MAX_ENTRIES]; // single-threaded
-static DirSlot dir_slots[SF_INDEX_MAX_ENTRIES + 2];
-
 static uint64_t name_cookie(const uint8_t *name, size_t len)
 {
     uint64_t cookie = fnv64(name, len) >> 1;
     return cookie < 3 ? cookie + 3 : cookie;
 }
 
-static int by_cookie(const void *a, const void *b)
+static int by_cookie_entry(const void *a, const void *b)
 {
-    const DirSlot *x = a, *y = b;
-    if (x->cookie != y->cookie)
-        return x->cookie < y->cookie ? -1 : 1;
+    const SfIndexEntry *x = a, *y = b;
+    uint64_t cx = name_cookie(x->name, x->name_len);
+    uint64_t cy = name_cookie(y->name, y->name_len);
+    if (cx != cy)
+        return cx < cy ? -1 : 1;
     size_t common = x->name_len < y->name_len ? x->name_len : y->name_len;
     int order = memcmp(x->name, y->name, common);
     if (order)
         return order;
     return (x->name_len > y->name_len) - (x->name_len < y->name_len);
+}
+
+static void dir_slot_at(const SfIndexEntry *entries, size_t k,
+                        uint64_t *cookie, const uint8_t **name,
+                        size_t *name_len)
+{
+    if (k == 0) {
+        *cookie = 1;
+        *name = (const uint8_t *)".";
+        *name_len = 1;
+    } else if (k == 1) {
+        *cookie = 2;
+        *name = (const uint8_t *)"..";
+        *name_len = 2;
+    } else {
+        const SfIndexEntry *entry = &entries[k - 2];
+        *cookie = name_cookie(entry->name, entry->name_len);
+        *name = entry->name;
+        *name_len = entry->name_len;
+    }
 }
 
 static int read_dir(Call *c, bool plus)
@@ -909,41 +928,50 @@ static int read_dir(Call *c, bool plus)
     size_t entry_count = 0;
     if (!status && !dir.is_dir)
         status = NFS3ERR_NOTDIR;
-    if (!status && !sf_index_list(c->nfs->index, dir.path, dir_entries,
-                                  SF_INDEX_MAX_ENTRIES, &entry_count))
+    if (!status &&
+        !sf_index_list_scratch(c->nfs->index, dir.path, &entry_count))
         status = NFS3ERR_IO;
     put32(o, status);
     put_post_attr(o, c->nfs, status == NFS3ERR_NOTDIR || !status ? dir.path
                                                                  : NULL);
     if (status)
         return ACCEPT_SUCCESS;
-    size_t total = 0;
-    dir_slots[total++] = (DirSlot){1, (const uint8_t *)".", 1};
-    dir_slots[total++] = (DirSlot){2, (const uint8_t *)"..", 2};
-    for (size_t i = 0; i < entry_count; i++)
-        dir_slots[total++] = (DirSlot){
-            name_cookie(dir_entries[i].name, dir_entries[i].name_len),
-            dir_entries[i].name, dir_entries[i].name_len};
-    qsort(dir_slots + 2, total - 2, sizeof dir_slots[0], by_cookie);
+    SfIndexEntry *entries = c->nfs->index->list;
+    qsort(entries, entry_count, sizeof *entries, by_cookie_entry);
+    size_t total = entry_count + 2;
     size_t k = 0;
-    while (k < total && dir_slots[k].cookie <= cookie)
+    // Find the first cookie after the request's.
+    while (k < total) {
+        uint64_t ck;
+        const uint8_t *nm;
+        size_t nl;
+        dir_slot_at(entries, k, &ck, &nm, &nl);
+        (void)nm;
+        (void)nl;
+        if (ck > cookie)
+            break;
         k++;
+    }
     put64(o, 0); // cookieverf
     // count bounds the READDIR3resok/READDIRPLUS3resok (RFC 1813).
     size_t limit = start + 4 + (size_t)count;
     if (limit > o->cap || limit < start)
         limit = o->cap;
     size_t first = k, group_pos = o->pos, group_k = k;
+    uint64_t prev_cookie = 0;
     while (k < total && o->ok) {
-        const DirSlot *slot = &dir_slots[k];
+        uint64_t slot_cookie;
+        const uint8_t *slot_name;
+        size_t slot_name_len;
+        dir_slot_at(entries, k, &slot_cookie, &slot_name, &slot_name_len);
         Obj child;
         if (k == 0)
             child = dir;
         else if (k == 1)
             parent_path(&dir, &child);
-        else if (!join_path(&dir, slot->name, slot->name_len, &child))
+        else if (!join_path(&dir, slot_name, slot_name_len, &child))
             return SYSTEM_ERR; // index paths are shorter than this limit
-        if (k == first || slot->cookie != dir_slots[k - 1].cookie) {
+        if (k == first || slot_cookie != prev_cookie) {
             group_pos = o->pos;
             group_k = k;
         }
@@ -953,8 +981,8 @@ static int read_dir(Call *c, bool plus)
             trial.ok = false;
         put32(&trial, 1);
         put64(&trial, fnv64(child.path, child.len));
-        put_opaque(&trial, slot->name, slot->name_len);
-        put64(&trial, slot->cookie);
+        put_opaque(&trial, slot_name, slot_name_len);
+        put64(&trial, slot_cookie);
         if (plus) {
             put_post_attr(&trial, c->nfs, child.path);
             put32(&trial, 1);
@@ -972,6 +1000,7 @@ static int read_dir(Call *c, bool plus)
             break;
         }
         o->pos = trial.pos;
+        prev_cookie = slot_cookie;
         k++;
     }
     if (k == first && k < total) {
@@ -1007,12 +1036,18 @@ static int nfs_fsstat(Call *c)
     if (status)
         return ACCEPT_SUCCESS;
     const SfIndex *index = c->nfs->index;
-    uint64_t free_bytes = SF_INDEX_VALUE_BYTES - index->value_bytes;
-    uint64_t free_files = SF_INDEX_MAX_ENTRIES - index->entry_count;
-    put64(c->o, SF_INDEX_VALUE_BYTES);
+    uint64_t total_bytes = index->mem_cap;
+    uint64_t free_bytes = total_bytes > index->mem_used
+                              ? total_bytes - index->mem_used
+                              : 0;
+    uint64_t total_files = index->slot_cap ? index->slot_cap : 1;
+    uint64_t free_files = total_files > index->entry_count
+                              ? total_files - index->entry_count
+                              : 0;
+    put64(c->o, total_bytes);
     put64(c->o, free_bytes);
     put64(c->o, free_bytes);
-    put64(c->o, SF_INDEX_MAX_ENTRIES);
+    put64(c->o, total_files);
     put64(c->o, free_files);
     put64(c->o, free_files);
     put32(c->o, 0); // invarsec

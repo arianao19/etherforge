@@ -375,8 +375,9 @@ static bool scan_fd(int fd, SfWalApply apply, void *ctx, uint64_t *records_out,
         }
         SfStamp stamp;
         sf_wal_record_stamp(record, &stamp);
-        if (apply && !apply(ctx, head.op, seq, &stamp, key, head.key_len,
-                            value, head.value_len))
+        if (apply &&
+            !apply(ctx, head.op, seq, record[4], &stamp, key, head.key_len,
+                   value, head.value_len, offset, (uint32_t)total))
             return false;
         records++;
         last_seq = seq;

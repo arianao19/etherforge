@@ -3,49 +3,46 @@
 
 #include "wal.h"
 
-// Fixed arenas; override at build time, e.g. make CPPFLAGS=-DSF_INDEX_VALUE_BYTES=67108864.
-#ifndef SF_INDEX_MAX_ENTRIES
-#define SF_INDEX_MAX_ENTRIES 4096
-#endif
-#ifndef SF_INDEX_KEY_BYTES
-#define SF_INDEX_KEY_BYTES 262144
-#endif
-#ifndef SF_INDEX_VALUE_BYTES
-#define SF_INDEX_VALUE_BYTES 4194304
-#endif
 // Distinct writers (nodes) whose version-vector entries an index tracks.
 #ifndef SF_INDEX_ORIGINS_MAX
 #define SF_INDEX_ORIGINS_MAX 32
 #endif
-
-// Open-addressing hash over slots, load factor <= 1/2.
-#define SF_INDEX_HASH_SLOTS (2 * SF_INDEX_MAX_ENTRIES)
-_Static_assert(SF_INDEX_VALUE_BYTES >= SF_WAL_VALUE_MAX &&
-                   SF_INDEX_KEY_BYTES >= SF_WAL_KEY_MAX &&
-                   SF_INDEX_VALUE_BYTES <= UINT32_MAX / 2,
-               "index arenas must hold one maximal record");
 
 enum {
     SF_INDEX_FILE = 0,
     SF_INDEX_DIR = 1
 };
 
+typedef struct {
+    const uint8_t *name;
+    size_t name_len;
+    unsigned type;
+} SfIndexEntry;
+
 // A dead slot is a tombstone: its stamp still decides last-writer-wins.
+// Values live only in the WAL: the slot keeps the record offset and length.
 typedef struct {
     uint32_t key_off, key_len;
-    uint32_t val_off, val_len;
+    uint64_t rec_off;
+    uint32_t rec_len, val_len;
     uint32_t origin;  // stamp of the record that last set this key
     uint64_t lamport;
     bool live;
 } SfIndexSlot;
 
-typedef struct {
-    SfIndexSlot slots[SF_INDEX_MAX_ENTRIES];
-    uint32_t hash[SF_INDEX_HASH_SLOTS]; // slot number + 1; 0 = empty
-    uint8_t keys[SF_INDEX_KEY_BYTES];
-    uint8_t values[SF_INDEX_VALUE_BYTES];
-    uint32_t key_used, value_used, entry_count;
-    uint64_t value_bytes; // live value bytes, kept in step: O(1) value check
+struct SfIndex {
+    uint32_t magic;
+    SfIndexSlot *slots;
+    uint32_t *hash; // slot number + 1; 0 = empty
+    uint8_t *keys;
+    uint8_t *read_buf; // one record, for lookups and reads
+    SfIndexEntry *list; // scratch for sf_index_list_scratch
+    SfIndexEntry *list_stage; // staging for sorting and de-duplicating
+    uint32_t slot_cap, hash_cap, key_cap;
+    uint32_t key_used, entry_count, list_cap, stage_cap;
+    uint64_t mem_cap, mem_used;
+    int alloc_fail_at; // test hook: fail the nth allocation, -1 off
+    SfWal *wal;
     uint64_t last_seq;
     // Replication state, rebuilt from the WAL on load.
     uint32_t self;                            // own origin id (IDENT record)
@@ -58,7 +55,8 @@ typedef struct {
     uint64_t gc_candidate; // horizon to log before the next compaction
     uint64_t gc_watermark; // highest stamp of a dropped tombstone
     bool frozen;           // refuse local writes (node not yet synced)
-} SfIndex;
+};
+typedef struct SfIndex SfIndex;
 
 enum SfIndexRemote {
     SF_INDEX_REMOTE_APPLIED,
@@ -67,20 +65,27 @@ enum SfIndexRemote {
 };
 
 typedef struct {
-    const uint8_t *name;
-    size_t name_len;
-    unsigned type;
-} SfIndexEntry;
-
-typedef struct {
     const uint8_t *bytes;
     size_t len;
 } SfIndexRef;
 
+enum SfIndexRead {
+    SF_INDEX_READ_OK = 0,
+    SF_INDEX_READ_MISSING = 1,
+    SF_INDEX_READ_IO = 2
+};
+
 void sf_index_init(SfIndex *index);
-bool sf_index_apply(void *ctx, unsigned op, uint64_t seq,
+// Cap all heap use of index, in bytes; 0 uses the default (25% of RAM,
+// at least 64 MiB, at most 1 GiB on 32-bit).
+void sf_index_init_mem(SfIndex *index, uint64_t cap);
+void sf_index_free(SfIndex *index);
+uint64_t sf_index_default_mem(void);
+void sf_index_set_alloc_fail(SfIndex *index, int fail_at);
+bool sf_index_apply(void *ctx, unsigned op, uint64_t seq, unsigned version,
                     const SfStamp *stamp, const uint8_t *key, size_t key_len,
-                    const uint8_t *value, size_t value_len);
+                    const uint8_t *value, size_t value_len, uint64_t rec_off,
+                    uint32_t rec_len);
 bool sf_index_load(SfIndex *index, SfWal *wal);
 // Rewrites the log at path without the data of writes that no longer show
 // (see sf_wal_compact_to), checks that the copy loads to this same index,
@@ -128,12 +133,20 @@ bool sf_index_rename_ok(SfIndex *index, const char *from, const char *to,
                         bool *busy_dir);
 bool sf_index_lookup(const SfIndex *index, const char *path,
                      const uint8_t **value, size_t *value_len);
+// Reads a slice of a file's current value straight from the WAL, checking
+// the record CRC and key. Returns 0, SF_INDEX_READ_MISSING or IO.
+int sf_index_read(const SfIndex *index, const char *path, uint64_t offset,
+                  void *buf, size_t len, size_t *got);
+// Cached size of a live path, no WAL read.
+bool sf_index_size(const SfIndex *index, const char *path, uint64_t *size);
 bool sf_index_exists(const SfIndex *index, const char *path, bool *is_dir);
 // Highest Lamport stamp on path and everything below it, live or deleted: it
 // moves whenever that entry or its subtree changes (NFS mtime). 0 if none.
 uint64_t sf_index_stamp(const SfIndex *index, const char *path);
 bool sf_index_list(const SfIndex *index, const char *dir,
                    SfIndexEntry *entries, size_t capacity, size_t *count);
+// Listing into a buffer owned by the index, valid until its next call.
+bool sf_index_list_scratch(SfIndex *index, const char *dir, size_t *count);
 bool sf_index_tags(const SfIndex *index, const char *path,
                    SfIndexRef *tags, size_t capacity, size_t *count);
 bool sf_index_edges(const SfIndex *index, const char *from,
