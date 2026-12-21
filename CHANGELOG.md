@@ -25,6 +25,7 @@ All notable changes are listed here. Dates are UTC. Format: [Keep a Changelog](h
 
 ### Changed
 
+- NetBSD is no longer a tested platform: CI dropped its job, and the README lists it as planned. Neither the FUSE nor the NFS mount works there yet.
 - License is now ISC: the copyright notice must stay with copies. 0.1.0 remains under 0BSD.
 - semfs_fuse now needs a running semfsd: it mounts through its socket (`--socket PATH` replaces `--wal PATH`) and no longer opens the WAL. A FUSE mount now syncs, and behaves like the Linux v9fs mount. Renames stay atomic, over an existing name and across directories; a non-empty folder returns `EXDEV` as before. `fallback.[ch]` and `test_mount` are gone.
 - semfsd: `Twstat` rename replaces an existing name of the same type (an empty directory over an empty directory) in one step instead of failing, so a Linux v9fs `rename(2)` over an existing file works. A name starting with `/` is an absolute target, for renames across directories. Rename errors use strings Linux v9fs maps to errnos (`EISDIR`, `ENOTDIR`, `ENOTEMPTY`, `EINVAL`, `EXDEV`).
