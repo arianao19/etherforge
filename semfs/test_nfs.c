@@ -1143,10 +1143,12 @@ static void test_setattr(const Fh *root)
     assert(getattr(&fh, &b) == OK && b.size == 5);
     assert(setattr_size(&fh, 1, true, a.ctime) == OK);
     expect_content(&fh, "1");
-    // Two commits in the same second change ctime, never the writer mtime.
+    // Two commits in the same second change ctime and the file mtime
+    // nanoseconds (from the change stamp), so NFS client caches notice.
     assert(getattr(&fh, &a) == OK);
     assert(write_at(&fh, 0, "2", 1, 2).status == OK);
     assert(getattr(&fh, &b) == OK && b.ctime != a.ctime);
+    assert(b.mtime != a.mtime && (b.mtime & 0xffffffffu) != 0);
     assert(setattr_size(&fh, 0, true, a.ctime) == NOT_SYNC);
     expect_content(&fh, "2");
     assert(setattr_size(&fh, SF_FILE_MAX + 1, false, 0) == FBIG);
@@ -1717,7 +1719,7 @@ static void test_big_stamp(const Fh *root)
     Fh fh;
     Fattr a;
     assert(lookup(root, "stamped", 7, &fh) == OK && getattr(&fh, &a) == OK);
-    assert(a.mtime == UINT64_C(7) << 32);
+    assert(a.mtime == (UINT64_C(7) << 32 | 7));
     assert(setattr_size(&fh, 0, true, a.ctime) == OK);
 }
 

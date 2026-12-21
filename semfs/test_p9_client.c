@@ -698,9 +698,11 @@ static void test_malformed(void)
         stop(pid);
     }
 
-    // A server that stops answering costs one timeout, not a hang.
-    pid_t pid = start(at(SF_P9_TWRITE, 0, M_HANG), 300, NULL);
+    // A server that stops answering costs one timeout, not a hang. The setup
+    // create commits, which can take longer than 300 ms on a slow disk.
+    pid_t pid = start(at(SF_P9_TWRITE, 0, M_HANG), 5000, NULL);
     assert(sf_p9c_create(&client, "/f", false) == 0);
+    client.timeout_ms = 300;
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
     assert(sf_p9c_write(&client, "/f", 0, "x", 1) == -EIO);
@@ -714,8 +716,9 @@ static void test_malformed(void)
     // Nor does one that answers a byte at a time: the timeout covers the
     // whole call. The call starts in the first 100 ms of a second of the
     // monotonic clock, so a deadline kept in whole seconds would run ~1 s.
-    pid = start(at(SF_P9_TWRITE, 0, M_TRICKLE), 300, NULL);
+    pid = start(at(SF_P9_TWRITE, 0, M_TRICKLE), 5000, NULL);
     assert(sf_p9c_create(&client, "/f", false) == 0);
+    client.timeout_ms = 300;
     for (;;) {
         clock_gettime(CLOCK_MONOTONIC, &t0);
         if (t0.tv_nsec < 100000000L)

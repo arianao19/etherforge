@@ -3,8 +3,11 @@
 # semfs_fuse mount of semfsd's socket while semfsd is SIGKILLed at random
 # moments. After each restart the tree must match a reference built on a
 # local disk from the operations that returned success. Only the operation in
-# flight at the kill may be missing, done, or cut short (a prefix of its new
-# content). A rename is atomic: either the old or the new names, never both.
+# flight at the kill may be missing or done. A write committed at close/fsync
+# is the old or the new whole version, never a prefix; a new file may be left
+# empty because its create is a committed namespace record. A rename is
+# atomic: either the old or the new names, never both. The NFS client can
+# commit part of a write, so that mount still allows a prefix.
 # v9fs needs sudo for mount(8); the FUSE mount stays up across restarts and
 # reconnects. winfsp is semfs_fuse on native Windows (MSYS2 shell, WinFsp).
 # Not part of `make test`.
@@ -174,8 +177,14 @@ writer() {
         if (op "$w" "$mnt") >/dev/null 2>&1; then
             t=$(target "$w")
             # A read after the acknowledged close can hang on a dead NFS
-            # mount; bound it so the writer still exits after a kill.
-            ( if test -f "$mnt/$t"; then sha256_file "$mnt/$t"; else echo absent; fi ) > "$tmp/hsh.$$" 2>/dev/null &
+            # mount; bound it so the writer still exits after a kill. A dead
+            # mount has no answer to give, so it is not an absent file.
+            ( e=0; exists "$mnt/$t" || e=$?
+              case $e in
+              0) sha256_file "$mnt/$t" ;;
+              1) echo absent ;;
+              *) echo deadmount ;;
+              esac ) > "$tmp/hsh.$$" 2>/dev/null &
             hp=$!
             n=0
             while kill -0 "$hp" 2>/dev/null && test "$n" -lt 100; do
@@ -191,6 +200,13 @@ writer() {
             fi
             h=$(cat "$tmp/hsh.$$" 2>/dev/null || echo unreadable)
             rm -f "$tmp/hsh.$$"
+            # A shell ignores a close(2) error on a redirected command, so a
+            # close cut by the kill can look like success; the dead mount
+            # tells us the operation was still in flight.
+            if test -z "$h" || test "$h" = deadmount; then
+                echo "F $w" >> "$tmp/ops"
+                return 0
+            fi
             echo "H $w $t $h" >> "$tmp/hashes"
             echo "A $w" >> "$tmp/ops"
         else
@@ -210,7 +226,7 @@ fail() {
 
 start
 for k in 0 1 2 3 4 5 6; do mkdir "$mnt/d$k" "$ref/d$k"; done
-next=1 cycle=0 acked=0 pre=0 post=0 partial=0 compacted=0 cut=0
+next=1 cycle=0 acked=0 pre=0 post=0 created=0 partial=0 compacted=0 cut=0
 for delay in $(awk -v s="$seed" -v n="$cycles" \
         'BEGIN { srand(s); for (c = 0; c < n; c++) printf "%.2f\n", 0.2 + rand() * 2.8 }'); do
     cycle=$((cycle + 1))
@@ -292,18 +308,28 @@ for delay in $(awk -v s="$seed" -v n="$cycles" \
         case $(($last % 10)) in
         8) fail "rename left a state that is neither old nor new" ;;
         esac
-        test -f "$mnt/$t" || fail "target missing"
-        c=$(cmp "$mnt/$t" "$tmp/post/$t" 2>&1 || true)
-        case $c in
-        *"EOF on "*"$mnt/$t"*) ;; # newer cmp quotes the name
-        *) fail "target is not a prefix of its new content: $c" ;;
+        case $method in
+        v9fs | fuse | winfsp)
+            test ! -e "$ref/$t" && test -f "$mnt/$t" &&
+                test ! -s "$mnt/$t" ||
+                fail "target is neither old nor new whole version"
+            created=$((created + 1))
+            ;;
+        *)
+            test -f "$mnt/$t" || fail "target missing"
+            c=$(cmp "$mnt/$t" "$tmp/post/$t" 2>&1 || true)
+            case $c in
+            *"EOF on "*"$mnt/$t"*) ;; # newer cmp quotes the name
+            *) fail "target is not a prefix of its new content: $c" ;;
+            esac
+            partial=$((partial + 1))
+            ;;
         esac
-        partial=$((partial + 1))
     fi
     rm -rf "$ref"
     cp -R "$mnt" "$ref"
     next=$((last + 1))
 done
 echo "crash test passed ($method): $cycles kills (seed $seed), $acked acknowledged operations;" \
-    "in flight at the kill: $pre not done, $post done, $partial cut short;" \
+    "in flight at the kill: $pre not done, $post done, $created empty create, $partial cut short;" \
     "compactions: $compacted done, $cut killed or refused"

@@ -312,6 +312,15 @@ static void put_time(Xout *o, uint64_t seconds)
     put64(o, nfs_time(seconds));
 }
 
+// Two commits in one second share the writer mtime in whole seconds; FreeBSD's
+// NFS client keeps cached pages when only ctime changes. The change stamp as
+// the nanosecond part makes every file version a new mtime.
+static void put_mtime(Xout *o, const Attr *a)
+{
+    uint32_t nsec = a->is_dir ? 0 : (uint32_t)(a->ctime_sec % 1000000000u);
+    put64(o, nfs_time(a->mtime_sec) | nsec);
+}
+
 static void put_fattr(Xout *o, const SfNfs *nfs, const Attr *a)
 {
     put32(o, a->is_dir ? NF3DIR : NF3REG);
@@ -324,8 +333,8 @@ static void put_fattr(Xout *o, const SfNfs *nfs, const Attr *a)
     put64(o, 0); // rdev
     put64(o, FSID);
     put64(o, a->fileid);
-    put_time(o, a->mtime_sec); // atime
-    put_time(o, a->mtime_sec); // mtime
+    put_mtime(o, a); // atime
+    put_mtime(o, a); // mtime
     put_time(o, a->ctime_sec); // ctime
 }
 
@@ -345,7 +354,7 @@ static void put_wcc(Xout *o, const SfNfs *nfs, const Attr *pre,
     put32(o, pre != NULL);
     if (pre) {
         put64(o, pre->size);
-        put_time(o, pre->mtime_sec);
+        put_mtime(o, pre);
         put_time(o, pre->ctime_sec);
     }
     put_post_attr(o, nfs, path);
