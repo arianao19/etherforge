@@ -496,6 +496,23 @@ static void test_frame_checks(void)
     assert(sf_sync_rx_apply(&missing, &b->wal, &b->index, s[0].bytes,
                             s[0].len, &seq) == SF_SYNC_INCOMPLETE);
     assert(missing.next_frag == 1);
+    // Fragments of a future record are a gap, not reassembly state to keep:
+    // otherwise the next in-order record is refused for good.
+    SfSyncRx future;
+    sf_sync_rx_init(&future);
+    future.agreed = 1;
+    uint64_t future_seq = 0;
+    Fragment ahead = edited(&s[0], 11, 3); // seq 3, two past agreed
+    assert(sf_sync_rx_apply(&future, &b->wal, &b->index, ahead.bytes,
+                            ahead.len, &future_seq) == SF_SYNC_GAP);
+    assert(!future.active);
+    ahead = edited(&s[1], 11, 3);
+    assert(sf_sync_rx_apply(&future, &b->wal, &b->index, ahead.bytes,
+                            ahead.len, &future_seq) == SF_SYNC_INVALID);
+    assert(!future.active);
+    assert(sf_sync_rx_apply(&future, &b->wal, &b->index, s[0].bytes,
+                            s[0].len, &future_seq) == SF_SYNC_INCOMPLETE);
+    assert(future.active && future.seq == 2 && future.next_frag == 1);
     // Three whole records in one payload: frame offsets past the first two.
     Fragment three = {.len = 0};
     for (unsigned i = 1; i <= 3; i++) {

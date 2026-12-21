@@ -36,6 +36,19 @@
 #endif
 
 #include "monotime.h"
+#ifndef _WIN32
+#ifdef __linux__
+#include <sys/prctl.h>
+static void die_with_parent(void)
+{
+    (void)prctl(PR_SET_PDEATHSIG, SIGKILL);
+}
+#else
+static void die_with_parent(void)
+{
+}
+#endif
+#endif
 
 static uint8_t request[SF_P9_MAX_MSG];
 static uint8_t response[SF_P9_MAX_MSG];
@@ -378,6 +391,7 @@ static pid_t spawn_daemon(const char *wal, const char *sock,
     pid_t pid = fork();
     assert(pid >= 0);
     if (!pid) {
+        die_with_parent();
         alarm(300); // survives execv: an aborted test leaves no orphan daemon
         execv("./semfsd", args);
         _exit(127);
@@ -496,6 +510,7 @@ static void run_chrono_trace(const char *chrono_path, const char *wal_path,
     pid_t child = fork();
     assert(child >= 0);
     if (!child) {
+        die_with_parent();
         close(pipe_fd[0]);
         assert(dup2(pipe_fd[1], STDOUT_FILENO) >= 0);
         close(pipe_fd[1]);
@@ -606,6 +621,7 @@ static void test_trace_sync(const char *chrono_path)
     pid_t locked = fork();
     assert(locked >= 0);
     if (!locked) {
+        die_with_parent();
         if (!freopen("/dev/null", "w", stdout) ||
             !freopen("/dev/null", "w", stderr))
             _exit(127);
@@ -822,6 +838,7 @@ static pid_t spawn_peers(const char *wal, const char *sock, uint16_t port,
     pid_t pid = fork();
     assert(pid >= 0);
     if (!pid) {
+        die_with_parent();
         alarm(300); // survives execv: an aborted test leaves no orphan daemon
         execv("./semfsd", args);
         _exit(127);
@@ -1074,6 +1091,7 @@ static int run_status(char **args)
     pid_t pid = fork();
     assert(pid >= 0);
     if (!pid) {
+        die_with_parent();
         if (!freopen("/dev/null", "w", stdout) ||
             !freopen("/dev/null", "w", stderr))
             _exit(127);
@@ -1100,6 +1118,7 @@ static pid_t spawn_args(char **args, const char *log)
     pid_t pid = fork();
     assert(pid >= 0);
     if (!pid) {
+        die_with_parent();
         if (log && !freopen(log, "w", stderr))
             _exit(127);
         alarm(300); // survives execv: an aborted test leaves no orphan daemon
@@ -1828,6 +1847,7 @@ static void test_faults(const char *key_path)
     pid_t proxy = fork();
     assert(proxy >= 0);
     if (!proxy) {
+        die_with_parent();
         close(report[0]);
         proxy_run(face_a, face_b, port_a, port_b, plan, 4, report[1]);
     }
@@ -1957,6 +1977,7 @@ static void test_fragment_faults(const char *key_path)
     pid_t proxy = fork();
     assert(proxy >= 0);
     if (!proxy) {
+        die_with_parent();
         close(report[0]);
         proxy_run(face_a, face_b, port_a, port_b, plan, 4, report[1]);
     }

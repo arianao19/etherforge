@@ -230,6 +230,12 @@ static enum SfSyncResult apply_frame(SfSyncRx *rx, SfWal *wal, SfIndex *index,
     if (!frag_index) {
         if (rx->active && rx->seq != seq)
             return SF_SYNC_FRAG_GAP; // finish the older record first
+        // A split record past the next one is a gap. Never reassemble it: a
+        // partial future record would make every in-order frame look out of
+        // order. A whole future record below goes through apply_record, which
+        // reports the gap and sets its seq.
+        if (frag_count > 1 && seq > rx->agreed + 1)
+            return SF_SYNC_GAP;
         if (total > sizeof rx->record)
             return SF_SYNC_INVALID;
         rx->active = true;
