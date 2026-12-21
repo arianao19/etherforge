@@ -191,6 +191,7 @@ static void track_close(uint32_t handle)
         open_paths[slot][0] = '\0';
     }
 }
+#ifdef __NetBSD__
 static uint32_t find_open(const char *path)
 {
     for (unsigned i = 0; i < 64; i++)
@@ -198,6 +199,7 @@ static uint32_t find_open(const char *path)
             return open_handles[i];
     return 0;
 }
+#endif
 
 static int semfs_open(const char *path, struct fuse_file_info *fi)
 {
@@ -279,6 +281,9 @@ static int semfs_truncate(const char *path, off_t size,
         return sf_p9c_truncate_handle(&client, (uint32_t)fi->fh,
                                       (uint64_t)size);
     const char *p = fuse_path(path);
+#ifdef __NetBSD__
+    // Only NetBSD sends path truncates around writes and before O_TRUNC
+    // opens; elsewhere a path truncate commits at once as before.
     uint32_t open = find_open(p);
     if (open)
         return sf_p9c_truncate_handle(&client, open, (uint64_t)size);
@@ -300,6 +305,7 @@ static int semfs_truncate(const char *path, off_t size,
         memcpy(pending_trunc_path, p, len + 1);
         return 0;
     }
+#endif
     return sf_p9c_truncate(&client, p, (uint64_t)size);
 }
 
