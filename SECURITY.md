@@ -17,7 +17,7 @@ Use GitHub's private vulnerability reporting ("Report a vulnerability" under the
 ## What it does not protect
 
 - Without `--sync-key`, sync is plaintext and unauthenticated. Use it only on a trusted network or inside a tunnel such as WireGuard.
-- Anyone with the key file can write to every node. Guard it like an SSH private key.
+- Anyone with the key file can write to every node, under any node's origin, and can retire any node (`--retire`). All key holders are trusted alike. Guard the key like an SSH private key.
 - Deleting `WAL.epoch`, or restoring an older copy, while the key is in use can repeat nonces. Make a new key if that file is lost.
 - Traffic timing and volume are visible on the network.
 - The cryptography (`semfs/auth.c`) is implemented in this repository, checked against FIPS 180-4, RFC 4231 and RFC 8439 vectors but not audited by a third party. For sensitive data, run sync inside WireGuard as well.
