@@ -211,7 +211,7 @@ Differences from 9P that clients see:
 | `open` | hold one fid: [walk, open] | `EISDIR` for a directory opened for writing (`semfsd` refuses the open, so nothing is truncated); `fi->fh` is that fid |
 | `read` | held fid: [read] per `msize - 11` bytes | a short `Rread` is returned as a short read |
 | `write` | held fid: [write] per `msize - 23` bytes | `pwrite` semantics into the path's session; a short `Rwrite` sends the rest; 0 bytes written is `EIO`; a later fragment failure returns the bytes already staged. `Rwrite` is not durable |
-| `flush` (every `close(2)`), `fsync` | held fid: [wstat sync, all fields "don't touch"] | commits and flushes the path's session; one durable flush per close or fsync instead of one per write |
+| `flush` (every `close(2)`), `fsync` | held fid: [wstat sync, all fields "don't touch"] | commits and flushes the path's session; one durable flush per close or fsync instead of one per write. `flush` sends it only if the handle wrote since its last commit: a shell's `> file` closes a dup of the `O_TRUNC` descriptor before writing, and committing there would publish an empty version. A handle that only truncated commits at `fsync` or `release` |
 | `release` | held fid: [clunk] | commits any session the fid left dirty |
 | `truncate` | [walk, wstat (length), clunk] | `semfsd` does not truncate a directory: `EISDIR` |
 | `create`, `mkdir` | [walk to the parent, create, clunk] | `EEXIST`, `ENOTDIR` for a file parent |

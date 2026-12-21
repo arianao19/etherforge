@@ -124,13 +124,21 @@ static int list_dir(const char *path, void *buf, SemfsFillDir filler)
     return sf_p9c_readdir(&client, fuse_path(path), fill_one, &fill);
 }
 
+// Handles written since their last commit (fid < 64; one thread, -s). A
+// shell's `> file` closes a dup of the O_TRUNC fd before writing, and that
+// close's flush must not commit the empty file as its own version.
+static uint64_t written;
+#define FH_BIT(fh) (UINT64_C(1) << ((fh) & 63u))
+
 static int semfs_open(const char *path, struct fuse_file_info *fi)
 {
     fi->direct_io = 1; // WinFsp ignores fuse_config's
     uint32_t handle = 0;
     int rc = sf_p9c_open_handle(&client, fuse_path(path), fi->flags, &handle);
-    if (!rc)
+    if (!rc) {
         fi->fh = handle;
+        written &= ~FH_BIT(handle);
+    }
     return rc;
 }
 
@@ -158,11 +166,14 @@ static int semfs_write(const char *path, const char *buf, size_t size,
     if ((uint64_t)offset > SF_FILE_MAX ||
         size > SF_FILE_MAX - (uint64_t)offset)
         return -EFBIG;
-    return fi && fi->fh
-               ? sf_p9c_write_handle(&client, (uint32_t)fi->fh,
-                                     (uint64_t)offset, buf, size)
-               : sf_p9c_write(&client, fuse_path(path), (uint64_t)offset,
-                              buf, size);
+    if (!fi || !fi->fh)
+        return sf_p9c_write(&client, fuse_path(path), (uint64_t)offset, buf,
+                            size);
+    int rc = sf_p9c_write_handle(&client, (uint32_t)fi->fh, (uint64_t)offset,
+                                 buf, size);
+    if (rc > 0)
+        written |= FH_BIT(fi->fh);
+    return rc;
 }
 
 static int semfs_truncate(const char *path, off_t size,
@@ -178,12 +189,17 @@ static int semfs_truncate(const char *path, off_t size,
                : sf_p9c_truncate(&client, fuse_path(path), (uint64_t)size);
 }
 
+// A handle that wrote nothing since its last commit keeps a staged truncate
+// for its next write's flush, fsync or release.
 static int semfs_flush(const char *path, struct fuse_file_info *fi)
 {
     (void)path;
-    if (!fi || !fi->fh)
+    if (!fi || !fi->fh || !(written & FH_BIT(fi->fh)))
         return 0;
-    return sf_p9c_sync_handle(&client, (uint32_t)fi->fh);
+    int rc = sf_p9c_sync_handle(&client, (uint32_t)fi->fh);
+    if (!rc)
+        written &= ~FH_BIT(fi->fh);
+    return rc;
 }
 
 static int semfs_fsync(const char *path, int datasync,
@@ -193,7 +209,10 @@ static int semfs_fsync(const char *path, int datasync,
     (void)datasync;
     if (!fi || !fi->fh)
         return 0;
-    return sf_p9c_sync_handle(&client, (uint32_t)fi->fh);
+    int rc = sf_p9c_sync_handle(&client, (uint32_t)fi->fh);
+    if (!rc)
+        written &= ~FH_BIT(fi->fh);
+    return rc;
 }
 
 static int semfs_release(const char *path, struct fuse_file_info *fi)
@@ -202,6 +221,7 @@ static int semfs_release(const char *path, struct fuse_file_info *fi)
     if (!fi || !fi->fh)
         return 0;
     int rc = sf_p9c_clunk_handle(&client, (uint32_t)fi->fh);
+    written &= ~FH_BIT(fi->fh);
     fi->fh = 0;
     return rc;
 }
@@ -261,8 +281,10 @@ static int semfs_create(const char *path, mode_t mode,
     uint32_t handle = 0;
     rc = sf_p9c_open_handle(&client, fuse_path(path),
                             fi->flags ? fi->flags : O_WRONLY, &handle);
-    if (!rc)
+    if (!rc) {
         fi->fh = handle;
+        written &= ~FH_BIT(handle);
+    }
     return rc;
 }
 
