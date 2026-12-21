@@ -101,6 +101,10 @@ semfs_fuse: semfs_fuse.c p9_client.c p9_client.h p9.h
 		$(CC) $(CFLAGS) $$(pkg-config --cflags fuse3) -o $@ semfs_fuse.c p9_client.c $$(pkg-config --libs fuse3); \
 	elif test "$$(uname)" = OpenBSD; then \
 		$(CC) $(CFLAGS) $$(pkg-config --cflags fuse) -o $@ semfs_fuse.c p9_client.c $$(pkg-config --libs fuse); \
+	elif test "$$(uname)" = NetBSD && test -f /usr/pkg/include/fuse/fuse.h && test -f /usr/pkg/lib/libfuse.so; then \
+		$(CC) $(CFLAGS) -DSEMFS_FUSE26 -I/usr/pkg/include -L/usr/pkg/lib \
+			-Wl,-rpath,/usr/pkg/lib -o $@ semfs_fuse.c p9_client.c \
+			-lfuse -pthread; \
 	elif test "$$(uname)" = NetBSD; then \
 		$(CC) $(CFLAGS) -o $@ semfs_fuse.c p9_client.c -lrefuse; \
 	else \

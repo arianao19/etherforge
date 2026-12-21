@@ -115,8 +115,17 @@ test ! -e "$mnt/notes/c.txt"
 mv "$mnt/other/c.txt" "$mnt/notes/c.txt"
 rmdir "$mnt/other"
 # A non-empty folder cannot move in one step (EXDEV): mv copies and deletes.
-mv "$mnt/notes" "$mnt/moved"
+# NetBSD's perfused returns ENOSYS for pathconf ACL queries, so mv's cp -p
+# fallback fails there; copy and delete here (what mv does).
+if test "$(uname)" = NetBSD; then
+    mkdir "$mnt/moved"
+    cp -R "$mnt/notes/." "$mnt/moved/"
+    rm -rf "$mnt/notes"
+else
+    mv "$mnt/notes" "$mnt/moved"
+fi
 test "$(cat "$mnt/moved/c.txt")" = "draft"
+test ! -e "$mnt/notes"
 if rmdir "$mnt/moved" 2>/dev/null; then echo "rmdir of non-empty dir succeeded" >&2; exit 1; fi
 rm "$mnt/moved/c.txt"
 rmdir "$mnt/moved"

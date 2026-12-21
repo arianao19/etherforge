@@ -1,6 +1,11 @@
 #define _XOPEN_SOURCE 700 // S_IFREG/S_IFDIR are XSI; glibc hides them otherwise
 #define _DARWIN_C_SOURCE  // macFUSE headers need non-POSIX Darwin types
+#if defined(SEMFS_FUSE26) && !defined(__OpenBSD__)
+// pkgsrc fuse 2.9: only the FUSE 2.6 API.
+#define FUSE_USE_VERSION 26
+#else
 #define FUSE_USE_VERSION 31
+#endif
 #ifdef _WIN32
 // WinFsp's FUSE3 layer (-I WinFsp/inc/fuse3). Its DLL is not on PATH, so the
 // header's hooks turn each entry point into a pointer that main loads.
@@ -59,9 +64,9 @@ typedef struct stat SemfsAttr;
 typedef fuse_fill_dir_t SemfsFillDir;
 #endif
 
-#ifdef __OpenBSD__
-// Base libfuse has only the FUSE 2.6 API: a four-argument filler, no
-// fuse_file_info or flags on several calls, no fuse_config (wrappers below).
+#if defined(__OpenBSD__) || defined(SEMFS_FUSE26)
+// FUSE 2.6 API (OpenBSD base libfuse, pkgsrc fuse): a four-argument filler,
+// no fuse_file_info or flags on several calls, no fuse_config (wrappers).
 #define FILL(filler, buf, name, st) (filler)(buf, name, st, 0)
 #else
 #define FILL(filler, buf, name, st) (filler)(buf, name, st, 0, 0)
@@ -87,10 +92,42 @@ static void set_attr(SemfsAttr *st, bool is_dir, uint64_t size)
 #endif
 }
 
+// NetBSD truncates before open(O_TRUNC): keep that truncate staged until the
+// open or the next call, so a kill before close leaves the old version.
+static uint32_t pending_trunc;
+static bool pending_getattr_seen;
+static char pending_trunc_path[SF_P9_PATH_MAX];
+static int pending_commit(void)
+{
+    if (!pending_trunc)
+        return 0;
+    uint32_t handle = pending_trunc;
+    pending_trunc = 0;
+    pending_getattr_seen = false;
+    pending_trunc_path[0] = '\0';
+    int rc = sf_p9c_sync_handle(&client, handle);
+    int done = sf_p9c_clunk_handle(&client, handle);
+    if (rc == -EBADF || rc == -ENOTCONN)
+        rc = 0;
+    if (done == -EBADF || done == -ENOTCONN)
+        done = 0;
+    return rc ? rc : done;
+}
 static int semfs_getattr(const char *path, SemfsAttr *st,
                          struct fuse_file_info *fi)
 {
     (void)fi;
+    // FUSE asks for attrs once to answer SETATTR before the matching open
+    // arrives; a later getattr means a standalone truncate, so commit it.
+    if (pending_trunc) {
+        if (pending_getattr_seen) {
+            int pending = pending_commit();
+            if (pending)
+                return pending;
+        } else {
+            pending_getattr_seen = true;
+        }
+    }
     if (!st)
         return -EINVAL;
     bool is_dir = false;
@@ -117,6 +154,9 @@ static int fill_one(void *arg, const char *name, bool is_dir, uint64_t size)
 
 static int list_dir(const char *path, void *buf, SemfsFillDir filler)
 {
+    int pending = pending_commit();
+    if (pending)
+        return pending;
     // Offset 0 to filler: kernel gets the whole listing in one call, no resume.
     if (FILL(filler, buf, ".", NULL) || FILL(filler, buf, "..", NULL))
         return 0;
@@ -129,15 +169,58 @@ static int list_dir(const char *path, void *buf, SemfsFillDir filler)
 // close's flush must not commit the empty file as its own version.
 static uint64_t written;
 #define FH_BIT(fh) (UINT64_C(1) << ((fh) & 63u))
+// Open handle by path: a path truncate from FUSE (size updates and O_TRUNC
+// on NetBSD) goes through that handle's fid and stays staged until it commits.
+static uint32_t open_handles[64];
+static char open_paths[64][SF_P9_PATH_MAX];
+static void track_open(uint32_t handle, const char *path)
+{
+    size_t slot = handle & 63u;
+    size_t len = strlen(path);
+    if (len >= sizeof open_paths[slot])
+        len = sizeof open_paths[slot] - 1;
+    open_handles[slot] = handle;
+    memcpy(open_paths[slot], path, len);
+    open_paths[slot][len] = '\0';
+}
+static void track_close(uint32_t handle)
+{
+    size_t slot = handle & 63u;
+    if (open_handles[slot] == handle) {
+        open_handles[slot] = 0;
+        open_paths[slot][0] = '\0';
+    }
+}
+static uint32_t find_open(const char *path)
+{
+    for (unsigned i = 0; i < 64; i++)
+        if (open_handles[i] && !strcmp(open_paths[i], path))
+            return open_handles[i];
+    return 0;
+}
 
 static int semfs_open(const char *path, struct fuse_file_info *fi)
 {
     fi->direct_io = 1; // WinFsp ignores fuse_config's
+    if (pending_trunc && (fi->flags & O_TRUNC) &&
+        !strcmp(fuse_path(path), pending_trunc_path)) {
+        fi->fh = pending_trunc;
+        pending_trunc = 0;
+        pending_getattr_seen = false;
+        pending_trunc_path[0] = '\0';
+        written &= ~FH_BIT(fi->fh);
+        track_open(fi->fh, fuse_path(path));
+        return 0;
+    }
+    int rc = pending_commit();
+    if (rc)
+        return rc;
     uint32_t handle = 0;
-    int rc = sf_p9c_open_handle(&client, fuse_path(path), fi->flags, &handle);
+    rc = sf_p9c_open_handle(&client, fuse_path(path), fi->flags, &handle);
     if (!rc) {
         fi->fh = handle;
         written &= ~FH_BIT(handle);
+        track_open(handle, fuse_path(path));
     }
     return rc;
 }
@@ -145,6 +228,9 @@ static int semfs_open(const char *path, struct fuse_file_info *fi)
 static int semfs_read(const char *path, char *buf, size_t size, off_t offset,
                       struct fuse_file_info *fi)
 {
+    int pending = pending_commit();
+    if (pending)
+        return pending;
     if (offset < 0)
         return -EINVAL;
     if (size > INT_MAX)
@@ -161,6 +247,9 @@ static int semfs_read(const char *path, char *buf, size_t size, off_t offset,
 static int semfs_write(const char *path, const char *buf, size_t size,
                        off_t offset, struct fuse_file_info *fi)
 {
+    int pending = pending_commit();
+    if (pending)
+        return pending;
     if (offset < 0)
         return -EINVAL;
     if ((uint64_t)offset > SF_FILE_MAX ||
@@ -183,10 +272,35 @@ static int semfs_truncate(const char *path, off_t size,
         return -EINVAL;
     if ((uint64_t)size > SF_FILE_MAX)
         return -EFBIG;
-    return fi && fi->fh
-               ? sf_p9c_truncate_handle(&client, (uint32_t)fi->fh,
-                                        (uint64_t)size)
-               : sf_p9c_truncate(&client, fuse_path(path), (uint64_t)size);
+    int pending = pending_commit();
+    if (pending)
+        return pending;
+    if (fi && fi->fh)
+        return sf_p9c_truncate_handle(&client, (uint32_t)fi->fh,
+                                      (uint64_t)size);
+    const char *p = fuse_path(path);
+    uint32_t open = find_open(p);
+    if (open)
+        return sf_p9c_truncate_handle(&client, open, (uint64_t)size);
+    if (size == 0) {
+        size_t len = strlen(p);
+        if (len >= sizeof pending_trunc_path)
+            return -ENAMETOOLONG;
+        uint32_t handle = 0;
+        int rc = sf_p9c_open_handle(&client, p, O_RDWR, &handle);
+        if (rc)
+            return rc;
+        rc = sf_p9c_truncate_handle(&client, handle, 0);
+        if (rc) {
+            (void)sf_p9c_clunk_handle(&client, handle);
+            return rc;
+        }
+        pending_trunc = handle;
+        pending_getattr_seen = false;
+        memcpy(pending_trunc_path, p, len + 1);
+        return 0;
+    }
+    return sf_p9c_truncate(&client, p, (uint64_t)size);
 }
 
 // A handle that wrote nothing since its last commit keeps a staged truncate
@@ -194,6 +308,9 @@ static int semfs_truncate(const char *path, off_t size,
 static int semfs_flush(const char *path, struct fuse_file_info *fi)
 {
     (void)path;
+    int pending = pending_commit();
+    if (pending)
+        return pending;
     if (!fi || !fi->fh || !(written & FH_BIT(fi->fh)))
         return 0;
     int rc = sf_p9c_sync_handle(&client, (uint32_t)fi->fh);
@@ -207,6 +324,9 @@ static int semfs_fsync(const char *path, int datasync,
 {
     (void)path;
     (void)datasync;
+    int pending = pending_commit();
+    if (pending)
+        return pending;
     if (!fi || !fi->fh)
         return 0;
     int rc = sf_p9c_sync_handle(&client, (uint32_t)fi->fh);
@@ -218,9 +338,14 @@ static int semfs_fsync(const char *path, int datasync,
 static int semfs_release(const char *path, struct fuse_file_info *fi)
 {
     (void)path;
+    int pending = pending_commit();
+    if (pending)
+        return pending;
     if (!fi || !fi->fh)
         return 0;
-    int rc = sf_p9c_clunk_handle(&client, (uint32_t)fi->fh);
+    uint32_t handle = (uint32_t)fi->fh;
+    int rc = sf_p9c_clunk_handle(&client, handle);
+    track_close(handle);
     written &= ~FH_BIT(fi->fh);
     fi->fh = 0;
     return rc;
@@ -228,6 +353,9 @@ static int semfs_release(const char *path, struct fuse_file_info *fi)
 
 static int exists(const char *path)
 {
+    int pending = pending_commit();
+    if (pending)
+        return pending;
     bool is_dir = false;
     uint64_t size = 0;
     return sf_p9c_getattr(&client, fuse_path(path), &is_dir, &size);
@@ -275,7 +403,10 @@ static int semfs_create(const char *path, mode_t mode,
 {
     (void)mode;
     fi->direct_io = 1;
-    int rc = sf_p9c_create(&client, fuse_path(path), false);
+    int rc = pending_commit();
+    if (rc)
+        return rc;
+    rc = sf_p9c_create(&client, fuse_path(path), false);
     if (rc)
         return rc;
     uint32_t handle = 0;
@@ -284,6 +415,7 @@ static int semfs_create(const char *path, mode_t mode,
     if (!rc) {
         fi->fh = handle;
         written &= ~FH_BIT(handle);
+        track_open(handle, fuse_path(path));
     }
     return rc;
 }
@@ -291,17 +423,20 @@ static int semfs_create(const char *path, mode_t mode,
 static int semfs_mkdir(const char *path, mode_t mode)
 {
     (void)mode;
-    return sf_p9c_create(&client, fuse_path(path), true);
+    int rc = pending_commit();
+    return rc ? rc : sf_p9c_create(&client, fuse_path(path), true);
 }
 
 static int semfs_unlink(const char *path)
 {
-    return sf_p9c_unlink(&client, fuse_path(path));
+    int rc = pending_commit();
+    return rc ? rc : sf_p9c_unlink(&client, fuse_path(path));
 }
 
 static int semfs_rmdir(const char *path)
 {
-    return sf_p9c_rmdir(&client, fuse_path(path));
+    int rc = pending_commit();
+    return rc ? rc : sf_p9c_rmdir(&client, fuse_path(path));
 }
 
 #ifdef __APPLE__
@@ -314,11 +449,12 @@ static int semfs_rename(const char *from, const char *to, unsigned int flags)
 {
     if (flags & ~SEMFS_NOREPLACE)
         return -EINVAL;
-    return sf_p9c_rename(&client, fuse_path(from), fuse_path(to),
-                         flags != 0);
+    int rc = pending_commit();
+    return rc ? rc : sf_p9c_rename(&client, fuse_path(from), fuse_path(to),
+                                   flags != 0);
 }
 
-#ifdef __OpenBSD__
+#if defined(__OpenBSD__) || defined(SEMFS_FUSE26)
 static int getattr26(const char *path, struct stat *st)
 {
     return semfs_getattr(path, st, NULL);
@@ -356,6 +492,9 @@ static int chown26(const char *path, uid_t uid, gid_t gid)
 static int mknod26(const char *path, mode_t mode, dev_t dev)
 {
     (void)dev;
+    int rc = pending_commit();
+    if (rc)
+        return rc;
     return S_ISREG(mode) ? sf_p9c_create(&client, fuse_path(path), false)
                          : -EPERM;
 }
@@ -536,6 +675,20 @@ int main(int argc, char **argv)
         usage(argv[0]);
         return 2;
     }
+#if defined(SEMFS_FUSE26) && !defined(__OpenBSD__)
+    // FUSE 26 has no fuse_config: pass the cache timeouts as mount options.
+    static char cache_opts[160];
+    snprintf(cache_opts, sizeof cache_opts,
+             "entry_timeout=%.3f,attr_timeout=%.3f,negative_timeout=0,"
+             "direct_io",
+             cache_timeout, cache_timeout);
+    if (fuse_argc + 2 >= (int)(sizeof fuse_argv / sizeof fuse_argv[0])) {
+        usage(argv[0]);
+        return 2;
+    }
+    fuse_argv[fuse_argc++] = "-o";
+    fuse_argv[fuse_argc++] = cache_opts;
+#endif
     // Below macFUSE's default 60 s daemon timeout: a hung semfsd fails calls.
 #ifdef _WIN32
     snprintf(win_opts, sizeof win_opts,
@@ -546,6 +699,12 @@ int main(int argc, char **argv)
         return 1;
     }
 #endif
+#ifdef __NetBSD__
+    // pkgsrc fuse's perfuse_open asks for 2 MiB socket buffers, above the
+    // default kern.sbmax (256 KiB); on failure it keeps NetBSD's 8 KiB
+    // default, too small for a 128 KiB FUSE reply. 192 KiB fits.
+    (void)setenv("PERFUSE_BUFSIZE", "196608", 0);
+#endif
     sf_p9c_init(&client, socket_path, 30000);
     int rc = sf_p9c_connect(&client);
     if (rc) {
@@ -554,6 +713,7 @@ int main(int argc, char **argv)
         return 1;
     }
     int status = fuse_main(fuse_argc, fuse_argv, &semfs_ops, NULL);
+    (void)pending_commit();
     sf_p9c_close(&client);
     return status;
 }

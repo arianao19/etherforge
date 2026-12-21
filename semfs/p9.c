@@ -921,10 +921,17 @@ static bool handle_wstat(SfP9Session *session, Reader *r, uint8_t *out,
             return reply_error(out, cap, tag, error, out_len);
     }
     if (length != UINT64_MAX) {
-        if (is_dir || !sf_index_stage_truncate(session->index, session->wal,
-                                               entry->path, length))
-            return reply_error(out, cap, tag, "truncate failed", out_len);
-        entry->dirty = true;
+        uint64_t current = 0;
+        bool unchanged = !is_dir &&
+                         sf_index_size(session->index, entry->path, &current) &&
+                         current == length;
+        if (!unchanged) {
+            if (is_dir ||
+                !sf_index_stage_truncate(session->index, session->wal,
+                                         entry->path, length))
+                return reply_error(out, cap, tag, "truncate failed", out_len);
+            entry->dirty = true;
+        }
     }
     if (name_len) {
         char old[SF_P9_PATH_MAX];

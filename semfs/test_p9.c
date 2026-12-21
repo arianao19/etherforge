@@ -466,7 +466,16 @@ static void test_sequences(void)
     assert(!sf_index_session_dirty(session.index, "/seqtrunc"));
     assert(sf_index_lookup(session.index, "/seqtrunc", &value, &vlen) &&
            vlen == 2 && !memcmp(value, "he", 2));
-
+    // Truncating to the current size is a no-op, not a commit point.
+    assert(sf_index_write(session.index, session.wal, "/seqsame", 0,
+                          "hello", 5, NULL));
+    const char *same_path[] = {"seqsame"};
+    walk(1, 50, same_path, 1, 1, 340);
+    wstat_fid(50, "", 5, true, 341);
+    assert(!sf_index_session_dirty(session.index, "/seqsame"));
+    clunk(50, 342);
+    assert(!sf_index_session_dirty(session.index, "/seqsame"));
+    assert(value_is("/seqsame", "hello"));
     // Walking an open fid is refused, both in place and onto a new fid.
     assert(sf_index_write(session.index, session.wal, "/seqwalk1", 0,
                           "one", 3, NULL));

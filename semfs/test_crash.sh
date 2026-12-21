@@ -39,10 +39,18 @@ else
     mkdir "$mnt"
 fi
 nfs_port=$((20000 + $$ % 20000))
+nfs_mount_port=$nfs_port
+if test "$(uname -s)" = NetBSD; then
+    # NetBSD mount_nfs asks port 111 for MOUNT and stores the NFS port in host
+    # byte order; the kernel reads network order. Serve both on 111.
+    nfs_port=111
+    nfs_mount_port=$(( ((111 & 255) << 8) | ((111 >> 8) & 255) ))
+fi
 pid= writer= keep= fuse=
 unmount_nfs() {
     case $(uname -s) in
-    Darwin) umount -f "$mnt" 2>/dev/null || true ;;
+    Darwin | FreeBSD | OpenBSD | NetBSD)
+        umount -f "$mnt" 2>/dev/null || sudo umount -f "$mnt" 2>/dev/null || true ;;
     *) sudo umount -l "$mnt" 2>/dev/null || umount -l "$mnt" 2>/dev/null || true ;;
     esac
 }
@@ -63,14 +71,15 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-mount_nfs() {
+do_mount_nfs() {
     tries=0
     until
         case $(uname -s) in
         Darwin) mount_nfs -o vers=3,tcp,soft,timeo=2,retrans=1,port="$nfs_port",mountport="$nfs_port",locallocks,actimeo=0 127.0.0.1:/ "$mnt" ;;
         Linux) mount -t nfs -o vers=3,proto=tcp,soft,timeo=2,retrans=1,port="$nfs_port",mountport="$nfs_port",mountproto=tcp,mountvers=3,nolock,actimeo=0 127.0.0.1:/ "$mnt" ;;
         FreeBSD) mount_nfs -o nfsv3,tcp,soft,timeo=2,retrans=1,port="$nfs_port",mountport="$nfs_port",nolockd,actimeo=0 127.0.0.1:/ "$mnt" ;;
-        OpenBSD | NetBSD) mount_nfs -3 -T -o soft,timeo=2,retrans=1,port="$nfs_port",noac 127.0.0.1:/ "$mnt" ;;
+        OpenBSD) mount_nfs -3 -T -o soft,timeo=2,retrans=1,port="$nfs_port",noac 127.0.0.1:/ "$mnt" ;;
+        NetBSD) mount_nfs -3 -T -s -t 2 -x 1 -o port="$nfs_mount_port",noac 127.0.0.1:/ "$mnt" ;;
         esac
     do
         tries=$((tries + 1))
@@ -105,7 +114,7 @@ start() {
         sudo mount -t 9p -o "trans=unix,version=9p2000,dfltuid=$(id -u),dfltgid=$(id -g)" \
             "$tmp/sock" "$mnt"
     elif test "$method" = nfs; then
-        mount_nfs
+        do_mount_nfs
     elif test -z "$fuse"; then
         ./semfs_fuse --socket "$tmp/sock" ${CACHE:+--cache-timeout "$CACHE"} \
             "$mnt_arg" -f 2>>"$tmp/fuse.log" &

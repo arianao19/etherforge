@@ -82,6 +82,12 @@ pid_a=$!
     --sync-peer "127.0.0.1:$sync_a" --sync-peer-session 1 &
 pid_b=$!
 
+# NetBSD mount_nfs stores the port option in host byte order where the kernel
+# reads network byte order (getnfsargs.c lacks htons), so hand it the swapped
+# value; its kernel then connects to the port semfsd listens on.
+swap_port() { # port
+    echo $(((( $1 & 255 ) << 8) | ( ($1 >> 8) & 255 )))
+}
 mount_node() { # port dir
     tries=0
     until
@@ -92,7 +98,9 @@ mount_node() { # port dir
                     127.0.0.1:/ "$2" ;;
         FreeBSD) mount_nfs -o nfsv3,tcp,port="$1",mountport="$1",nolockd,actimeo=0 \
                     127.0.0.1:/ "$2" ;;
-        OpenBSD|NetBSD) mount_nfs -3 -T -o port="$1",noac 127.0.0.1:/ "$2" ;;
+        OpenBSD) mount_nfs -3 -T -o port="$1",noac 127.0.0.1:/ "$2" ;;
+        NetBSD) mount_nfs -3 -T -o port="$(swap_port "$1")",noac \
+                    127.0.0.1:/ "$2" ;;
         *) echo "no mount command for $(uname)" >&2; exit 1 ;;
         esac
     do
