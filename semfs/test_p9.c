@@ -701,7 +701,7 @@ static void test_changing_directory(void)
         if (!len)
             break;
         for (size_t at = 0; at < len; at += 2u + le16_test(data + at)) {
-            char name[8];
+            char name[16];
             snprintf(name, sizeof name, "f%02d", next++);
             assert(le16_test(data + at + 41) == 3 &&
                    !memcmp(data + at + 43, name, 3));
