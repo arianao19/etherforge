@@ -8,6 +8,7 @@
 #include "chrono_wal.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <inttypes.h>
 #include <signal.h>
 #include <stdio.h>
@@ -126,6 +127,14 @@ int main(int argc, char **argv)
 {
 #ifdef _WIN32
     os_main_init(&argc, &argv);
+#else
+    // Started without stdin, stdout or stderr, the WAL could get their
+    // number and take our output as data. Read-only: writes still fail.
+    int fd;
+    while ((fd = open("/dev/null", O_RDONLY | O_CLOEXEC)) >= 0 && fd <= 2)
+        ;
+    if (fd > 2)
+        close(fd);
 #endif
     if (argc < 2 || !strcmp(argv[1], "--help") ||
         !strcmp(argv[1], "-h")) {

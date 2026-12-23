@@ -59,6 +59,15 @@ fi
 out=$(./chrono run --wal "$tmpwal" -- /bin/sh -c 'exit 0')
 printf '%s\n' "$out" | grep -q 'kind=RESOURCE'
 test -s "$tmpwal"
+# With stderr closed the WAL is not mistaken for it.
+./chrono run --wal "$tmpwal" -- /bin/sh -c 'exit 0' >/dev/null 2>&-
+./chrono run --wal "$tmpwal" -- true >/dev/null
+# A small file that is no WAL is left alone.
+printf 'pay rent friday' >"$tmpwal"
+if ./chrono run --wal "$tmpwal" -- true >/dev/null 2>&1; then
+    exit 1
+fi
+test "$(cat "$tmpwal")" = 'pay rent friday'
 if ./chrono run --wal /nonexistent-dir/chrono.wal -- true 2>/dev/null; then
     exit 1
 else

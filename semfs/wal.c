@@ -317,6 +317,20 @@ static bool holds_record(const uint8_t *p, size_t len)
     return ends_at(p, len);
 }
 
+// An append cut short starts with the magic, up to where the zeros of an
+// unwritten sector begin. Anything else is not our log.
+static bool torn_start(int fd, uint64_t offset, uint64_t size)
+{
+    uint8_t p[sizeof magic];
+    size_t n = size - offset < sizeof p ? (size_t)(size - offset) : sizeof p;
+    size_t same = 0;
+    if (!read_at(fd, p, n, offset))
+        return false;
+    while (same < n && p[same] == magic[same])
+        same++;
+    return same == n || all_zero(fd, offset + same, size);
+}
+
 // torn_out: the bad bytes can only be an interrupted append (they reach EOF
 // or are crash zero-fill). Anything else is corruption and is never truncated.
 static bool scan_fd(int fd, SfWalApply apply, void *ctx, uint64_t *records_out,
@@ -335,7 +349,8 @@ static bool scan_fd(int fd, SfWalApply apply, void *ctx, uint64_t *records_out,
     bool malformed = false, torn = false;
     while (offset < size) {
         if (size - offset < SF_WAL_HEADER) {
-            malformed = torn = true;
+            malformed = true;
+            torn = torn_start(fd, offset, size);
             break;
         }
         const uint8_t *record = scan_fetch(fd, win, sizeof win, &win_off,
@@ -348,7 +363,8 @@ static bool scan_fd(int fd, SfWalApply apply, void *ctx, uint64_t *records_out,
             // Zeros from inside the header on: power loss tore the header at
             // a sector edge. Like a short tail, nothing after it is lost.
             malformed = true;
-            torn = all_zero(fd, offset + SF_WAL_HEADER, size);
+            torn = torn_start(fd, offset, size) &&
+                   all_zero(fd, offset + SF_WAL_HEADER, size);
             break;
         }
         uint64_t total = (uint64_t)head.header_len + head.key_len +
@@ -500,7 +516,7 @@ bool sf_wal_append_version(SfWal *wal, unsigned version, const SfStamp *stamp,
     if (!wal || wal->fd < 0 || (key_len && !key) || (value_len && !value) ||
         !wal->next_seq || wal->next_seq == UINT64_MAX ||
         (version != 1 && version != 2 && version != 3) ||
-        (version == 3 && !stamp) || (version == 1 && stamp))
+        (version == 1) != !stamp)
         return false;
     if (wal->fail_append == 0)
         return false;
@@ -842,8 +858,14 @@ bool sf_wal_sync(SfWal *wal)
         return false;
     if (wal->fail_sync > 0)
         wal->fail_sync--;
-    if (wal->fd < 0 || !sf_wal_durable(wal->fd))
+    if (wal->fd < 0 || wal->next_seq == UINT64_MAX)
         return false;
+    if (!sf_wal_durable(wal->fd)) {
+        // The kernel may drop the pages it could not write and report the
+        // next fsync as good (Rebello et al. 2020): never try again.
+        wal->next_seq = UINT64_MAX;
+        return false;
+    }
     wal->synced_end = wal->valid_end;
     wal->sync_count++;
     return true;

@@ -533,6 +533,67 @@ static void test_torn_holds_wal(void)
     assert(unlink(path) == 0);
 }
 
+// A short file that is no log is refused, not taken for a torn append and
+// cut to nothing. What a torn append can leave is still repaired.
+static void test_foreign_file(void)
+{
+    static const struct {
+        const char *text;
+        size_t len;
+        bool ours;
+    } cases[] = {
+        {"pay rent friday", 15, false},
+        {"S", 1, true},
+        {"SFW", 3, true},
+        {"SFX1", 4, false},
+        {"SF\0\0\0\0\0\0", 8, true},
+        {"\0\0\0\0\0\0\0\0", 8, true},
+        {"\0\0\0\0note", 8, false},
+        {"exactly-twenty-eight-bytes!!", 28, false},
+        {"exactly-twenty-eight-bytes!!\0\0\0\0", 32, false},
+    };
+    char path[] = "/tmp/semfs-foreign-XXXXXX";
+    int fd = mkstemp(path);
+    assert(fd >= 0 && close(fd) == 0);
+    for (unsigned i = 0; i < sizeof cases / sizeof *cases; i++) {
+        SfWal wal;
+        write_bytes(path, (const uint8_t *)cases[i].text, cases[i].len);
+        assert(sf_wal_open(&wal, path, true, true) == cases[i].ours);
+        struct stat st;
+        assert(stat(path, &st) == 0 &&
+               (size_t)st.st_size == (cases[i].ours ? 0 : cases[i].len));
+        if (cases[i].ours)
+            assert(sf_wal_close(&wal));
+    }
+    assert(unlink(path) == 0);
+}
+
+// After a failed fsync the kernel may have dropped the data and call the next
+// one good: the log takes no more writes and never reports it synced.
+static void test_failed_sync(void)
+{
+    char path[] = "/tmp/semfs-sync-XXXXXX";
+    int fd = mkstemp(path);
+    assert(fd >= 0 && close(fd) == 0 && unlink(path) == 0);
+    SfWal wal;
+    assert(sf_wal_open(&wal, path, true, true));
+    // A stamped version without a stamp would log uninitialised bytes.
+    assert(!sf_wal_append_version(&wal, 2, NULL, SF_WAL_PUT, "pa", 2, "1", 1,
+                                  NULL));
+    append_text(&wal, SF_WAL_PUT, "pa", "1", 1);
+    int real = wal.fd, broken[2];
+    assert(pipe(broken) == 0);
+    wal.fd = broken[1]; // fsync of a pipe fails
+    assert(!sf_wal_sync(&wal));
+    wal.fd = real;
+    assert(!sf_wal_sync(&wal) && wal.synced_end == 0);
+    assert(!sf_wal_append(&wal, SF_WAL_PUT, "pb", 2, "2", 1, NULL));
+    assert(close(broken[0]) == 0 && close(broken[1]) == 0);
+    assert(sf_wal_close(&wal) && sf_wal_open(&wal, path, false, true));
+    append_text(&wal, SF_WAL_PUT, "pb", "2", 2);
+    assert(sf_wal_sync(&wal) && sf_wal_close(&wal) && unlink(path) == 0);
+}
+
 // A whole record whose length now runs past EOF, followed by a whole copy of
 // an earlier record: the copy is where the damaged record really ends, so it
 // is corruption even though the copy's seq is old. Nothing is cut.
@@ -888,6 +949,8 @@ int main(void)
     test_crash_every_byte();
     test_bit_flips();
     test_torn_holds_wal();
+    test_foreign_file();
+    test_failed_sync();
     test_damaged_length_before_old_copy();
     test_known_crc();
     test_window();

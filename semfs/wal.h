@@ -107,6 +107,7 @@ bool sf_wal_compact_to(SfWal *wal, const char *path, SfWalKeep keep,
 // Renames out's file (at tmp) over path and continues on it in wal. If the
 // rename is done but cannot be made durable, wal refuses later appends.
 bool sf_wal_replace(SfWal *wal, SfWal *out, const char *tmp, const char *path);
+// After a failed flush wal refuses later appends and syncs until reopened.
 bool sf_wal_sync(SfWal *wal);
 // fsync that survives power loss: F_FULLFSYNC where it exists (Darwin).
 bool sf_wal_durable(int fd);
