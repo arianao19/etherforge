@@ -33,6 +33,7 @@ All notable changes are listed here. Dates are UTC. Format: [Keep a Changelog](h
 
 ### Fixed
 
+- semfsd: on NetBSD 11.1 the kernel could panic when the daemon closed its Unix socket while stopping. Queued connections are now taken out before the close. Found by `test_daemon`.
 - semfsd: `--compact` no longer drops v3 commits and deletes, or v2 deletes whose tombstone is gone. A peer that had not received them kept the deleted file or tag for good. Such logs now shrink only through `--reclaim`. Test: `test_reclaim`.
 - semfs: a remote rename accepted close to `--index-mem` could take the index past the limit, and the log then failed to load. Test: `test_reclaim`.
 - semfsd: the first `--compact` or `--reclaim` after a killed one no longer refuses because of the `W.compact` file it left. Found by `test_crash.sh`. Test: `test_index`.

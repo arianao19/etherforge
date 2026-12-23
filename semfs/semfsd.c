@@ -845,8 +845,13 @@ static void daemon_stop(Daemon *daemon)
         fprintf(stderr, "semfsd: session commit failed at shutdown\n");
     (void)sf_wal_sync(&daemon->wal);
     if (daemon->listen_fd >= 0) {
-        close(daemon->listen_fd);
+        // NetBSD 11.1 can panic in this close when a client connects during
+        // the stop: let no more in, then take out those still queued.
         unlink(daemon->socket_path);
+        int fd;
+        while ((fd = accept(daemon->listen_fd, NULL, NULL)) >= 0)
+            close(fd);
+        close(daemon->listen_fd);
     }
     daemon->listen_fd = -1;
     sf_wal_close(&daemon->wal);
