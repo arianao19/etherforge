@@ -2004,7 +2004,7 @@ static bool compact_impl(SfIndex *index, SfWal *wal, const char *path,
     int n = path ? snprintf(tmp, sizeof tmp, "%s.compact", path) : -1;
     bool ok = index && wal && sf_index_session_count(index) == 0 &&
               n >= 0 && (size_t)n < sizeof tmp &&
-              (unlink(tmp) < 0 && errno == ENOENT) &&
+              (unlink(tmp) == 0 || errno == ENOENT) &&
               (!reclaim || prepare_reachable(&ctx));
     if (ok && reclaim) {
         // At the cut every node holds every tombstone, so all may go; also

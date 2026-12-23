@@ -1998,13 +1998,14 @@ static void test_compact(void)
     assert(put_v2(&index_state, &wal, "/k", "end", 3));
     uint64_t next = wal.next_seq, lamport = index_state.lamport;
     off_t size = lseek(wal.fd, 0, SEEK_END);
-    int fd = open(side, O_WRONLY | O_CREAT | O_EXCL, 0600);
-    assert(fd >= 0 && write(fd, "junk", 4) == 4 && close(fd) == 0);
     // An index that disagrees with the log must not be written back.
     index_state.lamport++;
     assert(!sf_index_compact(&index_state, &wal, tmp));
     assert(lseek(wal.fd, 0, SEEK_END) == size && access(side, F_OK) < 0);
     index_state.lamport = lamport;
+    // What a killed compaction left does not stop the next one.
+    int fd = open(side, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    assert(fd >= 0 && write(fd, "junk", 4) == 4 && close(fd) == 0);
     assert(sf_index_compact(&index_state, &wal, tmp));
     off_t small = lseek(wal.fd, 0, SEEK_END);
     assert(wal.next_seq == next && small < size * 2 / 3 &&

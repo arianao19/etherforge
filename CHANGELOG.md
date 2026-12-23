@@ -32,6 +32,7 @@ All notable changes are listed here. Dates are UTC. Format: [Keep a Changelog](h
 
 ### Fixed
 
+- semfsd: the first `--compact` or `--reclaim` after a killed one no longer refuses because of the `W.compact` file it left. Found by `test_crash.sh`. Test: `test_index`.
 - semfs: tombstones are collected when a record cannot reserve memory, so create and delete churn no longer fills the index, and remote renames fit after collection. Compaction and reclaim no longer refuse logs with reused names or long rename histories. Tests: `test_gc`, `test_reclaim`.
 - semfs: a 9P fid or NFS handle on a conflict name stays valid after the write that gives it a real file. Tests: `test_p9`, `test_nfs`.
 - semfs: the suite passes with `SF_WAL_VALUE_MAX=1048576`; the value must be 64 KiB to 16 MiB.
