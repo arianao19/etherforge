@@ -32,7 +32,7 @@ make clean && make test CC="cc -fsanitize=address,undefined -fno-sanitize-recove
 make clean
 ```
 
-If you touched merge, sync or GC code, also run `make -C semfs stress`. If you touched portability code, run the suite on at least one Linux and one BSD or macOS system and name them in the patch description. CI runs Linux and macOS (C11, C99, sanitizers), 32-bit and big-endian Linux, FreeBSD, OpenBSD, Windows and the fuzzers.
+If you touched merge, sync or GC code, also run `make -C semfs stress`. If you touched portability code, run the suite on at least one Linux and one BSD or macOS system and name them in the patch description. CI covers Linux and macOS (C11, C99, sanitizers), Windows, and the fuzzers. The BSDs, 32-bit and big-endian are tested by hand.
 
 ## Documentation
 

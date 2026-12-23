@@ -25,6 +25,7 @@ All notable changes are listed here. Dates are UTC. Format: [Keep a Changelog](h
 
 ### Changed
 
+- CI covers Linux, macOS and Windows. FreeBSD, OpenBSD, 32-bit and big-endian runs are now done by hand.
 - NetBSD is tested in a local VM (amd64 emulated), not in CI: on NetBSD 11.1 `make test` C11, `test_fuse_mount.sh` and `test_crash.sh` with `MOUNT=fuse` (pkgsrc fuse 2.9.9 + perfused), and `test_nfs_mount.sh` and `test_crash.sh` with `MOUNT=nfs` (20 kills, seed 1) pass. Base librefuse FUSE remains broken (see README Known limits).
 - License is now ISC: the copyright notice must stay with copies. 0.1.0 remains under 0BSD.
 - semfs_fuse now needs a running semfsd: it mounts through its socket (`--socket PATH` replaces `--wal PATH`) and no longer opens the WAL. A FUSE mount now syncs, and behaves like the Linux v9fs mount. Renames stay atomic, over an existing name and across directories; a non-empty folder returns `EXDEV` as before. `fallback.[ch]` and `test_mount` are gone.
