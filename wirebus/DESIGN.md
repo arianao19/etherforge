@@ -31,7 +31,7 @@ ssh peer '
   cd "$dir"
   cleanup() {
     for f in probe test_frame test_transport Makefile frame.h monotime.h os.h os_win.c probe.c test_frame.c transport.h transport.c test_transport.c; do
-      if test -f "$f"; then unlink "$f"; fi
+      rm -f "$f"
     done
     cd /
     rmdir "$dir"

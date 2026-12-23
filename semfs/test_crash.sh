@@ -69,7 +69,8 @@ cleanup() {
     test -n "$pid" && kill "$pid" 2>/dev/null && wait "$pid"
     if test -n "$keep"; then echo "kept $tmp" >&2; else rm -rf "$tmp"; fi
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 1' INT TERM
 
 do_mount_nfs() {
     tries=0
@@ -277,7 +278,9 @@ for delay in $(awk -v s="$seed" -v n="$cycles" \
             sleep "0.0$((cycle % 7))"
             kill -KILL "$c" 2>/dev/null || true
         fi
-        if wait "$c"; then compacted=$((compacted + 1)); else cut=$((cut + 1)); fi
+        if wait "$c"; then compacted=$((compacted + 1))
+        elif test $((cycle % 6)) -eq 0; then cut=$((cut + 1))
+        else fail "compaction refused"; fi
     fi
     start
 

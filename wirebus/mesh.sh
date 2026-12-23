@@ -13,7 +13,7 @@ done
 test "$seconds" -ge 1 && test "$seconds" -le 120 || exit 2
 test "$seed" -ge 1 && test "$seed" -le 65535 || exit 2
 
-mac=${MAC_IP:?set MAC_IP to this host's LAN address}
+mac=${MAC_IP:?set MAC_IP to the LAN address of this host}
 pi=${PI_IP:?set PI_IP}
 bsd=${BSD_IP:?set BSD_IP}
 work=$(mktemp -d /tmp/wb-mesh.XXXXXXXX)
@@ -43,7 +43,7 @@ cleanup() {
                 run "$node" "sh -s" <<CLEAN
 cd "$dir" || exit 1
 for f in $files probe test_frame test_transport; do
-    if test -f "\$f"; then unlink "\$f"; fi
+    rm -f "\$f"
 done
 cd /
 rmdir "$dir"
@@ -52,7 +52,7 @@ CLEAN
             ssh -S "$work/$node" -O exit "$(host_for "$node")"
         fi
     done
-    for f in "$work"/*; do if test -f "$f"; then unlink "$f"; fi; done
+    rm -f "$work"/*
     rmdir "$work"
 }
 trap cleanup EXIT

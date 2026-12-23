@@ -28,7 +28,8 @@ cleanup() {
     test -n "$pid" && kill "$pid" 2>/dev/null && wait "$pid"
     rm -rf "$tmp"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 1' INT TERM
 
 wait_for() { # message command...
     message=$1

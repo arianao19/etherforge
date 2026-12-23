@@ -462,14 +462,18 @@ def main():
         print("soak: 3 nodes, 2 fault proxies, duration %ds seed %d dir %s" %
               (duration, seed, tmp), flush=True)
 
+        restarts = 0
+        stalls = 0
+
         def restart_all():
-            nonlocal restarts
+            nonlocal restarts, stalls
             for n in nodes:
                 n.kill9()
             time.sleep(0.5)
             for n in nodes:
                 n.start()
             restarts += 3
+            stalls += 1
 
         def wait_file(name, data, timeout=30):
             for attempt in range(4):
@@ -503,7 +507,6 @@ def main():
 
         writes = 0
         conflicts = 0
-        restarts = 0
         bytes_written = 0
         unique_next = 0
         conflict_next = 0
@@ -677,8 +680,8 @@ def main():
 
         converge(max(120, min(900, duration)))
         print("soak: PASS duration=%ds seed=%d writes=%d conflicts=%d "
-              "restarts=%d bytes=%d files=%d" %
-              (duration, seed, writes, conflicts, restarts,
+              "restarts=%d stalls=%d bytes=%d files=%d" %
+              (duration, seed, writes, conflicts, restarts, stalls,
                bytes_written, expected_files), flush=True)
         ok = True
     except BaseException as exc:
