@@ -722,6 +722,64 @@ static void test_changing_directory(void)
 }
 
 // No kernel client can name more than 255 bytes: such a file would be stuck.
+static void remote_file(uint32_t origin, uint64_t lamport, const char *path,
+                        const char *text)
+{
+    char scratch[] = "/tmp/semfs-p9-peer-XXXXXX";
+    int fd = mkstemp(scratch);
+    assert(fd >= 0 && close(fd) == 0 && unlink(scratch) == 0);
+    SfWal peer;
+    assert(sf_wal_open(&peer, scratch, true, true));
+    uint8_t key[32] = {'p'}, value[SF_VERSION_HEAD + 8];
+    size_t path_len = strlen(path), len = strlen(text);
+    assert(path_len < sizeof key && len <= 8);
+    memcpy(key + 1, path, path_len);
+    memset(value, 0, sizeof value);
+    value[7] = (uint8_t)len;
+    memcpy(value + SF_VERSION_HEAD, text, len);
+    SfStamp stamp = {origin, 1, lamport};
+    assert(sf_wal_append_version(&peer, 3, &stamp, SF_WAL_PUT, key,
+                                 path_len + 1, value, SF_VERSION_HEAD + len,
+                                 NULL));
+    static uint8_t record[SF_WAL_RECORD_MAX];
+    size_t record_len = 0;
+    assert(sf_wal_read(&peer, 1, record, sizeof record, &record_len));
+    assert(sf_index_commit_remote(session.index, session.wal, record,
+                                  record_len) == SF_INDEX_REMOTE_APPLIED);
+    assert(sf_wal_close(&peer) && unlink(scratch) == 0);
+}
+
+// The first write to a conflict name makes it a real file. The fid that did
+// it, and one opened before, stay good.
+static void test_write_conflict_name(void)
+{
+    uint64_t lamport = session.index->lamport;
+    remote_file(901, lamport + 1, "/dq/r", "one");
+    remote_file(902, lamport + 2, "/dq/r", "two");
+    SfIndexEntry entries[4];
+    size_t count = 0;
+    assert(sf_index_list(session.index, "/dq", entries, 4, &count) &&
+           count == 2);
+    size_t at = entries[0].name_len == 1;
+    char name[256];
+    assert(entries[at].name_len < sizeof name);
+    memcpy(name, entries[at].name, entries[at].name_len);
+    name[entries[at].name_len] = 0;
+    const char *path[] = {"dq", name};
+    walk(1, 60, path, 2, 2, 450);
+    walk(1, 61, path, 2, 2, 451);
+    open_fid(60, 1, true);
+    open_fid(61, 0, true);
+    write_fid(60, 0, "ONE", 3, true, 452);
+    write_fid(60, 3, "+", 1, true, 453);
+    const uint8_t *data = NULL;
+    size_t len = 0;
+    read_fid(61, 0, 16, &data, &len, 454);
+    assert(len == 4 && !memcmp(data, "ONE+", 4));
+    clunk(60, 455);
+    clunk(61, 456);
+}
+
 static void test_long_names(void)
 {
     char name[SF_P9_NAME_MAX + 2];
@@ -1103,6 +1161,7 @@ int main(void)
     test_stale_fid_rename();
     test_changing_directory();
     test_long_names();
+    test_write_conflict_name();
     test_remove_v2_history();
     assert(sf_wal_close(&wal));
     assert(unlink(tmp) == 0);

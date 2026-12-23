@@ -46,8 +46,8 @@ enum {
 // Largest inline (depth 0) file: a full record minus the largest header.
 #define SF_INLINE_MAX (SF_WAL_VALUE_MAX - SF_VERSION_HEAD_MAX)
 #define SF_FILE_MAX (UINT64_C(1) << SF_FILE_MAX_SHIFT)
-_Static_assert(SF_WAL_VALUE_MAX >= 4096 && SF_INLINE_MAX > 0,
-               "record must hold a version header and content");
+_Static_assert(SF_WAL_VALUE_MAX >= SF_CHUNK_SIZE,
+               "a record must hold a whole chunk");
 
 // One version head of a path. Dots (origin, oseq) are unique cluster-wide.
 typedef struct {
@@ -78,6 +78,7 @@ typedef struct {
     SfStamp v2_kill; // highest v2 base stamp a v3 record replaced
     bool has_generation;
     SfStamp generation; // last namespace identity change (files, dirs)
+    uint64_t alias; // token the renamed head had as a conflict name, or 0
 } SfIndexSlot;
 
 struct SfSession;
@@ -220,6 +221,10 @@ bool sf_index_exists(const SfIndex *index, const char *path, bool *is_dir);
 // conflict name). Changes on remove, rename-away and replacement.
 bool sf_index_generation(const SfIndex *index, const char *path,
                          uint64_t *generation);
+// True while generation still names the object at path. Writing to a conflict
+// name makes it a real file: the token it had before stays good.
+bool sf_index_generation_is(const SfIndex *index, const char *path,
+                            uint64_t generation);
 // Long NFS handle lookup over live paths and visible derived conflict names.
 bool sf_index_find_long_path(const SfIndex *index, uint64_t hash, size_t len,
                              const uint8_t *tail, size_t tail_len, char *out);

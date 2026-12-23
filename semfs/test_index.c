@@ -905,6 +905,43 @@ static void test_conflict_name_edges(void)
     sf_index_init(&index_state);
 }
 
+// A file as large as one record can hold, v3 inline or v2, grows into chunks
+// with all its bytes, also when SF_WAL_VALUE_MAX is more than one chunk.
+static void test_grow_largest_record(void)
+{
+    char tmp[32];
+    fresh(tmp);
+    SfWal wal;
+    assert(sf_wal_open(&wal, tmp, true, true));
+    sf_index_init(&index_state);
+    assert(sf_index_load(&index_state, &wal));
+    static uint8_t value[SF_WAL_VALUE_MAX], got_value[SF_WAL_VALUE_MAX];
+    for (size_t i = 0; i < sizeof value; i++)
+        value[i] = (uint8_t)(i % 251 + 1);
+    uint8_t key[SF_WAL_KEY_MAX];
+    size_t key_len = path_key(key, "/v2"), got = 0;
+    assert(sf_index_commit(&index_state, &wal, SF_WAL_PUT, key, key_len, value,
+                           SF_WAL_VALUE_MAX, NULL));
+    assert(sf_index_write(&index_state, &wal, "/v3", 0, value, SF_INLINE_MAX,
+                          NULL));
+    static const char *const names[2] = {"/v2", "/v3"};
+    static const size_t sizes[2] = {SF_WAL_VALUE_MAX, SF_INLINE_MAX};
+    for (unsigned i = 0; i < 2; i++) {
+        assert(sf_index_truncate(&index_state, &wal, names[i],
+                                 2 * (uint64_t)SF_WAL_VALUE_MAX, NULL));
+        assert(sf_index_read(&index_state, names[i], 0, got_value, sizes[i],
+                             &got) == 0 &&
+               got == sizes[i] && !memcmp(value, got_value, got));
+        assert(sf_index_read(&index_state, names[i], sizes[i], got_value,
+                             SF_WAL_VALUE_MAX, &got) == 0 &&
+               got == SF_WAL_VALUE_MAX);
+        for (size_t k = 0; k < got; k++)
+            assert(!got_value[k]);
+    }
+    assert(sf_wal_close(&wal) && unlink(tmp) == 0);
+    sf_index_init(&index_state);
+}
+
 // Legacy v2 values just over the inline limit move as one chunk and a
 // depth-1 commit.
 static void test_rename_legacy_large(void)
@@ -1715,6 +1752,7 @@ static void test_replay_over_capacity(void)
     assert(index_state.entry_count == 0 && index_state.last_seq == 0);
     assert(sf_wal_truncate(&wal, 9));
     assert(sf_index_load(&index_state, &wal) && index_state.entry_count == 8);
+    assert(sf_index_ensure_self(&index_state, &wal));
     uint64_t tip = wal.next_seq;
     assert(!sf_index_write(&index_state, &wal, "/over", 0, "x", 1, NULL));
     assert(wal.next_seq == tip);
@@ -2541,10 +2579,12 @@ static void test_failure_injection_paths(void)
             assert(wal.next_seq == tip);
             assert(!sf_index_exists(&index_state, "/conf", &is_dir));
         } else {
+            index_state.gc_candidate = 0; // or it logs a HORIZON to make room
             sf_index_set_alloc_fail(&index_state, 0);
             assert(sf_index_commit_remote(&index_state, &wal, rec, rlen) ==
                    SF_INDEX_REMOTE_REJECTED);
             sf_index_set_alloc_fail(&index_state, -1);
+            index_state.gc_candidate = UINT64_MAX;
             assert(wal.next_seq == tip);
         }
         assert(sf_index_commit_remote(&index_state, &wal, rec, rlen) ==
@@ -2875,6 +2915,7 @@ int main(int argc, char **argv)
     test_dir_children();
     test_stamp();
     test_replay_over_capacity();
+    test_grow_largest_record();
     test_replay_rejects();
     test_memory_cap_sessions();
 #if SIZE_MAX <= UINT32_MAX

@@ -794,6 +794,10 @@ static void test_long_conflict_handle(const Fh *root)
     Fattr a;
     assert(getattr(&fh, &a) == OK && a.size == 3);
     expect_content(&fh, "one");
+    // The first write makes it a real file; the handle stays good for more.
+    assert(write_at(&fh, 0, "ONE", 3, 2).status == OK);
+    assert(write_at(&fh, 3, "+", 1, 2).status == OK);
+    expect_content(&fh, "ONE+");
     assert(unlink_name(&dir, base, false) == OK);
     assert(getattr(&fh, NULL) == STALE);
     assert(lookup(&dir, base, base_len, NULL) == NOENT);

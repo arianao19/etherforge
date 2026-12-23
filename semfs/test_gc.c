@@ -209,6 +209,111 @@ static void test_compact_droppable(void)
     assert(sf_wal_close(&wal) && unlink(path) == 0);
 }
 
+// Names that come and go leave only tombstones GC may drop: the index never
+// fills up, whichever array runs out of room first.
+static void test_churn(void)
+{
+    for (uint64_t cap = 1 << 20; cap <= 3 << 19; cap += 1 << 17) {
+        char path[] = "/tmp/semfs-gc6-XXXXXX";
+        int fd = mkstemp(path);
+        assert(fd >= 0 && close(fd) == 0 && unlink(path) == 0);
+        SfWal wal;
+        assert(sf_wal_open(&wal, path, true, true));
+        sf_index_init_mem(&index_state, cap);
+        assert(sf_index_load(&index_state, &wal));
+        for (unsigned i = 0; i < 12000; i++) {
+            char key[16];
+            size_t len = (size_t)snprintf(key, sizeof key, "p/f%u", i);
+            assert(sf_index_commit(&index_state, &wal, SF_WAL_PUT,
+                                   (const uint8_t *)key, len,
+                                   (const uint8_t *)"v", 1, NULL) &&
+                   sf_index_commit(&index_state, &wal, SF_WAL_DELETE,
+                                   (const uint8_t *)key, len, NULL, 0, NULL));
+        }
+        assert(sf_index_load(&index_state, &wal) && put(&wal, "/last"));
+        assert(sf_index_compact(&index_state, &wal, path) &&
+               present("/last") && !present("/f0"));
+        sf_index_free(&index_state);
+        assert(sf_wal_close(&wal) && unlink(path) == 0);
+    }
+}
+
+// The highest tombstone GC dropped was a rename's, or its name is in use
+// again: the compacted log must still replay to the same index.
+static void test_compact_reused_name(void)
+{
+    for (unsigned rename = 0; rename < 2; rename++) {
+        char path[32], name[16];
+        SfWal wal;
+        open_replicated(&wal, path);
+        index_state.gc_candidate = UINT64_MAX;
+        for (unsigned i = 0; i < (rename ? 5u : 8u); i++) {
+            snprintf(name, sizeof name, "/t%u", i);
+            assert(put(&wal, name) &&
+                   sf_index_remove(&index_state, &wal, name, NULL));
+        }
+        if (rename)
+            assert(put(&wal, "/a") &&
+                   sf_index_rename(&index_state, &wal, "/a", "/b", NULL,
+                                   NULL) &&
+                   put(&wal, "/b") && put(&wal, "/c") && put(&wal, "/e"));
+        else
+            assert(put(&wal, "/u") && put(&wal, "/t7"));
+        assert(index_state.gc_horizon);
+        for (unsigned pass = 0; pass < 2; pass++)
+            assert(sf_index_compact(&index_state, &wal, path));
+        assert(present(rename ? "/b" : "/t7") && !present("/a") &&
+               !present("/t0"));
+        assert(sf_wal_close(&wal) && unlink(path) == 0);
+    }
+}
+
+// A peer's rename needs two new slots and one is left. It is refused before
+// it reaches the log, and a node still catching up stays read-only.
+static void test_remote_rename_full(void)
+{
+    char path[32], peer_path[] = "/tmp/semfs-gc7-XXXXXX", name[16];
+    static uint8_t record[SF_WAL_RECORD_MAX];
+    size_t len = 0;
+    SfWal wal, peer;
+    int fd = mkstemp(peer_path);
+    assert(fd >= 0 && close(fd) == 0 && unlink(peer_path) == 0);
+    assert(sf_wal_open(&peer, peer_path, true, true));
+    open_replicated(&wal, path);
+    for (unsigned i = 0; i < GC_SLOTS - 1; i++) {
+        snprintf(name, sizeof name, "/k%u", i);
+        assert(put_v2_path(&wal, name));
+    }
+    // An unused name in the peer's history: a NOOP here, no slot.
+    SfStamp gone = {66, 1, 1}, moved = {66, 2, index_state.lamport + 1};
+    assert(sf_wal_append_version(&peer, 3, &gone, SF_WAL_NOOP, NULL, 0, NULL,
+                                 0, NULL));
+    uint8_t value[SF_VERSION_HEAD + 1 + SF_RENAME_KILL_FIXED + 2] = {0};
+    value[16] = SF_VERSION_FLAG_RENAME | SF_VERSION_FLAG_NEW;
+    uint8_t *kill = value + SF_VERSION_HEAD;
+    kill[0] = 1;
+    kill[1] = 'p';
+    kill[3] = 2;
+    memcpy(kill + 4, "/a", 2);
+    kill[9] = 66;
+    kill[17] = 1;
+    kill[25] = 1;
+    assert(sf_wal_append_version(&peer, 3, &moved, SF_WAL_PUT, "p/b", 3, value,
+                                 sizeof value, NULL));
+    assert(sf_wal_read(&peer, 1, record, sizeof record, &len));
+    assert(sf_index_commit_remote(&index_state, &wal, record, len) ==
+           SF_INDEX_REMOTE_APPLIED);
+    index_state.frozen = true;
+    uint64_t tip = wal.next_seq;
+    assert(sf_wal_read(&peer, 2, record, sizeof record, &len));
+    assert(sf_index_commit_remote(&index_state, &wal, record, len) ==
+           SF_INDEX_REMOTE_REJECTED);
+    assert(wal.next_seq == tip && index_state.frozen &&
+           index_state.entry_count == GC_SLOTS - 1);
+    assert(sf_wal_close(&peer) && unlink(peer_path) == 0);
+    assert(sf_wal_close(&wal) && unlink(path) == 0);
+}
+
 int main(void)
 {
     char path[] = "/tmp/semfs-gc-XXXXXX";
@@ -343,6 +448,9 @@ int main(void)
     test_rename_full();
     test_remote_delete_full();
     test_compact_droppable();
+    test_churn();
+    test_compact_reused_name();
+    test_remote_rename_full();
     puts("gc tests passed");
     return 0;
 }

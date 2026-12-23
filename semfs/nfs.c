@@ -267,10 +267,8 @@ static uint32_t fh_resolve(const SfNfs *nfs, const uint8_t *fh, size_t fh_len,
         return NFS3ERR_STALE;
     }
     obj->len = len;
-    uint64_t current = 0;
     if (!sf_index_exists(nfs->index, obj->path, &obj->is_dir) ||
-        !sf_index_generation(nfs->index, obj->path, &current) ||
-        current != generation)
+        !sf_index_generation_is(nfs->index, obj->path, generation))
         return NFS3ERR_STALE;
     return NFS3_OK;
 }

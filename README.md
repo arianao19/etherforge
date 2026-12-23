@@ -371,7 +371,7 @@ The index holds one slot per path/tag/edge (deleted ones stay until tombstone GC
 | Setting | Default | Meaning |
 |---|---|---|
 | `--index-mem BYTES` | 25% of physical RAM, at least 64 MiB, at most 1 GiB on 32-bit | Cap on index heap memory, including dirty session pages, rollback ids, directory listing/conflict scratch and the conflict collision cache. Past it writes fail as index full before the WAL append; a log needing more than the cap fails to open |
-| `SF_WAL_VALUE_MAX` | 64 KiB | Maximum size of one record value (4 KiB to 16 MiB): chunk 0..64 KiB, inline file up to `SF_INLINE_MAX` = `SF_WAL_VALUE_MAX - 2171` (63,365 B; the largest header carries a base, legacy kill, generation and two rename kills). Must be the same on all syncing nodes: a node with a smaller limit rejects larger records (fail-closed) |
+| `SF_WAL_VALUE_MAX` | 64 KiB | Maximum size of one record value (64 KiB to 16 MiB): chunk 0..64 KiB, inline file up to `SF_INLINE_MAX` = `SF_WAL_VALUE_MAX - 2171` (63,365 B; the largest header carries a base, legacy kill, generation and two rename kills). Must be the same on all syncing nodes: a node with a smaller limit rejects larger records (fail-closed) |
 
 ```sh
 make -C semfs semfsd CPPFLAGS="-DSF_WAL_VALUE_MAX=1048576"

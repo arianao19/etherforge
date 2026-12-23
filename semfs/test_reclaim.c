@@ -385,10 +385,72 @@ static void test_reclaim_cut(void)
     }
 }
 
+// Renames, deletes and rewrites of the same names, over v2 and v3 records.
+// Each history must reclaim, and compact once a horizon covers it.
+static void test_rename_histories(void)
+{
+    // w write, v v2 write, m rename, r remove, d mkdir
+    static const char *const histories[] = {
+        "w/a m/a/b w/b",           "w/a m/a/b w/b w/b",
+        "w/a m/a/b r/b w/b",       "v/a w/a m/a/b",
+        "v/a w/a r/a",             "d/a m/a/b d/a r/b",
+        "w/a m/a/b w/a w/a",       "w/a m/a/b w/c m/c/a w/b w/b",
+    };
+    for (unsigned i = 0; i < 2 * sizeof histories / sizeof *histories; i++) {
+        bool reclaim = i % 2;
+        char path[64];
+        fresh_file(path, "hist");
+        SfWal wal;
+        static SfIndex index;
+        sf_index_init(&index);
+        assert(sf_wal_open(&wal, path, true, true));
+        assert(sf_index_load(&index, &wal));
+        index.gc_candidate = 0;
+        for (const char *p = histories[i / 2]; *p; p += strcspn(p, " "),
+                                                   p += *p == ' ') {
+            char a[3] = {p[1], p[2], 0};
+            if (*p == 'w')
+                assert(sf_index_write(&index, &wal, a, 0, "new", 3, NULL));
+            else if (*p == 'm') {
+                char b[3] = {p[3], p[4], 0};
+                assert(sf_index_rename(&index, &wal, a, b, NULL, NULL));
+            } else if (*p == 'r')
+                assert(sf_index_remove(&index, &wal, a, NULL));
+            else if (*p == 'd')
+                assert(sf_index_create(&index, &wal, a, true, NULL));
+            else {
+                uint8_t key[3] = {'p', p[1], p[2]};
+                assert(sf_index_commit(&index, &wal, SF_WAL_PUT, key, 3,
+                                       (const uint8_t *)"old", 3, NULL));
+            }
+        }
+        bool was[3], is[3], dir;
+        static const char *const names[3] = {"/a", "/b", "/c"};
+        for (unsigned k = 0; k < 3; k++)
+            was[k] = sf_index_exists(&index, names[k], &dir);
+        if (reclaim) {
+            assert(sf_index_reclaim(&index, &wal, path));
+        } else {
+            SfStamp h = {0, 0, index.lamport};
+            assert(sf_wal_append_stamped(&wal, &h, SF_WAL_HORIZON, NULL, 0,
+                                         NULL, 0, NULL));
+            assert(sf_index_load(&index, &wal));
+            assert(sf_index_compact(&index, &wal, path));
+        }
+        assert(sf_index_load(&index, &wal));
+        for (unsigned k = 0; k < 3; k++)
+            is[k] = sf_index_exists(&index, names[k], &dir);
+        assert(!memcmp(was, is, sizeof was));
+        sf_index_free(&index);
+        assert(sf_wal_close(&wal) && unlink(path) == 0);
+    }
+}
+
 int main(void)
 {
     test_horizon_compaction();
     test_reclaim_cut();
+    test_rename_histories();
     puts("reclaim tests passed");
     return 0;
 }

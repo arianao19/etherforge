@@ -244,10 +244,9 @@ static bool fid_generation(const SfP9Session *session, const char *path,
 
 static bool fid_current(const SfP9Session *session, const SfP9Fid *entry)
 {
-    uint64_t generation = 0;
     return entry->path_len &&
-           fid_generation(session, entry->path, &generation) &&
-           generation == entry->generation;
+           sf_index_generation_is(session->index, entry->path,
+                                  entry->generation);
 }
 
 static SfP9Fid *fid_alloc(SfP9Session *session, uint32_t fid,

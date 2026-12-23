@@ -17,8 +17,8 @@
 #ifndef SF_WAL_VALUE_MAX
 #define SF_WAL_VALUE_MAX 65536
 #endif
-_Static_assert(SF_WAL_VALUE_MAX >= 4096 && SF_WAL_VALUE_MAX <= 16777216,
-               "SF_WAL_VALUE_MAX must be 4 KiB..16 MiB");
+_Static_assert(SF_WAL_VALUE_MAX >= 65536 && SF_WAL_VALUE_MAX <= 16777216,
+               "SF_WAL_VALUE_MAX must be 64 KiB..16 MiB");
 
 // Format in heartbeats: a peer with a different format is not synced.
 // Records stay v2 until stage 3 bumps the format and the record version.
