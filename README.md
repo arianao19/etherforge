@@ -405,7 +405,7 @@ etherforge/
 ├── CODE_OF_CONDUCT.md
 ├── CHANGELOG.md
 ├── Makefile             make test / make clean for all modules
-├── .github/             CI, issue and PR templates (CI: Linux, macOS, FreeBSD, OpenBSD, Windows)
+├── .github/             CI, issue and PR templates (CI: Linux, macOS, Windows)
 ├── docs/WALKTHROUGH.md  guided tour of the code
 ├── docs/architecture.svg  the diagram above
 ├── wirebus/             UDP transport v2 + probe + mesh.sh + Win32 layer (os.h, os_win.c)
