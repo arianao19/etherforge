@@ -68,7 +68,7 @@ mount_node() { # port dir
                     127.0.0.1:/ "$2" ;;
         Linux) mount -t nfs -o vers=3,proto=tcp,port="$1",mountport="$1",mountproto=tcp,mountvers=3,nolock,actimeo=0 \
                     127.0.0.1:/ "$2" ;;
-        FreeBSD) mount_nfs -o nfsv3,tcp,port="$1",mountport="$1",nolockd,actimeo=0 \
+        FreeBSD) mount_nfs -o nfsv3,tcp,retrycnt=1,port="$1",mountport="$1",nolockd,actimeo=0 \
                     127.0.0.1:/ "$2" ;;
         OpenBSD) mount_nfs -3 -T -o port="$1",noac 127.0.0.1:/ "$2" ;;
         NetBSD) mount_nfs -3 -T -o port="$(swap_port "$1")",noac \
