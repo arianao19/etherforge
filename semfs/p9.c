@@ -489,9 +489,8 @@ static bool handle_open(SfP9Session *session, Reader *r, uint8_t *out,
     if ((mode & ~(3u | SF_P9_OTRUNC)) || access > 2 ||
         (is_dir && (access != 0 || trunc)) || (trunc && access == 0))
         return reply_error(out, cap, tag, "bad mode", out_len);
-    if (trunc && (is_dir ||
-                  !sf_index_stage_truncate(session->index, session->wal,
-                                           entry->path, 0)))
+    if (trunc && !sf_index_stage_truncate(session->index, session->wal,
+                                          entry->path, 0))
         return reply_error(out, cap, tag, "truncate failed", out_len);
     entry->open = true;
     entry->is_dir = is_dir;
@@ -534,7 +533,7 @@ static bool handle_stat(SfP9Session *session, Reader *r, uint8_t *out,
     return reply_done(out, &pos, out_len);
 }
 
-static bool read_directory(SfP9Session *session, const SfP9Fid *entry,
+static bool read_directory(SfP9Session *session, SfP9Fid *entry,
                            uint64_t offset, uint32_t count, uint8_t *out,
                            size_t cap, uint16_t tag, size_t *out_len)
 {
@@ -542,42 +541,45 @@ static bool read_directory(SfP9Session *session, const SfP9Fid *entry,
     if (!sf_index_list_scratch(session->index, entry->path, &child_count))
         return reply_error(out, cap, tag, "list failed", out_len);
     const SfIndexEntry *children = session->index->list;
-    // 9P directory reads return whole stat entries; offset must be an entry boundary.
+    // 9P directory reads return whole stat entries, and offset is 0 or where
+    // the last read ended (read(5)). Names are sorted: continuing after the
+    // last one sent keeps every other entry while the directory changes.
+    if (offset && offset != entry->dir_offset)
+        return reply_error(out, cap, tag, "bad dir offset", out_len);
+    size_t after = offset ? strlen(entry->dir_last) : 0;
+    const SfIndexEntry *last = NULL;
     size_t limit = cap - 11 < count ? cap - 11 : count;
     size_t pos = 11;
-    uint64_t stream = 0;
     out[4] = SF_P9_RREAD;
     store16(out + 5, tag);
     for (size_t i = 0; i < child_count; i++) {
+        const SfIndexEntry *e = &children[i];
+        size_t common = e->name_len < after ? e->name_len : after;
+        int order = memcmp(e->name, entry->dir_last, common);
+        if (order < 0 || (!order && after && e->name_len <= after))
+            continue;
         char child[SF_P9_PATH_MAX];
         size_t child_len = 0;
-        if (!append_component(entry->path, entry->path_len,
-                              children[i].name, children[i].name_len,
-                              child, &child_len))
+        if (!append_component(entry->path, entry->path_len, e->name,
+                              e->name_len, child, &child_len))
             return reply_error(out, cap, tag, "path too long", out_len);
         size_t start = pos;
-        if (!stat_for_path(session, out, cap, &pos, child, children[i].name,
-                           children[i].name_len)) {
-            if (start == 11)
-                return reply_error(out, cap, tag, "stat failed", out_len);
-            pos = start;
-            break;
-        }
-        if (stream < offset) {
-            stream += pos - start;
-            pos = start;
-            if (stream > offset)
-                return reply_error(out, cap, tag, "bad dir offset", out_len);
-            continue;
-        }
-        if (pos - 11 > limit) {
+        if (!stat_for_path(session, out, cap, &pos, child, e->name,
+                           e->name_len) ||
+            pos - 11 > limit) {
             pos = start;
             if (start == 11)
                 return reply_error(out, cap, tag, "count too small", out_len);
             break;
         }
+        last = e;
     }
     size_t data_len = pos - 11;
+    if (last) {
+        memcpy(entry->dir_last, last->name, last->name_len);
+        entry->dir_last[last->name_len] = 0;
+    }
+    entry->dir_offset = offset + data_len;
     size_t data_pos = 7;
     if (!put32(out, cap, &data_pos, (uint32_t)data_len))
         return false;
@@ -656,7 +658,6 @@ static bool handle_write(SfP9Session *session, Reader *r, uint8_t *out,
         if (!sf_index_stage_write(session->index, session->wal, entry->path,
                                   offset, data, count))
             return reply_error(out, cap, tag, "write failed", out_len);
-        entry->is_dir = false;
         entry->dirty = true;
     }
     size_t pos = 0;
@@ -701,12 +702,10 @@ static bool handle_create(SfP9Session *session, Reader *r, uint8_t *out,
         return reply_error(out, cap, tag, "bad create", out_len);
     SfP9Fid *entry = fid_find(session, fid);
     bool parent_dir = false;
-    if (!entry || entry->open || !entry->path_len ||
-        !fid_current(session, entry))
-        return reply_error(out, cap, tag,
-                           entry && entry->path_len ? "Stale file handle"
-                                                    : "bad fid",
-                           out_len);
+    if (!entry || entry->open || !entry->path_len)
+        return reply_error(out, cap, tag, "bad fid", out_len);
+    if (!fid_current(session, entry))
+        return reply_error(out, cap, tag, "Stale file handle", out_len);
     if (!sf_index_exists(session->index, entry->path, &parent_dir) ||
         !parent_dir)
         return reply_error(out, cap, tag, "bad fid", out_len);
@@ -714,6 +713,8 @@ static bool handle_create(SfP9Session *session, Reader *r, uint8_t *out,
     unsigned access = mode & 3u;
     if ((mode & ~(3u | SF_P9_OTRUNC)) || access > 2 || (dir && mode))
         return reply_error(out, cap, tag, "bad mode", out_len);
+    if (name_len > SF_P9_NAME_MAX)
+        return reply_error(out, cap, tag, "File name too long", out_len);
     char path[SF_P9_PATH_MAX];
     size_t path_len = 0;
     if (!append_component(entry->path, entry->path_len, name, name_len, path,
@@ -805,6 +806,8 @@ static const char *rename_target(SfP9Session *session, const SfP9Fid *entry,
     bool parent_dir = false, to_dir = false, busy = false;
     if (!strcmp(to, entry->path))
         return NULL;
+    if (*to_len - parent_len - 1 > SF_P9_NAME_MAX)
+        return "File name too long";
     if (!sf_index_exists(session->index, parent, &parent_dir))
         return "file does not exist";
     // Strings from the Linux v9fs error table, so its mount gets the errno.
@@ -836,17 +839,16 @@ static void invalidate_fid(SfP9Fid *entry)
     entry->fid = fid;
 }
 
-// Moves every fid naming from to to; fids naming the displaced target die.
-static void rename_fids(SfP9Session *session, const char *from,
-                        size_t from_len, const char *to, size_t to_len,
-                        uint64_t new_generation)
+// Moves the marked fids, those current on the old name, to to. Fids naming
+// the displaced target die; stale ones on the old name stay stale.
+static void rename_fids(SfP9Session *session, const bool *moved,
+                        const char *to, size_t to_len, uint64_t new_generation)
 {
     for (unsigned i = 0; i < SF_P9_MAX_FIDS; i++) {
         SfP9Fid *entry = &session->fids[i];
         if (!entry->used || !entry->path_len)
             continue;
-        if (entry->path_len == from_len &&
-            !memcmp(entry->path, from, from_len)) {
+        if (moved[i]) {
             memcpy(entry->path, to, to_len);
             entry->path[to_len] = 0;
             entry->path_len = to_len;
@@ -934,16 +936,19 @@ static bool handle_wstat(SfP9Session *session, Reader *r, uint8_t *out,
         }
     }
     if (name_len) {
-        char old[SF_P9_PATH_MAX];
-        size_t old_len = entry->path_len;
-        memcpy(old, entry->path, old_len + 1);
-        if (!sf_index_rename(session->index, session->wal, old, to, NULL,
-                             NULL))
+        bool moved[SF_P9_MAX_FIDS];
+        for (unsigned i = 0; i < SF_P9_MAX_FIDS; i++) {
+            const SfP9Fid *f = &session->fids[i];
+            moved[i] = f->used && !strcmp(f->path, entry->path) &&
+                       fid_current(session, f);
+        }
+        if (!sf_index_rename(session->index, session->wal, entry->path, to,
+                             NULL, NULL))
             return reply_error(out, cap, tag, "rename failed", out_len);
         // rename committed the path's session
         uint64_t new_generation = 0;
         (void)fid_generation(session, to, &new_generation);
-        rename_fids(session, old, old_len, to, to_len, new_generation);
+        rename_fids(session, moved, to, to_len, new_generation);
     }
     size_t pos = 0;
     if (!reply_start(out, cap, SF_P9_RWSTAT, tag, &pos))

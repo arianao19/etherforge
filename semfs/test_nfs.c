@@ -969,6 +969,10 @@ static void test_create_modes(const Fh *root)
     assert(make(root, "x", 2, 77, -1, &again) == OK && same_fh(&fh, &again));
     assert(make(root, "x", 2, 78, -1, NULL) == EXIST);
     assert(make(root, "u", 2, 77, -1, NULL) == EXIST);
+    // A file made after that one was removed is not the replay's.
+    assert(unlink_name(root, "x", false) == OK);
+    assert(make(root, "x", 1, 0, -1, NULL) == OK);
+    assert(make(root, "x", 2, 77, -1, NULL) == EXIST);
     // Directories.
     Fh dir;
     assert(make(root, "dir", 3, 0, -1, &dir) == OK);

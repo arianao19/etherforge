@@ -43,8 +43,6 @@ int sf_p9c_getattr(SfP9Client *c, const char *path, bool *is_dir,
                    uint64_t *size);
 int sf_p9c_readdir(SfP9Client *c, const char *path, SfP9Fill fill,
                    void *arg);
-// open(2) checks; O_TRUNC with write access empties the file (Topen OTRUNC).
-int sf_p9c_open(SfP9Client *c, const char *path, int flags);
 int sf_p9c_read(SfP9Client *c, const char *path, uint64_t offset, void *buf,
                 size_t len, size_t *got);
 // pwrite semantics; returns the bytes staged (len on success) or a negative
@@ -64,6 +62,7 @@ int sf_p9c_rename(SfP9Client *c, const char *from, const char *to,
 // sync (blank Twstat) and clunk. The sync is the durable point for writes.
 // A handle also names the connection generation, so a reconnect invalidates
 // handles from the old socket instead of letting them name a new fid.
+// O_TRUNC with write access empties the file (Topen OTRUNC).
 int sf_p9c_open_handle(SfP9Client *c, const char *path, int flags,
                        uint32_t *handle);
 int sf_p9c_read_handle(SfP9Client *c, uint32_t handle, uint64_t offset,

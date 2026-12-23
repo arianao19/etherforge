@@ -661,16 +661,11 @@ static int nfs_write(Call *c)
     // UNSTABLE stages in the path's session and is made durable by COMMIT.
     // DATA_SYNC and FILE_SYNC commit and flush before replying.
     else if (len) {
-        if (stable == UNSTABLE) {
-            if (!sf_index_stage_write(c->nfs->index, c->nfs->wal, obj.path,
-                                      offset, data, len))
-                status = write_error(c->nfs, obj.path, 0);
-        } else if (!sf_index_stage_write(c->nfs->index, c->nfs->wal, obj.path,
-                                         offset, data, len) ||
-                   !sf_index_session_commit(c->nfs->index, c->nfs->wal,
-                                            obj.path)) {
+        if (!sf_index_stage_write(c->nfs->index, c->nfs->wal, obj.path,
+                                  offset, data, len) ||
+            (stable != UNSTABLE &&
+             !sf_index_session_commit(c->nfs->index, c->nfs->wal, obj.path)))
             status = write_error(c->nfs, obj.path, 0);
-        }
     }
     put32(c->o, status);
     put_wcc(c->o, c->nfs, &pre, obj.path);
@@ -685,8 +680,11 @@ static int nfs_write(Call *c)
 static bool excl_match(const SfNfs *nfs, const char *path,
                        const uint8_t *verf)
 {
+    uint64_t generation = 0;
+    (void)sf_index_generation(nfs->index, path, &generation);
     for (unsigned i = 0; i < SF_NFS_EXCL_SLOTS; i++)
         if (nfs->excl[i].used && !strcmp(nfs->excl[i].path, path) &&
+            nfs->excl[i].generation == generation &&
             !memcmp(nfs->excl[i].verf, verf, 8))
             return true;
     return false;
@@ -698,6 +696,8 @@ static void excl_remember(SfNfs *nfs, const Obj *obj, const uint8_t *verf)
     nfs->excl_next = (nfs->excl_next + 1) % SF_NFS_EXCL_SLOTS;
     memcpy(slot->path, obj->path, obj->len + 1);
     memcpy(slot->verf, verf, 8);
+    slot->generation = 0;
+    (void)sf_index_generation(nfs->index, obj->path, &slot->generation);
     slot->used = true;
 }
 
@@ -769,16 +769,6 @@ static int make_node(Call *c, bool mkdir)
     return ACCEPT_SUCCESS;
 }
 
-static int nfs_create(Call *c)
-{
-    return make_node(c, false);
-}
-
-static int nfs_mkdir(Call *c)
-{
-    return make_node(c, true);
-}
-
 // REMOVE and RMDIR.
 static int unlink_node(Call *c, bool rmdir)
 {
@@ -815,16 +805,6 @@ static int unlink_node(Call *c, bool rmdir)
     put32(c->o, status);
     put_wcc(c->o, c->nfs, &pre, dir.path);
     return ACCEPT_SUCCESS;
-}
-
-static int nfs_remove(Call *c)
-{
-    return unlink_node(c, false);
-}
-
-static int nfs_rmdir(Call *c)
-{
-    return unlink_node(c, true);
 }
 
 static int nfs_rename(Call *c)
@@ -1027,16 +1007,6 @@ static int read_dir(Call *c, bool plus)
     return ACCEPT_SUCCESS;
 }
 
-static int nfs_readdir(Call *c)
-{
-    return read_dir(c, false);
-}
-
-static int nfs_readdirplus(Call *c)
-{
-    return read_dir(c, true);
-}
-
 typedef struct {
     uint64_t bsize, blocks, bfree, files, ffree;
 } DiskStat;
@@ -1198,13 +1168,13 @@ static int nfs_dispatch(Call *c, uint32_t proc)
     case 4: return nfs_access(c);
     case 6: return nfs_read(c);
     case 7: return nfs_write(c);
-    case 8: return nfs_create(c);
-    case 9: return nfs_mkdir(c);
-    case 12: return nfs_remove(c);
-    case 13: return nfs_rmdir(c);
+    case 8: return make_node(c, false);
+    case 9: return make_node(c, true);
+    case 12: return unlink_node(c, false);
+    case 13: return unlink_node(c, true);
     case 14: return nfs_rename(c);
-    case 16: return nfs_readdir(c);
-    case 17: return nfs_readdirplus(c);
+    case 16: return read_dir(c, false);
+    case 17: return read_dir(c, true);
     case 18: return nfs_fsstat(c);
     case 19: return nfs_fsinfo(c);
     case 20: return nfs_pathconf(c);

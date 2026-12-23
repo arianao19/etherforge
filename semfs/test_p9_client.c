@@ -376,11 +376,18 @@ static Script plain(void)
     return s;
 }
 
+static int open_close(const char *path, int flags)
+{
+    uint32_t handle = 0;
+    int rc = sf_p9c_open_handle(&client, path, flags, &handle);
+    return rc ? rc : sf_p9c_clunk_handle(&client, handle);
+}
+
 static void put_file(const char *path, const char *text)
 {
     int rc = sf_p9c_create(&client, path, false);
     assert(rc == 0 || rc == -EEXIST);
-    assert(sf_p9c_open(&client, path, O_WRONLY | O_TRUNC) == 0);
+    assert(open_close(path, O_WRONLY | O_TRUNC) == 0);
     assert(sf_p9c_write(&client, path, 0, text, strlen(text)) ==
            (int)strlen(text));
 }
@@ -466,18 +473,18 @@ static void test_operations(uint32_t msize)
     assert(file_is("/d/f", "hXl\0\0", 5));
     assert(sf_p9c_truncate(&client, "/d", 0) == -EISDIR);
     assert(sf_p9c_truncate(&client, "/none", 0) == -ENOENT);
-    assert(sf_p9c_open(&client, "/d/f", O_RDONLY | O_TRUNC) == 0);
+    assert(open_close("/d/f", O_RDONLY | O_TRUNC) == 0);
     assert(file_is("/d/f", "hXl\0\0", 5));
-    assert(sf_p9c_open(&client, "/d/f", O_RDWR) == 0);
+    assert(open_close("/d/f", O_RDWR) == 0);
     assert(file_is("/d/f", "hXl\0\0", 5));
-    assert(sf_p9c_open(&client, "/d/f", O_WRONLY | O_TRUNC) == 0);
+    assert(open_close("/d/f", O_WRONLY | O_TRUNC) == 0);
     assert(file_is("/d/f", "", 0));
     put_file("/d/f", "abc");
-    assert(sf_p9c_open(&client, "/d/f", O_RDWR | O_TRUNC) == 0);
+    assert(open_close("/d/f", O_RDWR | O_TRUNC) == 0);
     assert(file_is("/d/f", "", 0));
-    assert(sf_p9c_open(&client, "/d", O_RDONLY) == 0);
-    assert(sf_p9c_open(&client, "/d", O_WRONLY) == -EISDIR);
-    assert(sf_p9c_open(&client, "/none", O_RDONLY) == -ENOENT);
+    assert(open_close("/d", O_RDONLY) == 0);
+    assert(open_close("/d", O_WRONLY) == -EISDIR);
+    assert(open_close("/none", O_RDONLY) == -ENOENT);
 
     // The largest file crosses msize on both write and read.
     static uint8_t big[SF_INLINE_MAX];
@@ -648,7 +655,7 @@ static int op_rename(void)
 
 static int op_trunc(void)
 {
-    return sf_p9c_open(&client, "/f", O_WRONLY | O_TRUNC);
+    return open_close("/f", O_WRONLY | O_TRUNC);
 }
 
 static Script at(uint8_t type, int nth, int mode)
@@ -678,8 +685,16 @@ static void test_malformed(void)
     expect_broken(at(SF_P9_TREAD, 0, M_STAT_SIZE), op_list);
     expect_broken(at(SF_P9_TSTAT, 0, M_STAT_SIZE), op_stat);
     expect_broken(at(SF_P9_TSTAT, 0, M_STAT_TRAILING), op_stat);
-    // The write is on disk, but without its Rclunk it is not reported done.
-    expect_broken(at(SF_P9_TCLUNK, 4, M_CLUNK_ERROR), op_write);
+    // A refused clunk (a failed commit) fails its call only: the fid is gone
+    // either way (clunk(5)), and other handles stay open.
+    pid_t refused = start(at(SF_P9_TCLUNK, 1, M_CLUNK_ERROR), 2000, NULL);
+    assert(sf_p9c_create(&client, "/f", false) == 0);
+    uint32_t held = 0;
+    assert(sf_p9c_open_handle(&client, "/f", O_RDWR, &held) == 0);
+    assert(op_write() == -EIO && client.fd >= 0);
+    assert(sf_p9c_write_handle(&client, held, 0, "ok", 2) == 2);
+    assert(sf_p9c_clunk_handle(&client, held) == 0);
+    stop(refused);
 
     // A refused handshake leaves the client unconnected.
     Script oversize = at(SF_P9_TSTAT, 0, M_OVERSIZE);
@@ -752,7 +767,7 @@ static void test_peer_close(void)
 #ifndef _WIN32 // POSIX fd numbering: the lowest free one
     int saved = dup(0);
     assert(saved > 0 && close(0) == 0);
-    pid = start(at(SF_P9_TCLUNK, 0, M_CLUNK_ERROR), 2000, NULL);
+    pid = start(at(SF_P9_TCLUNK, 0, M_DIE), 2000, NULL);
     assert(client.fd == 0);
     assert(sf_p9c_create(&client, "/f", false) == -EIO && client.fd < 0);
     assert(fcntl(0, F_GETFD) < 0 && errno == EBADF);
@@ -805,7 +820,7 @@ static void test_fuzz(unsigned rounds)
             memset(&l, 0, sizeof l);
             (void)sf_p9c_readdir(&client, "/d", collect, &l);
             (void)sf_p9c_getattr(&client, "/d/f", &is_dir, &size);
-            (void)sf_p9c_open(&client, "/d/f", O_WRONLY | O_TRUNC);
+            (void)open_close("/d/f", O_WRONLY | O_TRUNC);
             (void)sf_p9c_rename(&client, "/d/f", "/d/g", false);
             rc = sf_p9c_unlink(&client, "/d/g");
             assert(rc <= 0);
@@ -920,7 +935,22 @@ static void test_semfsd(void)
     char sock[sizeof wal + 5];
     snprintf(sock, sizeof sock, "%s.sock", wal);
     sf_p9c_init(&client, sock, 5000);
+    // A peer's file with a name no client path can hold is left out.
+    static SfIndex index;
+    SfWal log;
+    char name[SF_P9_NAME_MAX + 8] = "/long/";
+    memset(name + 6, 'n', sizeof name - 7);
+    assert(strlen(name) == SF_P9_NAME_MAX + 7);
+    assert(sf_wal_open(&log, wal, true, true) && sf_index_load(&index, &log));
+    assert(sf_index_write(&index, &log, name, 0, "x", 1, NULL) &&
+           sf_index_write(&index, &log, "/long/a", 0, "x", 1, NULL) &&
+           sf_index_write(&index, &log, "/long/z", 0, "x", 1, NULL) &&
+           sf_wal_close(&log));
     pid_t pid = spawn_semfsd(wal, sock);
+    Listing l;
+    memset(&l, 0, sizeof l);
+    assert(sf_p9c_readdir(&client, "/long", collect, &l) == 0 &&
+           l.count == 2 && !strcmp(l.names[1], "z"));
     assert(sf_p9c_create(&client, "/notes", true) == 0);
     put_file("/notes/a", "kept");
     // The daemon dies: the call in flight fails, the next finds no server.

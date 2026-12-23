@@ -9,6 +9,7 @@ enum {
     SF_P9_MAX_FIDS = 32,
     SF_P9_OTRUNC = 0x10,
     SF_P9_PATH_MAX = 1024,
+    SF_P9_NAME_MAX = 255, // what the kernels' clients accept
     SF_P9_NOTAG = 0xffff
 };
 #define SF_P9_NOFID UINT32_C(0xffffffff)
@@ -57,6 +58,8 @@ typedef struct {
     uint64_t generation;
     char path[SF_P9_PATH_MAX];
     size_t path_len;
+    uint64_t dir_offset; // where the next directory read continues,
+    char dir_last[SF_P9_PATH_MAX]; // after this name
 } SfP9Fid;
 
 typedef struct {

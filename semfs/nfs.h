@@ -26,6 +26,7 @@ enum {
 typedef struct {
     char path[SF_NFS_PATH_MAX];
     uint8_t verf[8];
+    uint64_t generation; // of the file it made; a later one is not its replay
     bool used;
 } SfNfsExcl;
 

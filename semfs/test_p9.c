@@ -430,16 +430,28 @@ static void test_request_edges(void)
     assert(value_is("/d/x", "abc"));
     // Paths at SF_P9_PATH_MAX - 1 bytes are valid for create, walk and
     // rename; one byte more is refused.
-    static char name[SF_P9_PATH_MAX];
-    memset(name, 'L', SF_P9_PATH_MAX - 2);
-    walk(1, 47, NULL, 0, 0, 83);
-    create_fid(47, name, 0644, 1, true, 83);
-    const char *long_name[] = {name};
-    walk(1, 48, long_name, 1, 1, 84);
-    name[0] = 'M';
-    wstat_fid(47, name, UINT64_MAX, true, 85);
-    name[SF_P9_PATH_MAX - 2] = 'L';
-    walk(1, 49, long_name, 1, 0, 86);
+    static char dir[SF_P9_PATH_MAX], name[SF_P9_NAME_MAX + 1];
+    memset(name, 'd', SF_P9_NAME_MAX);
+    for (int i = 0; i < 3; i++) {
+        size_t at = strlen(dir);
+        snprintf(dir + at, sizeof dir - at, "/%s", name);
+        assert(sf_index_create(session.index, session.wal, dir, true, NULL));
+    }
+    const char *deep[] = {name, name, name};
+    walk(1, 47, deep, 3, 3, 83);
+    walk(47, 48, NULL, 0, 0, 83);
+    walk(47, 49, NULL, 0, 0, 83);
+    static char last[SF_P9_NAME_MAX + 1];
+    memset(last, 'L', SF_P9_PATH_MAX - 2 - strlen(dir));
+    create_fid(47, last, 0644, 1, true, 83);
+    const char *long_name[] = {last};
+    walk(48, 48, long_name, 1, 1, 84);
+    last[0] = 'M';
+    wstat_fid(47, last, UINT64_MAX, true, 85);
+    last[SF_P9_PATH_MAX - 2 - strlen(dir)] = 'L';
+    walk(49, 49, long_name, 1, 0, 86);
+    create_fid(49, last, 0644, 1, false, 86);
+    clunk(49, 87);
     for (uint32_t fid = 40; fid <= 48; fid++)
         if (fid != 43)
             clunk(fid, 87);
@@ -643,6 +655,91 @@ static void test_stale_fids(void)
     expect_rerror("Stale file handle");
     clunk_on(&other, 62, 415);
     assert(value_is("/y", "src"));
+}
+
+// A fid that went stale stays stale when the new file at its path is renamed.
+static void test_stale_fid_rename(void)
+{
+    assert(sf_index_write(session.index, session.wal, "/sr", 0, "old", 3,
+                          NULL));
+    const char *path[] = {"sr"};
+    walk(1, 60, path, 1, 1, 420);
+    open_fid(60, 2, true);
+    walk(1, 61, path, 1, 1, 421);
+    remove_fid(61, true, 422);
+    assert(sf_index_write(session.index, session.wal, "/sr", 0, "new", 3,
+                          NULL));
+    walk(1, 61, path, 1, 1, 423);
+    wstat_fid(61, "sr2", UINT64_MAX, true, 424);
+    write_fid(60, 0, "BAD", 3, false, 425);
+    expect_rerror("Stale file handle");
+    stat_fid(61, "sr2", false, 3, 0644u, 426);
+    assert(value_is("/sr2", "new"));
+    clunk(60, 427);
+    clunk(61, 428);
+}
+
+// A listing goes on after the last name sent, whatever was removed or added
+// before it; only offset 0 and the end of the last read are valid.
+static void test_changing_directory(void)
+{
+    char path[32];
+    for (int i = 0; i < 12; i++) {
+        snprintf(path, sizeof path, "/dl/f%02d", i);
+        assert(sf_index_write(session.index, session.wal, path, 0, "x", 1,
+                              NULL));
+    }
+    const char *dir[] = {"dl"};
+    walk(1, 60, dir, 1, 1, 430);
+    open_fid(60, 0, true);
+    const uint8_t *data = NULL;
+    size_t len = 0;
+    uint64_t offset = 0;
+    int next = 0;
+    for (;;) {
+        read_fid(60, offset, 200, &data, &len, 431);
+        if (!len)
+            break;
+        for (size_t at = 0; at < len; at += 2u + le16_test(data + at)) {
+            char name[8];
+            snprintf(name, sizeof name, "f%02d", next++);
+            assert(le16_test(data + at + 41) == 3 &&
+                   !memcmp(data + at + 43, name, 3));
+        }
+        if (!offset) {
+            assert(sf_index_remove(session.index, session.wal, "/dl/f00",
+                                   NULL));
+            assert(sf_index_write(session.index, session.wal, "/dl/a-longer",
+                                  0, "x", 1, NULL));
+        }
+        offset += len;
+    }
+    assert(next == 12);
+    read_error(60, offset - 1, 200, 432);
+    read_fid(60, 0, 200, &data, &len, 433);
+    assert(len && !memcmp(data + 43, "a-longer", 8));
+    clunk(60, 434);
+}
+
+// No kernel client can name more than 255 bytes: such a file would be stuck.
+static void test_long_names(void)
+{
+    char name[SF_P9_NAME_MAX + 2];
+    memset(name, 'n', sizeof name - 1);
+    name[sizeof name - 1] = 0;
+    const char *none[1] = {NULL};
+    walk(1, 60, none, 0, 0, 440);
+    create_fid(60, name, 0644, 1, false, 441);
+    expect_rerror("File name too long");
+    assert(sf_index_write(session.index, session.wal, "/short", 0, "x", 1,
+                          NULL));
+    rename_case("short", NULL, name, UINT64_MAX, "File name too long");
+    name[SF_P9_NAME_MAX] = 0;
+    rename_case("short", NULL, name, UINT64_MAX, NULL);
+    create_fid(60, "opened", 0644, 1, true, 442);
+    create_fid(60, "again", 0644, 1, false, 443); // no longer a directory
+    expect_rerror("bad fid");
+    clunk(60, 444);
 }
 
 // Tremove of a file that has v2 history and a v3 write must delete it and
@@ -1003,6 +1100,9 @@ int main(void)
     test_request_edges();
     test_sequences();
     test_stale_fids();
+    test_stale_fid_rename();
+    test_changing_directory();
+    test_long_names();
     test_remove_v2_history();
     assert(sf_wal_close(&wal));
     assert(unlink(tmp) == 0);
