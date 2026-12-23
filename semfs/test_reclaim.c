@@ -257,8 +257,8 @@ static void test_horizon_compaction(void)
     assert(sf_index_read(&index, "/k", 0, got, sizeof got, &ngot) == 0 &&
            ngot == 5 && !memcmp(got, "ccccc", 5));
 
-    // Horizon 2 covers V: compaction turns it into a NOOP (still v3), replay
-    // and a delayed node still show only W.
+    // Horizon 2 covers V. It says what this node has, not what its peers
+    // have: V stays, and a delayed node ends with W alone.
     h.lamport = 2;
     assert(sf_wal_append_stamped(&wal, &h, SF_WAL_HORIZON, NULL, 0, NULL, 0,
                                  NULL));
@@ -268,7 +268,7 @@ static void test_horizon_compaction(void)
     assert(sf_index_compact(&index, &wal, path));
     assert(sf_wal_read(&wal, seq_v, rec, sizeof rec, &len) &&
            sf_wal_parse_record(rec, len, &op, NULL, NULL, NULL, NULL, NULL) &&
-           op == SF_WAL_NOOP && rec[4] == 3);
+           op == SF_WAL_PUT && rec[4] == 3);
     assert(sf_index_read(&index, "/k", 0, got, sizeof got, &ngot) == 0 &&
            ngot == 5 && !memcmp(got, "ccccc", 5));
 
@@ -293,6 +293,111 @@ static void test_horizon_compaction(void)
     assert(sf_wal_close(&wal) && unlink(path) == 0);
     sf_index_free(&dindex);
     assert(sf_wal_close(&dwal) && unlink(delayed_path) == 0);
+}
+
+static void start_nodes(void)
+{
+    for (unsigned i = 0; i < NODES; i++) {
+        fresh_file(nodes[i].path, "node");
+        open_node(i);
+        for (unsigned j = 0; j < NODES; j++)
+            nodes[i].cursor[j] = 1;
+    }
+}
+
+static void stop_nodes(void)
+{
+    for (unsigned i = 0; i < NODES; i++) {
+        sf_index_free(&nodes[i].index);
+        assert(sf_wal_close(&nodes[i].wal) && unlink(nodes[i].path) == 0);
+    }
+}
+
+// What a node logs when it collects its tombstones up to lamport.
+static void collect_at(Node *n, uint64_t lamport)
+{
+    SfStamp h = {0, 0, lamport};
+    assert(sf_wal_append_stamped(&n->wal, &h, SF_WAL_HORIZON, NULL, 0, NULL, 0,
+                                 NULL));
+    assert(sf_index_load(&n->index, &n->wal));
+    n->index.gc_candidate = 0;
+}
+
+// Deletes collected and compacted here still reach a peer that has not had
+// them: nothing deleted comes back there.
+static void test_compact_lagging_peer(void)
+{
+    static const uint8_t tag[] = "t/y\0old";
+    start_nodes();
+    Node *a = &nodes[0], *b = &nodes[1];
+    assert(sf_index_write(&a->index, &a->wal, "/x", 0, "1", 1, NULL) &&
+           sf_index_write(&a->index, &a->wal, "/y", 0, "1", 1, NULL) &&
+           sf_index_write(&a->index, &a->wal, "/z", 0, "1", 1, NULL) &&
+           sf_index_commit(&a->index, &a->wal, SF_WAL_PUT, tag, 7, NULL, 0,
+                           NULL));
+    deliver(1, 0);
+    // The last delete is kept anyway, for the watermark.
+    assert(sf_index_remove(&a->index, &a->wal, "/x", NULL) &&
+           sf_index_commit(&a->index, &a->wal, SF_WAL_DELETE, tag, 7, NULL, 0,
+                           NULL) &&
+           sf_index_remove(&a->index, &a->wal, "/z", NULL));
+    collect_at(a, a->index.lamport);
+    assert(sf_index_compact(&a->index, &a->wal, a->path));
+    deliver(1, 0);
+    for (unsigned i = 0; i < 2; i++) {
+        bool is_dir;
+        SfIndexRef ref;
+        size_t count = 9;
+        assert(!sf_index_exists(&nodes[i].index, "/x", &is_dir) &&
+               sf_index_exists(&nodes[i].index, "/y", &is_dir));
+        assert(sf_index_tags(&nodes[i].index, "/y", &ref, 1, &count) &&
+               !count);
+    }
+    assert(sf_index_vv(&a->index, 100) == sf_index_vv(&b->index, 100));
+    stop_nodes();
+}
+
+// A rename accepted near the memory cap stays under it, or the log would not
+// load again: old name collected here, new name with a full head list.
+static void test_rename_under_cap(void)
+{
+    start_nodes();
+    Node *a = &nodes[0], *b = &nodes[1], *c = &nodes[2];
+    assert(sf_index_write(&a->index, &a->wal, "/a", 0, "v", 1, NULL));
+    deliver(2, 0);
+    assert(sf_index_remove(&c->index, &c->wal, "/a", NULL));
+    uint64_t gone = c->index.lamport;
+    assert(sf_index_write(&c->index, &c->wal, "/b", 0, "c", 1, NULL) &&
+           sf_index_write(&a->index, &a->wal, "/b", 0, "a", 1, NULL));
+    deliver(1, 0);
+    deliver(1, 2);
+    collect_at(b, gone);
+    assert(sf_index_rename(&a->index, &a->wal, "/a", "/b", NULL, NULL));
+    uint64_t seq = b->cursor[0], tip = b->wal.next_seq, used;
+    static uint8_t record[SF_WAL_RECORD_MAX];
+    size_t len = 0;
+    unsigned accepted = 0, refused = 0;
+    assert(seq == a->wal.next_seq - 1 &&
+           sf_wal_read(&a->wal, seq, record, sizeof record, &len));
+    used = b->index.mem_used;
+    for (uint64_t room = 0; room < 2048; room += 32) {
+        b->index.mem_cap = used + room;
+        if (sf_index_commit_remote(&b->index, &b->wal, record, len) !=
+            SF_INDEX_REMOTE_APPLIED) {
+            refused++;
+            assert(b->wal.next_seq == tip && b->index.mem_used == used);
+            continue;
+        }
+        accepted++;
+        assert(b->index.mem_used <= b->index.mem_cap);
+        assert(sf_wal_truncate(&b->wal, tip));
+        b->index.mem_cap = UINT64_C(64) << 20;
+        assert(sf_index_load(&b->index, &b->wal));
+        b->index.gc_candidate = 0;
+        used = b->index.mem_used;
+    }
+    assert(accepted && refused);
+    stop_nodes();
 }
 
 static void test_reclaim_cut(void)
@@ -449,6 +554,8 @@ static void test_rename_histories(void)
 int main(void)
 {
     test_horizon_compaction();
+    test_compact_lagging_peer();
+    test_rename_under_cap();
     test_reclaim_cut();
     test_rename_histories();
     puts("reclaim tests passed");

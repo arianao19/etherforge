@@ -414,18 +414,11 @@ static void parent_path(const Obj *obj, Obj *out)
 }
 
 // Why an index write failed: frozen node, full index, or I/O.
-static uint32_t write_error(const SfNfs *nfs, const char *path,
-                            size_t value_len)
+static uint32_t write_error(const SfNfs *nfs)
 {
     if (nfs->index->frozen)
         return NFS3ERR_ROFS;
-    uint8_t key[SF_WAL_KEY_MAX];
-    size_t len = strlen(path);
-    key[0] = 'p';
-    memcpy(key + 1, path, len);
-    if (!sf_index_can_apply(nfs->index, SF_WAL_PUT, key, len + 1, value_len))
-        return NFS3ERR_NOSPC;
-    return NFS3ERR_IO;
+    return nfs->index->full ? NFS3ERR_NOSPC : NFS3ERR_IO;
 }
 
 static bool dir_empty(const SfNfs *nfs, const char *path)
@@ -519,7 +512,7 @@ static int nfs_setattr(Call *c)
     else if (sattr.set_size &&
              !sf_index_truncate(c->nfs->index, c->nfs->wal, obj.path,
                                 sattr.size, NULL))
-        status = write_error(c->nfs, obj.path, 0);
+        status = write_error(c->nfs);
     put32(c->o, status);
     put_wcc(c->o, c->nfs, &pre, obj.path);
     return ACCEPT_SUCCESS;
@@ -663,7 +656,7 @@ static int nfs_write(Call *c)
                                   offset, data, len) ||
             (stable != UNSTABLE &&
              !sf_index_session_commit(c->nfs->index, c->nfs->wal, obj.path)))
-            status = write_error(c->nfs, obj.path, 0);
+            status = write_error(c->nfs);
     }
     put32(c->o, status);
     put_wcc(c->o, c->nfs, &pre, obj.path);
@@ -741,7 +734,7 @@ static int make_node(Call *c, bool mkdir)
             status = NFS3ERR_EXIST;
         else if (!sf_index_create(c->nfs->index, c->nfs->wal, obj.path, true,
                                   NULL))
-            status = write_error(c->nfs, obj.path, 0);
+            status = write_error(c->nfs);
     } else if (exists) {
         // UNCHECKED opens an existing file; EXCLUSIVE accepts its own replay.
         if (obj.is_dir || how == CREATE_GUARDED ||
@@ -749,14 +742,14 @@ static int make_node(Call *c, bool mkdir)
             status = NFS3ERR_EXIST;
     } else if (!sf_index_create(c->nfs->index, c->nfs->wal, obj.path, false,
                                 NULL)) {
-        status = write_error(c->nfs, obj.path, 0);
+        status = write_error(c->nfs);
     } else if (how == CREATE_EXCLUSIVE) {
         excl_remember(c->nfs, &obj, verf);
     }
     if (!status && sattr.set_size &&
         !sf_index_truncate(c->nfs->index, c->nfs->wal, obj.path, sattr.size,
                            NULL))
-        status = write_error(c->nfs, obj.path, 0);
+        status = write_error(c->nfs);
     put32(c->o, status);
     if (!status) {
         put32(c->o, 1);
@@ -798,7 +791,7 @@ static int unlink_node(Call *c, bool rmdir)
     } else if (rmdir && !dir_empty(c->nfs, obj.path)) {
         status = NFS3ERR_NOTEMPTY;
     } else if (!sf_index_remove(c->nfs->index, c->nfs->wal, obj.path, NULL)) {
-        status = write_error(c->nfs, obj.path, 0);
+        status = write_error(c->nfs);
     }
     put32(c->o, status);
     put_wcc(c->o, c->nfs, &pre, dir.path);
@@ -850,7 +843,7 @@ static int nfs_rename(Call *c)
         status = NFS3ERR_XDEV;
     } else if (!sf_index_rename(c->nfs->index, c->nfs->wal, from.path, to.path,
                                 NULL, NULL)) {
-        status = write_error(c->nfs, to.path, 0);
+        status = write_error(c->nfs);
     }
     put32(c->o, status);
     put_wcc(c->o, c->nfs, &from_pre, from_dir.path);

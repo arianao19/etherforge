@@ -1784,6 +1784,18 @@ int main(int argc, char **argv)
     test_commit(&root);
     test_fuzz(&root, rounds);
     test_big_stamp(&root);
+    // A full index is "no space", not an I/O error.
+    uint64_t cap = index_store.mem_cap;
+    index_store.mem_cap = index_store.mem_used;
+    uint32_t status = OK;
+    for (unsigned i = 0; i < 4096 && status == OK; i++) {
+        char name[16];
+        snprintf(name, sizeof name, "full%u", i);
+        Fh made;
+        status = make(&root, name, 1, 0, -1, &made);
+    }
+    assert(status == 28); // NFS3ERR_NOSPC
+    index_store.mem_cap = cap;
     assert(sf_wal_close(&wal));
     assert(unlink(tmp) == 0);
     puts("test_nfs: ok");

@@ -1877,29 +1877,28 @@ static void free_reachable(CompactCtx *c)
 // every node has it and it always goes). Rename tombstones follow the same
 // rule: at or below the horizon nothing can lose to them any more. Chunk
 // records are kept unless a reclaim proves the cut cannot reach them.
-static bool compact_keep(void *ctx, unsigned version, const uint8_t *record,
-                         size_t record_len, unsigned op, const SfStamp *stamp,
-                         const uint8_t *key, size_t key_len)
+static bool compact_keep(void *ctx, unsigned version, unsigned op,
+                         const SfStamp *stamp, const uint8_t *key,
+                         size_t key_len)
 {
-    (void)record;
-    (void)record_len;
     CompactCtx *c = ctx;
     SfIndex *index = c->index;
     if (op == SF_WAL_DELETE && stamp->lamport == index->gc_watermark)
         return true;
-    if (version == 3) {
-        if (op == SF_WAL_PUT && key_len == 1 && key[0] == 'c') {
-            if (!c->reclaim)
-                return true;
-            int oi = origin_slot(index, stamp->origin);
-            return oi >= 0 && stamp->oseq && stamp->oseq <= index->vv[oi] &&
-                   stamp->oseq <= index->dot_cap[oi] && c->reach[oi] &&
-                   c->reach[oi][stamp->oseq - 1];
-        }
-        return head_has_stamp(find_slot(index, key, key_len), stamp, 3) ||
-               (!c->reclaim && stamp->lamport > index->gc_horizon);
+    // A peer that is behind may still need what this node has collected;
+    // only reclaim has proof that every peer has it.
+    if (version == 3 && !c->reclaim)
+        return true;
+    if (version == 3 && op == SF_WAL_PUT && key_len == 1 && key[0] == 'c') {
+        int oi = origin_slot(index, stamp->origin);
+        return oi >= 0 && stamp->oseq && stamp->oseq <= index->vv[oi] &&
+               stamp->oseq <= index->dot_cap[oi] && c->reach[oi] &&
+               c->reach[oi][stamp->oseq - 1];
     }
-    return head_has_stamp(find_slot(index, key, key_len), stamp, 2);
+    const SfIndexSlot *slot = find_slot(index, key, key_len);
+    return head_has_stamp(slot, stamp, version) ||
+           (!c->reclaim && op == SF_WAL_DELETE &&
+            (!slot || slot_find_v2_head(slot) < 0));
 }
 
 // Slots GC must keep. When droppable tombstones go depends on when the
@@ -2076,6 +2075,8 @@ bool sf_index_load(SfIndex *index, SfWal *wal)
 bool sf_index_can_apply(const SfIndex *index, unsigned op, const uint8_t *key,
                         size_t key_len, size_t value_len)
 {
+    if (op == SF_WAL_NOOP) // only marks the writer
+        return index && !key_len && !value_len;
     return index && (op == SF_WAL_PUT || op == SF_WAL_DELETE) &&
            !(op == SF_WAL_DELETE && value_len) && valid_key(key, key_len);
 }
@@ -2860,8 +2861,12 @@ static bool apply_reserve(SfIndex *index, unsigned version,
                 !(r->kill_heads[i] = index_alloc(index, (size_t)delta)))
                 goto full;
             reserved_heads += delta;
-        } else if (ver.kills[i].kind != 'd' && !heads_reserve(index, kslot)) {
-            goto full;
+        } else if (ver.kills[i].kind != 'd') {
+            index->mem_used += reserved_heads;
+            bool room = heads_reserve(index, kslot);
+            index->mem_used -= reserved_heads;
+            if (!room)
+                goto full;
         }
     }
     SfIndexSlot *slot = find_slot(index, key, key_len);
@@ -2875,9 +2880,12 @@ static bool apply_reserve(SfIndex *index, unsigned version,
                (version == 3 ||
                 (slot_find_v2_head(slot) < 0 &&
                  !(slot->has_v2_kill &&
-                   stamp_le_lamport_origin(stamp, &slot->v2_kill)))) &&
-               !heads_reserve(index, slot)) {
-        goto full;
+                   stamp_le_lamport_origin(stamp, &slot->v2_kill))))) {
+        index->mem_used += reserved_heads;
+        bool room = heads_reserve(index, slot);
+        index->mem_used -= reserved_heads;
+        if (!room)
+            goto full;
     }
     return true;
 full:
@@ -2913,8 +2921,11 @@ static bool append_apply_version(SfIndex *index, SfWal *wal,
                        value_len, &res) &&
         (!res.full || !collect(index, wal, 1) ||
          !apply_reserve(index, version, stamp, op, key, key_len, value,
-                        value_len, &res)))
+                        value_len, &res))) {
+        index->full = res.full;
         return false;
+    }
+    index->full = false;
     uint64_t seq = 0, rec_off = wal->valid_end;
     if (!sf_wal_append_version(wal, version, stamp, op, key, key_len, value,
                                value_len, &seq)) {

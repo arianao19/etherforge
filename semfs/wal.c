@@ -788,7 +788,7 @@ bool sf_wal_compact_to(SfWal *wal, const char *path, SfWalKeep keep,
         unsigned version = record[4];
         if ((version == 2 || version == 3) &&
             (op == SF_WAL_PUT || op == SF_WAL_DELETE) &&
-            !keep(ctx, version, record, len, op, &stamp, key, key_len)) {
+            !keep(ctx, version, op, &stamp, key, key_len)) {
             memcpy(noop, record, SF_WAL_HEADER_V2);
             noop[4] = (uint8_t)version;
             noop[5] = SF_WAL_NOOP;

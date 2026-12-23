@@ -113,6 +113,7 @@ struct SfIndex {
     uint64_t gc_candidate; // horizon to log before the next compaction
     uint64_t gc_watermark; // highest stamp of a dropped tombstone
     bool frozen;           // refuse local writes (node not yet synced)
+    bool full;             // the last write was refused for lack of memory
 };
 typedef struct SfIndex SfIndex;
 
