@@ -172,6 +172,7 @@ typedef struct {
     unsigned link_count;
     Member members[SF_INDEX_ORIGINS_MAX];
     unsigned member_count;
+    bool wal_failed; // logged once
     uint64_t durable_seq; // WAL fsynced through here; peers see no more
     uint64_t next_durable; // earliest next flush while sessions are staging
     bool auth_on;
@@ -750,7 +751,6 @@ static bool daemon_init(Daemon *daemon, const Options *options)
         daemon->nfs_clients[i].fd = -1;
     if (!sf_wal_open(&daemon->wal, options->wal_path, true, true))
         return false;
-    bool fresh = daemon->wal.next_seq == 1;
     if (options->index_mem)
         sf_index_init_mem(&daemon->index, options->index_mem);
     if (!sf_index_load(&daemon->index, &daemon->wal)) {
@@ -758,39 +758,27 @@ static bool daemon_init(Daemon *daemon, const Options *options)
         return false;
     }
     if (options->sync_port) {
-        // Announce our origin from the first heartbeat; a node with no
-        // history writes only after catching up, so its stamps are never
-        // below a horizon its peers already collected at.
+        // Announce our origin from the first heartbeat; a node that has not
+        // written yet does so only after catching up, so its stamps are never
+        // below a horizon its peers already collected at. A killed run may
+        // have left records that are read back but not on disk: sync them
+        // before they count as durable.
         daemon->index.gc_candidate = 0;
-        daemon->index.frozen = fresh;
         if (!sf_index_ensure_self(&daemon->index, &daemon->wal) ||
-            !open_sync(daemon, options)) {
-            if (daemon->epoch_fd >= 0)
-                close(daemon->epoch_fd);
-            sf_wal_close(&daemon->wal);
+            !sf_wal_sync(&daemon->wal) || !open_sync(daemon, options)) {
+            daemon_stop(daemon);
             return false;
         }
+        daemon->index.frozen =
+            !sf_index_vv(&daemon->index, daemon->index.self) &&
+            !sf_index_vv(&daemon->index, 0);
         daemon->durable_seq = daemon->wal.next_seq - 1;
     }
-    daemon->listen_fd = sf_p9_listen(options->socket_path);
-    if (daemon->listen_fd < 0 || !set_nonblocking(daemon->listen_fd)) {
-        if (daemon->listen_fd >= 0) {
-            close(daemon->listen_fd);
-            unlink(options->socket_path);
-        }
-        if (daemon->sync_fd >= 0)
-            close(daemon->sync_fd);
-        if (daemon->epoch_fd >= 0)
-            close(daemon->epoch_fd);
-        if (daemon->bulk_listen >= 0)
-            close(daemon->bulk_listen);
-        daemon->sync_fd = daemon->epoch_fd = daemon->bulk_listen = -1;
-        sf_wal_close(&daemon->wal);
-        return false;
-    }
     daemon->socket_path = options->socket_path;
-    if (options->nfs_port &&
-        !nfs_open(daemon, options->nfs_port, options->wal_path)) {
+    daemon->listen_fd = sf_p9_listen(options->socket_path);
+    if (daemon->listen_fd < 0 || !set_nonblocking(daemon->listen_fd) ||
+        (options->nfs_port &&
+         !nfs_open(daemon, options->nfs_port, options->wal_path))) {
         daemon_stop(daemon);
         return false;
     }
@@ -878,10 +866,6 @@ static void accept_clients(Daemon *daemon)
                 continue;
             return;
         }
-#ifdef SO_NOSIGPIPE
-        int one = 1;
-        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
-#endif
         if (!set_nonblocking(fd) ||
             !sf_p9_init(&client->session, &daemon->wal,
                         &daemon->index)) {
@@ -928,12 +912,6 @@ static bool client_read(DaemonClient *client)
         if (client->request_len < 4) {
             want = 4 - client->request_len;
         } else {
-            if (!client->request_expected &&
-                !client_process_frame(client))
-                return false;
-            if (!client->request_expected ||
-                client->request_len >= client->request_expected)
-                break;
             want = client->request_expected - client->request_len;
         }
         ssize_t got = recv(client->fd, client->request + client->request_len,
@@ -960,15 +938,8 @@ static bool client_read(DaemonClient *client)
 static bool client_write(DaemonClient *client)
 {
     while (client->response_sent < client->response_len) {
-        ssize_t sent;
-#ifdef MSG_NOSIGNAL
-        sent = send(client->fd, client->response + client->response_sent,
-                    client->response_len - client->response_sent,
-                    MSG_NOSIGNAL);
-#else
-        sent = send(client->fd, client->response + client->response_sent,
-                    client->response_len - client->response_sent, 0);
-#endif
+        ssize_t sent = send(client->fd, client->response + client->response_sent,
+                            client->response_len - client->response_sent, 0);
         if (sent < 0 && errno == EINTR)
             continue;
         if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
@@ -993,10 +964,6 @@ static void nfs_accept(Daemon *daemon)
         int fd = accept(daemon->nfs_fd, NULL, NULL);
         if (fd < 0)
             return;
-#ifdef SO_NOSIGPIPE
-        int one = 1;
-        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
-#endif
         if (!set_nonblocking(fd)) {
             close(fd);
             continue;
@@ -1040,16 +1007,13 @@ static bool nfs_read(Daemon *daemon, NfsClient *client)
         uint8_t *dst = in_mark ? client->mark + client->mark_len
                                : client->call + client->call_len;
         size_t want = in_mark ? 4 - client->mark_len : client->frag_left;
-        ssize_t got = 0;
-        if (want) {
-            got = recv(client->fd, dst, want, 0);
-            if (got < 0 && errno == EINTR)
-                continue;
-            if (got < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
-                return true;
-            if (got <= 0)
-                return false;
-        }
+        ssize_t got = recv(client->fd, dst, want, 0);
+        if (got < 0 && errno == EINTR)
+            continue;
+        if (got < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+            return true;
+        if (got <= 0)
+            return false;
         if (in_mark) {
             client->mark_len += (size_t)got;
             if (client->mark_len < 4)
@@ -1067,6 +1031,8 @@ static bool nfs_read(Daemon *daemon, NfsClient *client)
         }
         if (client->frag_left)
             continue;
+        if (in_mark && !client->last)
+            return false; // empty fragments could keep us here for ever
         client->mark_len = 0;
         if (!client->last)
             continue;
@@ -1087,14 +1053,8 @@ static bool nfs_read(Daemon *daemon, NfsClient *client)
 static bool nfs_write(NfsClient *client)
 {
     while (client->reply_sent < client->reply_len) {
-#ifdef MSG_NOSIGNAL
-        ssize_t sent = send(client->fd, client->reply + client->reply_sent,
-                            client->reply_len - client->reply_sent,
-                            MSG_NOSIGNAL);
-#else
         ssize_t sent = send(client->fd, client->reply + client->reply_sent,
                             client->reply_len - client->reply_sent, 0);
-#endif
         if (sent < 0 && errno == EINTR)
             continue;
         if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
@@ -1278,6 +1238,13 @@ static void merge_gossip(Daemon *daemon, Link *link, const uint8_t *p,
 // a dot or a lamport value a peer has already seen.
 static bool make_durable(Daemon *daemon)
 {
+    if (daemon->wal.next_seq == UINT64_MAX) { // a flush failed: no real tip
+        if (!daemon->wal_failed)
+            fprintf(stderr, "semfsd: WAL flush failed; writes and sync stop "
+                            "until a restart\n");
+        daemon->wal_failed = true;
+        return false;
+    }
     uint64_t last = daemon->wal.next_seq - 1;
     if (last <= daemon->durable_seq)
         return true;
@@ -1329,6 +1296,8 @@ static void tx_step(Daemon *daemon, Link *link, uint64_t now)
         // every 50 ms and keep records moving over wirebus in between. The
         // tip is zero then: a tip with records still in flight would make the
         // receiver request a resend and reset this sender's cursor.
+        if (!make_durable(daemon))
+            return;
         payload_len = encode_heartbeat(daemon, payload);
         if (synced)
             memset(payload + 2, 0, 8);
@@ -1382,19 +1351,14 @@ static void tx_step(Daemon *daemon, Link *link, uint64_t now)
         size_t len = 0;
         if (sf_wal_read(&daemon->wal, link->next_seq, link->record,
                         sizeof link->record, &len)) {
-            uint64_t seq = 0;
-            if (sf_wal_parse_record(link->record, len, NULL, &seq, NULL, NULL,
-                                    NULL, NULL) &&
-                seq == link->next_seq) {
-                link->active = true;
-                link->active_seq = seq;
-                link->record_len = len;
-                link->frag_count =
-                    (uint16_t)((len + SF_SYNC_CHUNK - 1) / SF_SYNC_CHUNK);
-                link->frag_index =
-                    link->start_frag < link->frag_count ? link->start_frag : 0;
-                link->start_frag = 0;
-            }
+            link->active = true;
+            link->active_seq = link->next_seq;
+            link->record_len = len;
+            link->frag_count =
+                (uint16_t)((len + SF_SYNC_CHUNK - 1) / SF_SYNC_CHUNK);
+            link->frag_index =
+                link->start_frag < link->frag_count ? link->start_frag : 0;
+            link->start_frag = 0;
         }
     }
     uint64_t last_seq = link->active_seq;
@@ -1424,7 +1388,9 @@ static void tx_step(Daemon *daemon, Link *link, uint64_t now)
         }
     } else {
         // Idle: our WAL tip (a peer that lost our last record asks again)
-        // plus membership gossip.
+        // plus membership gossip, neither ahead of the disk.
+        if (!make_durable(daemon))
+            return;
         payload_len = encode_heartbeat(daemon, payload);
     }
     WbPacket data, parity;
@@ -2328,6 +2294,14 @@ int main(int argc, char **argv)
 {
 #ifdef _WIN32
     os_main_init(&argc, &argv);
+#else
+    // Started without stdin, stdout or stderr, the WAL could get their
+    // number and take our messages as data. Read-only: writes still fail.
+    int fd;
+    while ((fd = open("/dev/null", O_RDONLY | O_CLOEXEC)) >= 0 && fd <= 2)
+        ;
+    if (fd > 2)
+        close(fd);
 #endif
     Options options;
     if (!parse_options(argc, argv, &options)) {

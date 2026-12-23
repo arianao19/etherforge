@@ -1179,6 +1179,104 @@ static unsigned ms_until_closed(int fd, unsigned limit_ms)
     return (unsigned)((wb_monotonic_ns() - start) / 1000000u);
 }
 
+static bool try_create(const char *sock, const char *name)
+{
+    int fd = connect_retry(sock);
+    client_version(fd);
+    client_attach(fd, 1);
+    size_t pos = frame_begin(SF_P9_TCREATE, 2);
+    w32(&pos, 1);
+    wstr(&pos, name);
+    w32(&pos, 0644);
+    request[pos++] = 1; // OWRITE
+    (void)roundtrip(fd, frame_end(pos));
+    bool ok = response[4] == SF_P9_RCREATE;
+    if (ok)
+        client_clunk(fd, 1, 3);
+    close(fd);
+    return ok;
+}
+
+// A new node takes no writes before it has read its peer's log once, however
+// often it is restarted meanwhile.
+static void test_new_node_restart(void)
+{
+    char wal_a[48], wal_b[48], sock_a[56], sock_b[56];
+    temp_name(wal_a, sizeof wal_a, "na");
+    temp_name(wal_b, sizeof wal_b, "nb");
+    snprintf(sock_a, sizeof sock_a, "%s.sock", wal_a);
+    snprintf(sock_b, sizeof sock_b, "%s.sock", wal_b);
+    write_apart(wal_b, 7003, "a");
+    uint16_t port_a = free_port(), port_b = free_port();
+    while (port_b == port_a)
+        port_b = free_port();
+    pid_t pid_a = 0;
+    for (unsigned run = 0; run < 2; run++) {
+        pid_a = spawn_daemon(wal_a, sock_a, port_a, port_b, 411, 412);
+        assert(!try_create(sock_a, "early"));
+        if (!run)
+            stop_daemon(pid_a);
+    }
+    pid_t pid_b = spawn_daemon(wal_b, sock_b, port_b, port_a, 412, 411);
+    assert(wait_named(sock_a, "a", "A"));
+    bool created = false;
+    for (unsigned i = 0; i < 500 && !(created = try_create(sock_a, "n")); i++)
+        sleep_ms(10);
+    assert(created);
+    stop_daemon(pid_a);
+    stop_daemon(pid_b);
+    assert(unlink(wal_a) == 0 && unlink(wal_b) == 0);
+}
+
+// Empty RPC fragments that never end a call: the client is dropped, and the
+// daemon goes on serving. Started without stdin, stdout and stderr, it must
+// not write its warnings into the WAL either.
+static void test_nfs_fragments(void)
+{
+    char wal[48], sock[56], port_text[16];
+    temp_name(wal, sizeof wal, "nf");
+    snprintf(sock, sizeof sock, "%s.sock", wal);
+    write_apart(wal, 7004, "a");
+    uint16_t port = free_port(), sync_port = free_port();
+    while (sync_port == port)
+        sync_port = free_port();
+    char sync_text[16];
+    snprintf(port_text, sizeof port_text, "%u", port);
+    snprintf(sync_text, sizeof sync_text, "%u", sync_port);
+    char *args[] = {"semfsd", "--wal", wal, "--socket", sock, "--nfs-port",
+                    port_text, "--sync-port", sync_text, "--sync-session", "1",
+                    "--sync-peer", "127.0.0.1:9", "--sync-peer-session", "2",
+                    NULL};
+#ifdef _WIN32
+    pid_t pid = spawn_args(args, NULL);
+#else
+    fflush(NULL);
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (!pid) {
+        die_with_parent();
+        close(0);
+        close(1);
+        close(2);
+        alarm(300);
+        execv("./semfsd", args);
+        _exit(127);
+    }
+#endif
+    assert(wait_named(sock, "a", "A"));
+    static const uint8_t empty[16384];
+    int fd = connect_tcp(port);
+    assert(send(fd, empty, sizeof empty, 0) > 0);
+    assert(ms_until_closed(fd, 5000) < 2000);
+    close(fd);
+    assert(read_named(sock, "a", "A", 1));
+    stop_daemon(pid);
+    SfWal w;
+    static SfIndex index;
+    assert(sf_wal_open(&w, wal, false, false) && sf_index_load(&index, &w) &&
+           sf_wal_close(&w) && unlink(wal) == 0);
+}
+
 // Operator mistakes and broken environments: semfsd must refuse to start
 // (exit 2 for arguments, 1 for the environment) and never half-start.
 static void test_startup(void)
@@ -2911,6 +3009,8 @@ int main(int argc, char **argv)
     test_conflict_converges();
     test_three_node_chain();
     test_catch_up();
+    test_new_node_restart();
+    test_nfs_fragments();
     test_startup();
     test_format_handshake();
     test_conflicts_cli();

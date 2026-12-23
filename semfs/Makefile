@@ -38,6 +38,9 @@ semfsd: semfsd.c auth.c p9_server.c p9.c nfs.c sync.c index.c wal.c auth.h p9_se
 chrono:
 	$(MAKE) -C $(CHRONO_DIR) chrono SEMFS_DIR=../semfs
 
+test_durable: test_durable.c semfsd.c auth.c p9_server.c p9.c nfs.c sync.c index.c wal.c auth.h p9_server.h p9.h nfs.h sync.h index.h wal.h $(WB_DIR)/transport.c $(WB_DIR)/transport.h $(WB_DIR)/frame.h $(WB_DIR)/monotime.h $(WB_DIR)/os_win.c $(WB_DIR)/os.h
+	$(CC) $(CFLAGS) -o $@ test_durable.c auth.c p9_server.c p9.c nfs.c sync.c index.c wal.c $(WB_DIR)/transport.c $(WB_DIR)/os_win.c $(LDLIBS)
+
 test_daemon: test_daemon.c semfsd p9.h p9_server.h index.h wal.h auth.h $(WB_DIR)/transport.h $(WB_DIR)/os_win.c $(WB_DIR)/os.h
 	$(CC) $(CFLAGS) -o $@ test_daemon.c p9.c index.c wal.c auth.c $(WB_DIR)/os_win.c $(LDLIBS)
 
@@ -112,7 +115,7 @@ semfs_fuse: semfs_fuse.c p9_client.c p9_client.h p9.h $(WB_DIR)/os_win.c $(WB_DI
 	fi
 
 .PHONY: test stress benchmark fuzz fuzz-run fuzz-replay
-test: test_auth test_wal test_index test_gc test_converge test_model test_reclaim test_file test_p9 test_p9_server test_sync test_daemon test_nfs test_nfs_daemon test_p9_client test_fuzz fuzz-replay chrono
+test: test_auth test_wal test_index test_gc test_converge test_model test_reclaim test_file test_p9 test_p9_server test_sync test_durable test_daemon test_nfs test_nfs_daemon test_p9_client test_fuzz fuzz-replay chrono
 	./test_auth
 	./test_wal
 	./test_index
@@ -124,6 +127,7 @@ test: test_auth test_wal test_index test_gc test_converge test_model test_reclai
 	./test_p9
 	./test_p9_server
 	./test_sync
+	./test_durable
 	./test_daemon $(CHRONO_DIR)/chrono
 	./test_nfs
 	./test_nfs_daemon
@@ -173,7 +177,7 @@ fuzz-run: fuzz
 
 .PHONY: clean
 clean:
-	rm -f test_auth test_wal test_index test_reclaim test_p9 test_p9_server test_sync test_daemon test_p9_client test_gc test_converge test_model test_file test_nfs test_nfs_daemon test_fuzz test_powerloss bench bench_large bench_mount semfsd semfs_fuse
+	rm -f test_auth test_wal test_index test_reclaim test_p9 test_p9_server test_sync test_durable test_daemon test_p9_client test_gc test_converge test_model test_file test_nfs test_nfs_daemon test_fuzz test_powerloss bench bench_large bench_mount semfsd semfs_fuse
 	rm -f *.exe fuzz/*.exe fuzz/crash-*
 	for h in $(FUZZ); do rm -f fuzz/fuzz_$$h fuzz/replay_$$h; done
 	rm -rf fuzz/work

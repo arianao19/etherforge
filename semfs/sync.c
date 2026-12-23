@@ -51,8 +51,6 @@ bool sf_sync_pack_fragment(uint64_t seq, const uint8_t *record, size_t len,
 {
     if (!seq || !record || !payload || !payload_len || len < SF_WAL_HEADER ||
         len > SF_WAL_RECORD_MAX ||
-        !sf_wal_parse_record(record, len, NULL, NULL, NULL, NULL, NULL,
-                             NULL) ||
         get64(record + 8) != seq)
         return false;
     uint16_t frag_count =
