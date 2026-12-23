@@ -1031,15 +1031,16 @@ static void test_read_write(const Fh *root)
     // A zero-length write past the end does not extend the file.
     w = write_at(&fh, 100, "", 0, 2);
     assert(w.status == OK && w.count == 0 && w.size_after == 14);
-    // Limits: the largest file, and one byte more.
-    static uint8_t big[SF_INLINE_MAX];
+    // The largest inline file one WRITE can carry.
+    enum { BIG = SF_INLINE_MAX < SF_NFS_IO_MAX ? SF_INLINE_MAX : SF_NFS_IO_MAX };
+    static uint8_t big[BIG];
     for (size_t i = 0; i < sizeof big; i++)
         big[i] = (uint8_t)(i * 7 + 1);
-    w = write_at(&fh, 0, big, SF_INLINE_MAX, 0);
+    w = write_at(&fh, 0, big, BIG, 0);
     assert(w.status == OK && w.committed == 0 &&
-           w.size_after == SF_INLINE_MAX);
-    assert(read_at(&fh, 0, UINT32_MAX, buf, &eof, &status) == SF_INLINE_MAX &&
-           eof && !memcmp(buf, big, SF_INLINE_MAX));
+           w.size_after == BIG);
+    assert(read_at(&fh, 0, UINT32_MAX, buf, &eof, &status) == BIG &&
+           eof && !memcmp(buf, big, BIG));
     // Past the inline size still works; up to SF_FILE_MAX works sparsely,
     // past it is EFBIG.
     assert(write_at(&fh, SF_INLINE_MAX, "x", 1, 2).status == OK);

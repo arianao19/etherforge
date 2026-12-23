@@ -768,7 +768,7 @@ static void test_stage_failure_discards(void)
            sf_index_load(&index_state, &wal));
     assert(sf_index_write(&index_state, &wal, "/old", 0, "keep", 4, NULL));
     assert(sf_index_write(&index_state, &wal, "/tr", 0, "keep", 4, NULL));
-    static uint8_t big[SF_CHUNK_SIZE + 1];
+    static uint8_t big[SF_INLINE_MAX + SF_CHUNK_SIZE];
     memset(big, 'x', sizeof big);
     for (int op = 0; op < 3; op++) {
         sf_index_set_alloc_fail(&index_state, 0);
@@ -1406,7 +1406,7 @@ static void test_value_compaction(void)
     uint8_t key[SF_WAL_KEY_MAX];
     uint32_t seed = 12345;
     uint64_t appended = 0;
-    for (unsigned step = 0; appended < 13000000; step++) {
+    for (unsigned step = 0; step < CV_KEYS || appended < 13000000; step++) {
         seed = seed * 1103515245u + 12345u;
         unsigned k = step < CV_KEYS ? step : (seed >> 8) % CV_KEYS;
         uint32_t len = 20000 + (seed >> 4) % (SF_WAL_VALUE_MAX - 20000);

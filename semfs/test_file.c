@@ -620,14 +620,15 @@ static void test_staging_rollback(void)
     assert(read_at("/rb", base) == 'B');
     assert(read_at("/rb", base + CHUNK) == 'C');
     // A failed write spanning chunks keeps the old bytes and size.
+    const uint64_t rw_size = SF_INLINE_MAX + (uint64_t)CHUNK;
     assert(sf_index_write(&index_state, &wal, "/rw", 0, "hello", 5, NULL));
-    assert(sf_index_stage_truncate(&index_state, &wal, "/rw", 100111));
+    assert(sf_index_stage_truncate(&index_state, &wal, "/rw", rw_size));
     assert(sf_index_session_commit(&index_state, &wal, "/rw"));
     assert(sf_index_stage_write(&index_state, &wal, "/rw", 10, "1", 1));
-    assert(sf_index_stage_write(&index_state, &wal, "/rw", 100000, "2", 1));
+    assert(sf_index_stage_write(&index_state, &wal, "/rw", rw_size - 111, "2", 1));
     assert(sf_index_session_commit(&index_state, &wal, "/rw"));
     assert(read_at("/rw", 10) == '1');
-    uint8_t old_tail = read_at("/rw", 100000);
+    uint8_t old_tail = read_at("/rw", rw_size - 111);
     size = 0;
     assert(sf_index_size(&index_state, "/rw", &size));
     before_size = size;
@@ -640,7 +641,7 @@ static void test_staging_rollback(void)
     wal.fail_append = -1;
     assert(sf_index_size(&index_state, "/rw", &size) && size == before_size);
     assert(read_at("/rw", CHUNK - 2) == 0);
-    assert(read_at("/rw", 100000) == old_tail);
+    assert(read_at("/rw", rw_size - 111) == old_tail);
     // Failed grow on an extend keeps the old size.
     sf_index_set_alloc_fail(&index_state, 0);
     assert(!sf_index_stage_truncate(&index_state, &wal, "/rw",
