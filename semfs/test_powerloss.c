@@ -30,12 +30,19 @@ int main(int argc, char **argv)
     static uint8_t buf[SIZE];
     SfWal wal;
     char path[16];
-    if (argc < 3 || !sf_wal_open(&wal, argv[2], true, true) ||
+    bool writing = argc == 3 && !strcmp(argv[1], "write");
+    char *end = NULL;
+    uint64_t last = 0, newest = 0;
+    if (argc == 4 && !strcmp(argv[1], "check") && argv[3][0] >= '1' &&
+        argv[3][0] <= '9')
+        last = strtoull(argv[3], &end, 10);
+    if ((!writing && (!last || *end || last > WRITES)) ||
+        !sf_wal_open(&wal, argv[2], writing, true) ||
         !sf_index_load(&index, &wal)) {
         fprintf(stderr, "usage: test_powerloss write WAL | check WAL LAST\n");
         return 2;
     }
-    if (!strcmp(argv[1], "write")) {
+    if (writing) {
         for (uint64_t n = 1; n <= WRITES; n++) {
             snprintf(path, sizeof path, "/f%03u", (unsigned)(n % FILES));
             fill(buf, n);
@@ -47,9 +54,6 @@ int main(int argc, char **argv)
         for (;;)
             sleep(60); // until the power is cut
     }
-    if (strcmp(argv[1], "check") || argc != 4)
-        return 2;
-    uint64_t last = strtoull(argv[3], NULL, 10), newest = 0;
     unsigned missing = 0;
     for (unsigned f = 0; f < FILES; f++) {
         // The last reported write to this file.

@@ -1,4 +1,4 @@
-// Large-file benchmark (section 9 of the proposal): sequential write, a
+// Large-file benchmark: sequential write, a
 // 1-byte overwrite in a large file, 4 KiB appends with one session commit or
 // one commit per append, rename by tree copy, and read latency. Prints wall
 // time, log bytes and the log-bytes/data ratio. Build: make bench_large.

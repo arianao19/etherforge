@@ -16,7 +16,7 @@ probe: probe.c frame.h monotime.h transport.h transport.c os_win.c os.h
 test_frame: test_frame.c frame.h monotime.h os_win.c os.h
 	$(CC) $(CFLAGS) -o $@ test_frame.c os_win.c $(LDLIBS)
 
-test_transport: test_transport.c transport.c transport.h frame.h os_win.c os.h
+test_transport: test_transport.c transport.c transport.h frame.h monotime.h os_win.c os.h
 	$(CC) $(CFLAGS) -o $@ test_transport.c transport.c os_win.c $(LDLIBS)
 
 .PHONY: test

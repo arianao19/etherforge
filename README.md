@@ -321,7 +321,7 @@ cd wirebus && make probe
 ./probe ping  192.0.2.10 192.0.2.5                     # v1 RTT
 ./probe v2 ping 192.0.2.10 192.0.2.5 burst 30 42       # v2 stream: clean|random|burst
 ./probe serve fd00::5 fd00::10                             # IPv6; link-local: fe80::1%en0
-sh mesh.sh 30 42                                           # 3-node test (needs SSH to the nodes)
+MAC_IP=... PI_IP=... BSD_IP=... sh mesh.sh 30 42           # 3-node test (needs SSH to the nodes)
 ```
 
 [wirebus/DESIGN.md](wirebus/DESIGN.md) explains how to read the results and lists measurement baselines.
@@ -404,7 +404,7 @@ etherforge/
 ├── CODE_OF_CONDUCT.md
 ├── CHANGELOG.md
 ├── Makefile             make test / make clean for all modules
-├── .github/             CI, issue and PR templates (CI: Linux, macOS, FreeBSD)
+├── .github/             CI, issue and PR templates (CI: Linux, macOS, FreeBSD, OpenBSD, Windows)
 ├── docs/WALKTHROUGH.md  guided tour of the code
 ├── docs/architecture.svg  the diagram above
 ├── wirebus/             UDP transport v2 + probe + mesh.sh + Win32 layer (os.h, os_win.c)

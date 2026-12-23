@@ -1,6 +1,5 @@
 // Reproducible micro-benchmark for the index + WAL hot paths.
-//   ./bench [entries] [value_bytes]   (build: make bench; bigger arenas via
-//   CPPFLAGS, e.g. -DSF_INDEX_MAX_ENTRIES=65536 -DSF_INDEX_VALUE_BYTES=67108864)
+//   ./bench [entries] [value_bytes] [index_mem_bytes]   (build: make bench)
 // Prints wall time per phase and per operation. Every write is fsynced, as
 // in semfsd, so create/rewrite include the device's fsync latency.
 #define _POSIX_C_SOURCE 200809L
@@ -83,9 +82,8 @@ static void crypto_bench(const char *dir)
         if (write(fd, hashed, sizeof hashed) != (ssize_t)sizeof hashed)
             break;
     }
-    double stream_took = seconds() - t;
     bool flushed = sf_wal_durable(fd);
-    stream_took = seconds() - t;
+    double stream_took = seconds() - t;
     if (flushed)
         printf("%-22s %9.2f MB/s (512 MiB, one flush)\n", "stream",
                stream / stream_took / 1e6);
@@ -124,7 +122,6 @@ int main(int argc, char **argv)
     unsigned n = argc > 1 ? (unsigned)strtoul(argv[1], NULL, 10) : 4000;
     size_t size = argc > 2 ? (size_t)strtoul(argv[2], NULL, 10) : 256;
     uint64_t mem_cap = argc > 3 ? strtoull(argv[3], NULL, 10) : 0;
-    bool fast = argc > 4 && atoi(argv[4]);
     if (!n || !size || size > SF_WAL_VALUE_MAX) {
         fprintf(stderr, "bench: %u x %zu: need 1+ files of 1+ bytes\n", n,
                 size);
@@ -154,42 +151,20 @@ int main(int argc, char **argv)
     double t = seconds();
     for (unsigned i = 0; i < n; i++) {
         snprintf(name, sizeof name, "/bench/f%u", i);
-        bool ok;
-        if (fast) {
-            uint8_t key[32];
-            int kl = snprintf((char *)key + 1, sizeof key - 1, "%s", name);
-            key[0] = 'p';
-            ok = sf_index_commit(&index_state, &wal, SF_WAL_PUT, key,
-                                 (size_t)kl + 1, value, size, NULL);
-        } else {
-            ok = sf_index_write(&index_state, &wal, name, 0, value, size,
-                                NULL);
-        }
-        if (!ok)
+        if (!sf_index_write(&index_state, &wal, name, 0, value,
+                            size, NULL))
             return 3;
     }
-    report(fast ? "create (no fsync)" : "create (fsync each)",
-           seconds() - t, n);
+    report("create (fsync each)", seconds() - t, n);
 
     t = seconds();
     for (unsigned i = 0; i < n; i++) {
         snprintf(name, sizeof name, "/bench/f%u", i);
-        bool ok;
-        if (fast) {
-            uint8_t key[32];
-            int kl = snprintf((char *)key + 1, sizeof key - 1, "%s", name);
-            key[0] = 'p';
-            ok = sf_index_commit(&index_state, &wal, SF_WAL_PUT, key,
-                                 (size_t)kl + 1, value, size, NULL);
-        } else {
-            ok = sf_index_write(&index_state, &wal, name, 0, value,
-                                size - (i % 2), NULL);
-        }
-        if (!ok)
+        if (!sf_index_write(&index_state, &wal, name, 0, value,
+                            size - (i % 2), NULL))
             return 3;
     }
-    report(fast ? "rewrite (no fsync)" : "rewrite (fsync each)",
-           seconds() - t, n);
+    report("rewrite (fsync each)", seconds() - t, n);
 
     const uint8_t *found = NULL;
     size_t found_len = 0;

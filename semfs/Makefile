@@ -93,7 +93,7 @@ bench_mount: bench_mount.c p9_client.c p9_client.h p9.h $(WB_DIR)/monotime.h $(W
 
 # Windows: WinFsp's FUSE3 headers; semfs_fuse loads its DLL at run time.
 WINFSP ?= C:/Program Files (x86)/WinFsp
-semfs_fuse: semfs_fuse.c p9_client.c p9_client.h p9.h
+semfs_fuse: semfs_fuse.c p9_client.c p9_client.h p9.h $(WB_DIR)/os_win.c $(WB_DIR)/os.h
 	@if test "$(OS)" = Windows_NT; then \
 		test -f "$(WINFSP)/inc/fuse3/fuse.h" || { echo "WinFsp not found in $(WINFSP) (skip semfs_fuse)"; exit 1; }; \
 		$(CC) $(CFLAGS) -isystem "$(WINFSP)/inc/fuse3" -o $@ semfs_fuse.c p9_client.c $(WB_DIR)/os_win.c $(LDLIBS); \

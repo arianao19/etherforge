@@ -21,7 +21,7 @@
 //   bench_mount --cat SOCK PATH  print a file read over 9P
 //   bench_mount --ls SOCK PATH   print a directory read over 9P
 // One "name<TAB>ms" line per operation. Files stay within SF_WAL_VALUE_MAX
-// (64 KiB), the largest file semfs stores.
+// (64 KiB); bench_large times larger ones.
 #ifdef _WIN32
 #define O_FLAGS O_BINARY
 #define make_dir(p) mkdir(p)

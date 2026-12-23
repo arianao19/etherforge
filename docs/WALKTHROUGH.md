@@ -2,7 +2,7 @@
 
 For engineers who read, change or review etherforge. The README says what the project does; the module docs specify formats and protocols. This document gives a reading order, follows one write through the system, and lists the rules a change must keep.
 
-Expect about 6,000 lines of C. Every function named here exists; `grep -n 'name(' */*.c` finds it.
+Expect about 18,000 lines of C outside the tests. Every function named here exists; `grep -n 'name(' */*.c` finds it.
 
 ## Contents
 
@@ -153,7 +153,7 @@ Garbage collection: a deleted key leaves a tombstone. `update_horizon` computes 
 - Partition and heal: in the lab above, start A and C alone (each with its own record from `chrono run`), stop them, then start all three. `--members` on every node lists both origins.
 - Pause a node: `kill -STOP` one daemon for two seconds, then `kill -CONT`. The receive stream closes, reopens, and a resend catches up (`test_daemon.c` does this).
 - Look at a WAL: records are plain bytes. `xxd a.wal | head` shows the `SFW1` magic and the header fields described in [semfs/DESIGN.md](../semfs/DESIGN.md).
-- Bigger index: `make -C semfs bench CPPFLAGS="-DSF_INDEX_MAX_ENTRIES=65536 -DSF_INDEX_VALUE_BYTES=67108864"`, then `./bench 60000 256`.
+- Bigger index: `make -C semfs bench`, then `semfs/bench 60000 256`; a third argument caps the index memory in bytes.
 
 ## 10. Where to make a change
 
