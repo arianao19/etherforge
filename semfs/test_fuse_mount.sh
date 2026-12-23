@@ -10,7 +10,8 @@ set -eu
 cd "$(dirname "$0")"
 . ./mount_lib.sh
 
-make semfsd semfs_fuse chrono >/dev/null
+make semfsd semfs_fuse test_fuse_ops chrono >/dev/null
+./test_fuse_ops
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/semfs-fuse.XXXXXX")
 port_a=${PORT_A:-$((20000 + $$ % 20000))}
 port_b=${PORT_B:-$((port_a + 1))}

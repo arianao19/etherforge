@@ -25,6 +25,7 @@
 /semfs/test_fuzz
 /semfs/test_daemon
 /semfs/test_durable
+/semfs/test_fuse_ops
 /semfs/test_gc
 /semfs/test_index
 /semfs/test_nfs

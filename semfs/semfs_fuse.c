@@ -270,7 +270,7 @@ static int semfs_write(const char *path, const char *buf, size_t size,
     if (offset < 0)
         return -EINVAL;
     // The kernel appends at the size it last saw; another client may have
-    // written since. Two mounts appending at once can still overlap.
+    // written since. Only Linux passes O_APPEND here. Two mounts appending at once can still overlap.
     bool is_dir = false;
     uint64_t end = 0;
     if (fi && (fi->flags & O_APPEND) &&
@@ -435,9 +435,12 @@ static int semfs_create(const char *path, mode_t mode,
         return rc;
     rc = sf_p9c_create(&client, fuse_path(path), false);
     bool made = !rc;
-    // Another client made it after the kernel's lookup: open that one.
+#ifdef __linux__
+    // Another client made it after the kernel's lookup: open that one. The
+    // BSDs send made-up flags here, without the caller's O_EXCL.
     if (rc == -EEXIST && (fi->flags & (O_CREAT | O_EXCL)) == O_CREAT)
         rc = 0;
+#endif
     if (rc)
         return rc;
     uint32_t handle = 0;

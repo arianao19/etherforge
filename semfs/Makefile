@@ -96,20 +96,23 @@ bench_mount: bench_mount.c p9_client.c p9_client.h p9.h $(WB_DIR)/monotime.h $(W
 
 # Windows: WinFsp's FUSE3 headers; semfs_fuse loads its DLL at run time.
 WINFSP ?= C:/Program Files (x86)/WinFsp
-semfs_fuse: semfs_fuse.c p9_client.c p9_client.h p9.h $(WB_DIR)/os_win.c $(WB_DIR)/os.h
+semfs_fuse: semfs_fuse.c
+# Calls the operations without a mount.
+test_fuse_ops: test_fuse_ops.c semfs_fuse.c
+semfs_fuse test_fuse_ops: p9_client.c p9_client.h p9.h $(WB_DIR)/os_win.c $(WB_DIR)/os.h
 	@if test "$(OS)" = Windows_NT; then \
 		test -f "$(WINFSP)/inc/fuse3/fuse.h" || { echo "WinFsp not found in $(WINFSP) (skip semfs_fuse)"; exit 1; }; \
-		$(CC) $(CFLAGS) -isystem "$(WINFSP)/inc/fuse3" -o $@ semfs_fuse.c p9_client.c $(WB_DIR)/os_win.c $(LDLIBS); \
+		$(CC) $(CFLAGS) -isystem "$(WINFSP)/inc/fuse3" -o $@ $@.c p9_client.c $(WB_DIR)/os_win.c $(LDLIBS); \
 	elif pkg-config --exists fuse3 >/dev/null 2>&1; then \
-		$(CC) $(CFLAGS) $$(pkg-config --cflags fuse3) -o $@ semfs_fuse.c p9_client.c $$(pkg-config --libs fuse3); \
+		$(CC) $(CFLAGS) $$(pkg-config --cflags fuse3) -o $@ $@.c p9_client.c $$(pkg-config --libs fuse3); \
 	elif test "$$(uname)" = OpenBSD; then \
-		$(CC) $(CFLAGS) $$(pkg-config --cflags fuse) -o $@ semfs_fuse.c p9_client.c $$(pkg-config --libs fuse); \
+		$(CC) $(CFLAGS) $$(pkg-config --cflags fuse) -o $@ $@.c p9_client.c $$(pkg-config --libs fuse); \
 	elif test "$$(uname)" = NetBSD && test -f /usr/pkg/include/fuse/fuse.h && test -f /usr/pkg/lib/libfuse.so; then \
 		$(CC) $(CFLAGS) -DSEMFS_FUSE26 -I/usr/pkg/include -L/usr/pkg/lib \
-			-Wl,-rpath,/usr/pkg/lib -o $@ semfs_fuse.c p9_client.c \
+			-Wl,-rpath,/usr/pkg/lib -o $@ $@.c p9_client.c \
 			-lfuse -pthread; \
 	elif test "$$(uname)" = NetBSD; then \
-		$(CC) $(CFLAGS) -o $@ semfs_fuse.c p9_client.c -lrefuse; \
+		$(CC) $(CFLAGS) -o $@ $@.c p9_client.c -lrefuse; \
 	else \
 		echo "fuse3 development files not found (skip semfs_fuse)"; exit 1; \
 	fi
@@ -177,7 +180,7 @@ fuzz-run: fuzz
 
 .PHONY: clean
 clean:
-	rm -f test_auth test_wal test_index test_reclaim test_p9 test_p9_server test_sync test_durable test_daemon test_p9_client test_gc test_converge test_model test_file test_nfs test_nfs_daemon test_fuzz test_powerloss bench bench_large bench_mount semfsd semfs_fuse
+	rm -f test_fuse_ops test_auth test_wal test_index test_reclaim test_p9 test_p9_server test_sync test_durable test_daemon test_p9_client test_gc test_converge test_model test_file test_nfs test_nfs_daemon test_fuzz test_powerloss bench bench_large bench_mount semfsd semfs_fuse
 	rm -f *.exe fuzz/*.exe fuzz/crash-*
 	for h in $(FUZZ); do rm -f fuzz/fuzz_$$h fuzz/replay_$$h; done
 	rm -rf fuzz/work
