@@ -98,7 +98,7 @@ int os_lstat(const char *path, struct os_stat *st);
 
 enum { F_SETFD = 2, F_GETFL = 3, F_SETFL = 4, F_SETLK = 6 };
 #define FD_CLOEXEC 1
-enum { F_RDLCK = 1, F_UNLCK = 2, F_WRLCK = 3 };
+enum { F_UNLCK = 2, F_WRLCK = 3 };
 struct flock {
     short l_type, l_whence;
     off_t l_start, l_len;

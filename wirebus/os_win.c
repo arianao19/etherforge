@@ -338,10 +338,17 @@ static unsigned mode_bits(HANDLE h)
         bits = 0666; // a NULL DACL grants everyone everything
     for (DWORD i = 0; dacl && i < dacl->AceCount; i++) {
         ACE_HEADER *ace = NULL;
-        if (!GetAce(dacl, i, (void **)&ace) ||
-            ace->AceType != ACCESS_ALLOWED_ACE_TYPE ||
+        if (!GetAce(dacl, i, (void **)&ace)) {
+            bits = 0666;
+            break;
+        }
+        if (ace->AceType == ACCESS_DENIED_ACE_TYPE ||
             (ace->AceFlags & INHERIT_ONLY_ACE))
             continue;
+        if (ace->AceType != ACCESS_ALLOWED_ACE_TYPE) {
+            bits = 0666; // conditional or object ACE: may grant access
+            break;
+        }
         ACCESS_ALLOWED_ACE *allow = (ACCESS_ALLOWED_ACE *)ace;
         PSID sid = (PSID)&allow->SidStart;
         if ((owner && EqualSid(sid, owner)) ||
@@ -739,9 +746,7 @@ int os_fcntl(int fd, int cmd, ...)
         else
             result = LockFileEx(h,
                                 LOCKFILE_FAIL_IMMEDIATELY |
-                                    (lock->l_type == F_WRLCK
-                                         ? LOCKFILE_EXCLUSIVE_LOCK
-                                         : 0),
+                                    LOCKFILE_EXCLUSIVE_LOCK,
                                 0, 1, 0, &at)
                          ? 0
                          : fail_win();
@@ -1359,11 +1364,20 @@ ssize_t os_send(int fd, const void *buf, size_t len, int flags)
     return n == SOCKET_ERROR ? fail_wsa() : n;
 }
 
+// POSIX cuts a datagram longer than the buffer and returns the length read;
+// Winsock fills the buffer and fails with WSAEMSGSIZE.
+static ssize_t recv_result(int n, size_t len)
+{
+    if (n != SOCKET_ERROR)
+        return n;
+    return WSAGetLastError() == WSAEMSGSIZE ? (ssize_t)len : fail_wsa();
+}
+
 ssize_t os_recv(int fd, void *buf, size_t len, int flags)
 {
     int n = recv((SOCKET)(intptr_t)fd, buf, len > INT_MAX ? INT_MAX : (int)len,
                  flags);
-    return n == SOCKET_ERROR ? fail_wsa() : n;
+    return recv_result(n, len);
 }
 
 ssize_t os_sendto(int fd, const void *buf, size_t len, int flags,
@@ -1379,7 +1393,7 @@ ssize_t os_recvfrom(int fd, void *buf, size_t len, int flags,
 {
     int n = recvfrom((SOCKET)(intptr_t)fd, buf,
                      len > INT_MAX ? INT_MAX : (int)len, flags, addr, addr_len);
-    return n == SOCKET_ERROR ? fail_wsa() : n;
+    return recv_result(n, len);
 }
 
 int os_setsockopt(int fd, int level, int name, const void *value,

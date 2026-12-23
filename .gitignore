@@ -1,5 +1,6 @@
 # Build outputs (make clean removes them too).
 *.o
+*.exe
 *.dSYM/
 /wirebus/probe
 /wirebus/test_frame
@@ -8,6 +9,15 @@
 /semfs/semfs_fuse
 /semfs/bench
 /semfs/bench_large
+/semfs/bench_mount
+/semfs/fuzz/crash-*
+/semfs/fuzz/fuzz_commit
+/semfs/fuzz/fuzz_record
+/semfs/fuzz/fuzz_replay
+/semfs/fuzz/replay_commit
+/semfs/fuzz/replay_record
+/semfs/fuzz/replay_replay
+/semfs/fuzz/work/
 /semfs/test_auth
 /semfs/test_converge
 /semfs/test_model
@@ -21,6 +31,8 @@
 /semfs/test_p9_client
 /semfs/test_p9
 /semfs/test_p9_server
+/semfs/test_powerloss
+/semfs/test_reclaim
 /semfs/test_sync
 /semfs/test_wal
 /chrono/chrono
