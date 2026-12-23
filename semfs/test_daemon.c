@@ -1219,12 +1219,30 @@ static void test_new_node_restart(void)
     }
     pid_t pid_b = spawn_daemon(wal_b, sock_b, port_b, port_a, 412, 411);
     assert(wait_named(sock_a, "a", "A"));
-    bool created = false;
-    for (unsigned i = 0; i < 500 && !(created = try_create(sock_a, "n")); i++)
-        sleep_ms(10);
-    assert(created);
-    stop_daemon(pid_a);
+    // Caught up, it logs a write of its own, so that after a restart it
+    // writes again with the peer away.
+    static SfIndex index;
+    SfWal wal;
+    bool own = false;
+    for (unsigned i = 0; i < 50 && !own; i++) {
+        if (i) {
+            pid_a = spawn_daemon(wal_a, sock_a, port_a, port_b, 411, 412);
+            close(connect_retry(sock_a));
+        }
+        sleep_ms(300);
+        stop_daemon(pid_a); // the log is locked while it runs
+        sf_index_init(&index);
+        assert(sf_wal_open(&wal, wal_a, false, false) &&
+               sf_index_load(&index, &wal));
+        own = sf_index_vv(&index, index.self) == 1;
+        sf_index_free(&index);
+        assert(sf_wal_close(&wal));
+    }
+    assert(own);
     stop_daemon(pid_b);
+    pid_a = spawn_daemon(wal_a, sock_a, port_a, port_b, 411, 412);
+    assert(try_create(sock_a, "alone"));
+    stop_daemon(pid_a);
     assert(unlink(wal_a) == 0 && unlink(wal_b) == 0);
 }
 

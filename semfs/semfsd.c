@@ -769,9 +769,15 @@ static bool daemon_init(Daemon *daemon, const Options *options)
             daemon_stop(daemon);
             return false;
         }
+        // A log of ours from before stamps starts with a v1 record; those
+        // merged from a peer are kept as v2.
+        uint8_t *first = daemon->links[0].record;
+        size_t len = 0;
         daemon->index.frozen =
             !sf_index_vv(&daemon->index, daemon->index.self) &&
-            !sf_index_vv(&daemon->index, 0);
+            !(sf_wal_read(&daemon->wal, 1, first,
+                          sizeof daemon->links[0].record, &len) &&
+              first[4] == 1);
         daemon->durable_seq = daemon->wal.next_seq - 1;
     }
     daemon->socket_path = options->socket_path;
@@ -1238,13 +1244,8 @@ static void merge_gossip(Daemon *daemon, Link *link, const uint8_t *p,
 // a dot or a lamport value a peer has already seen.
 static bool make_durable(Daemon *daemon)
 {
-    if (daemon->wal.next_seq == UINT64_MAX) { // a flush failed: no real tip
-        if (!daemon->wal_failed)
-            fprintf(stderr, "semfsd: WAL flush failed; writes and sync stop "
-                            "until a restart\n");
-        daemon->wal_failed = true;
-        return false;
-    }
+    if (daemon->wal.next_seq == UINT64_MAX)
+        return false; // a flush failed: no real tip
     uint64_t last = daemon->wal.next_seq - 1;
     if (last <= daemon->durable_seq)
         return true;
@@ -1605,8 +1606,13 @@ static void sync_rx_play(Daemon *daemon, Link *link, uint64_t now)
             bool all = daemon->index.frozen && !daemon->self_behind;
             for (unsigned i = 0; all && i < daemon->link_count; i++)
                 all = daemon->links[i].caught_up;
-            if (all)
+            if (all) {
                 daemon->index.frozen = false;
+                // A write of its own marks it as caught up: after a restart
+                // it writes again even while a peer is away.
+                (void)sf_index_commit(&daemon->index, &daemon->wal,
+                                      SF_WAL_NOOP, NULL, 0, NULL, 0, NULL);
+            }
             continue;
         }
         uint64_t requested = 0;
@@ -1965,6 +1971,7 @@ static void sync_service(Daemon *daemon)
         // would halve both sides' catch-up rate; it follows the stream.
         if (daemon->bulk_out.fd < 0 && daemon->auth_on && !link->bulk_in &&
             link_synced(link) && now >= link->bulk_retry &&
+            !daemon->wal_failed &&
             daemon->wal.next_seq > link->next_seq + BULK_MIN)
             bulk_connect(daemon, link, now);
         WbPacket packet;
@@ -2034,6 +2041,11 @@ static void handle_udp(Daemon *daemon)
 static void run_daemon(Daemon *daemon)
 {
     while (!stop_flag) {
+        if (daemon->wal.next_seq == UINT64_MAX && !daemon->wal_failed) {
+            daemon->wal_failed = true;
+            fprintf(stderr, "semfsd: WAL flush failed; writes and sync stop "
+                            "until a restart\n");
+        }
         if (sf_index_sessions_active(&daemon->index))
             (void)sf_index_sessions_tick(&daemon->index, &daemon->wal,
                                          sf_index_now_ms());
@@ -2229,6 +2241,7 @@ static int admin(const Options *options)
         sf_wal_close(wal);
         return 1;
     }
+    index->gc_candidate = 0; // peers may not have these deletes yet
     int status = 0;
     if (options->reclaim) {
         uint8_t digest[32];

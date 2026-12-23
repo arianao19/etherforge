@@ -66,11 +66,19 @@ static void test_heartbeat(const char *path, bool synced)
     // A log whose flush failed has no tip to announce.
     d->wal.next_seq = UINT64_MAX;
     tx_step(d, link, now_us());
-    assert(!arrived(peer_fd) && d->wal_failed);
+    assert(!arrived(peer_fd));
     close(peer_fd);
     close(d->sync_fd);
     assert(sf_wal_close(&d->wal) && unlink(path) == 0);
 }
+
+#ifndef _WIN32
+static void on_alarm(int sig)
+{
+    (void)sig;
+    stop_flag = 1;
+}
+#endif
 
 // Records of a killed run are read back from the page cache: flush them
 // before they count as durable.
@@ -78,8 +86,13 @@ static void test_start(const char *path)
 {
     static SfIndex index;
     SfWal wal;
+    SfStamp merged = {0, 1, 1};
     assert(sf_wal_open(&wal, path, true, true) && sf_index_load(&index, &wal) &&
-           sf_index_ensure_self(&index, &wal) && sf_wal_close(&wal));
+           sf_index_ensure_self(&index, &wal) &&
+           // From a peer's old log: no write of this node's own.
+           sf_wal_append_stamped(&wal, &merged, SF_WAL_PUT, "p/x", 3, "v",
+                                 1, NULL) &&
+           sf_wal_close(&wal));
     char sock[64], epoch[64];
     snprintf(sock, sizeof sock, "%s.sock", path);
     snprintf(epoch, sizeof epoch, "%s.epoch", path);
@@ -97,10 +110,54 @@ static void test_start(const char *path)
     options.peers[0].session = 2;
     options.peer_count = options.peer_session_count = 1;
     assert(daemon_init(&daemon_state, &options));
-    assert(daemon_state.wal.sync_count >= 1);
+    assert(daemon_state.wal.sync_count >= 1 && daemon_state.index.frozen);
+#ifndef _WIN32
+    // Said in the log also when no peer is there to be told less.
+    daemon_state.wal.next_seq = UINT64_MAX;
+    signal(SIGALRM, on_alarm);
+    alarm(1);
+    run_daemon(&daemon_state);
+    assert(daemon_state.wal_failed && daemon_state.bulk_out.fd < 0);
+#endif
     daemon_stop(&daemon_state);
     unlink(epoch);
     assert(unlink(path) == 0);
+}
+
+// Offline retire near the memory cap: this process does not know what the
+// peers have seen, so it may refuse but never collects tombstones.
+static void test_retire(const char *path)
+{
+    static SfIndex index;
+    SfWal wal;
+    SfStamp lost = {7, 1, 1};
+    sf_index_init(&index);
+    assert(sf_wal_open(&wal, path, true, true) &&
+           sf_wal_append_stamped(&wal, &lost, SF_WAL_PUT, "p/l", 3, "v", 1,
+                                 NULL) &&
+           sf_index_load(&index, &wal));
+    index.gc_candidate = 0;
+    assert(sf_index_write(&index, &wal, "/x", 0, "v", 1, NULL) &&
+           sf_index_remove(&index, &wal, "/x", NULL));
+    while (sf_index_vv(&index, index.self) < 32) // retire needs a new block
+        assert(sf_index_write(&index, &wal, "/l", 0, "v", 1, NULL));
+    uint64_t tip = wal.next_seq, used = index.mem_used;
+    unsigned retired = 0;
+    Options options;
+    memset(&options, 0, sizeof options);
+    options.wal_path = path;
+    options.retire = 7;
+    for (uint64_t room = 0; room < 1024; room += 64) {
+        assert(sf_wal_close(&wal));
+        options.index_mem = used + room;
+        retired += !admin(&options);
+        assert(sf_wal_open(&wal, path, false, true) &&
+               sf_index_load(&index, &wal) && !index.gc_horizon);
+        assert(wal.next_seq == tip || sf_wal_truncate(&wal, tip));
+    }
+    assert(retired);
+    sf_index_free(&index);
+    assert(sf_wal_close(&wal) && unlink(path) == 0);
 }
 
 int main(int argc, char **argv)
@@ -116,6 +173,7 @@ int main(int argc, char **argv)
     test_heartbeat(path, false);
     test_heartbeat(path, true);
     test_start(path);
+    test_retire(path);
     puts("durable tests passed");
     return 0;
 }
