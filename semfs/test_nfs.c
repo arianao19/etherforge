@@ -1412,25 +1412,38 @@ static void test_readdir(const Fh *root)
 
 static void test_fs_info(const Fh *root, const char *path)
 {
-    begin(NFS, 3, 18); // FSSTAT
-    wfh(root);
-    send_ok();
-    assert(r32() == OK && rpost(NULL));
-    uint64_t tbytes = r64(), fbytes = r64(), abytes = r64();
-    uint64_t tfiles = r64(), ffiles = r64(), afiles = r64();
-    assert(tbytes > 0 && fbytes <= tbytes && abytes == fbytes &&
-           tfiles > 0 && ffiles <= tfiles && afiles == ffiles);
-#ifdef _WIN32
-    (void)path;
-#else
-    struct statvfs vfs;
-    assert(statvfs(path, &vfs) == 0);
-    assert(tbytes == (uint64_t)vfs.f_bsize * vfs.f_blocks);
-    assert(fbytes == (uint64_t)vfs.f_bsize * vfs.f_bfree);
-    assert(tfiles == vfs.f_files && ffiles == vfs.f_ffree);
+    // Others write to the disk too: compare only when its free space was the
+    // same before and after the call.
+    bool same = false;
+    for (unsigned i = 0; i < 1000 && !same; i++) {
+#ifndef _WIN32
+        struct statvfs vfs, after;
+        assert(statvfs(path, &vfs) == 0);
 #endif
-    (void)r32();
-    done();
+        begin(NFS, 3, 18); // FSSTAT
+        wfh(root);
+        send_ok();
+        assert(r32() == OK && rpost(NULL));
+        uint64_t tbytes = r64(), fbytes = r64(), abytes = r64();
+        uint64_t tfiles = r64(), ffiles = r64(), afiles = r64();
+        assert(tbytes > 0 && fbytes <= tbytes && abytes == fbytes &&
+               tfiles > 0 && ffiles <= tfiles && afiles == ffiles);
+#ifdef _WIN32
+        (void)path;
+        same = true;
+#else
+        assert(statvfs(path, &after) == 0);
+        same = vfs.f_bfree == after.f_bfree && vfs.f_ffree == after.f_ffree &&
+               vfs.f_files == after.f_files;
+        assert(!same ||
+               (tbytes == (uint64_t)vfs.f_bsize * vfs.f_blocks &&
+                fbytes == (uint64_t)vfs.f_bsize * vfs.f_bfree &&
+                tfiles == vfs.f_files && ffiles == vfs.f_ffree));
+#endif
+        (void)r32();
+        done();
+    }
+    assert(same);
     begin(NFS, 3, 19); // FSINFO
     wfh(root);
     send_ok();

@@ -2115,7 +2115,7 @@ static void test_charge_transients(void)
     sf_index_init(&index_state);
     assert(sf_wal_open(&wal, tmp, true, true) &&
            sf_index_load(&index_state, &wal));
-    static uint8_t data[2 * SF_CHUNK_SIZE + 1];
+    static uint8_t data[SF_INLINE_MAX + 2 * SF_CHUNK_SIZE];
     memset(data, 'r', sizeof data);
     assert(sf_index_write(&index_state, &wal, "/r", 0, data, sizeof data,
                           NULL));
