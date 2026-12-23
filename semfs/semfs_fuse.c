@@ -169,29 +169,24 @@ static int list_dir(const char *path, void *buf, SemfsFillDir filler)
 // close's flush must not commit the empty file as its own version.
 static uint64_t written;
 #define FH_BIT(fh) (UINT64_C(1) << ((fh) & 63u))
-// Open handle by path: a path truncate from FUSE (size updates and O_TRUNC
-// on NetBSD) goes through that handle's fid and stays staged until it commits.
+#ifdef __NetBSD__
+// Open handle by path: a path truncate from FUSE (size updates and O_TRUNC)
+// goes through that handle's fid and stays staged until it commits.
 static uint32_t open_handles[64];
 static char open_paths[64][SF_P9_PATH_MAX];
 static void track_open(uint32_t handle, const char *path)
 {
     size_t slot = handle & 63u;
     size_t len = strlen(path);
-    if (len >= sizeof open_paths[slot])
-        len = sizeof open_paths[slot] - 1;
-    open_handles[slot] = handle;
-    memcpy(open_paths[slot], path, len);
-    open_paths[slot][len] = '\0';
+    open_handles[slot] = len < sizeof open_paths[slot] ? handle : 0;
+    if (open_handles[slot])
+        memcpy(open_paths[slot], path, len + 1);
 }
 static void track_close(uint32_t handle)
 {
-    size_t slot = handle & 63u;
-    if (open_handles[slot] == handle) {
-        open_handles[slot] = 0;
-        open_paths[slot][0] = '\0';
-    }
+    if (open_handles[handle & 63u] == handle)
+        open_handles[handle & 63u] = 0;
 }
-#ifdef __NetBSD__
 static uint32_t find_open(const char *path)
 {
     for (unsigned i = 0; i < 64; i++)
@@ -199,6 +194,26 @@ static uint32_t find_open(const char *path)
             return open_handles[i];
     return 0;
 }
+// from now names nothing (to is NULL) or its file is at to, replacing that.
+static void track_move(const char *from, const char *to)
+{
+    if (to && !strcmp(from, to))
+        return;
+    for (unsigned i = 0; i < 64; i++) {
+        if (!open_handles[i])
+            continue;
+        if (to && !strcmp(open_paths[i], to))
+            open_handles[i] = 0;
+        else if (to && !strcmp(open_paths[i], from))
+            track_open(open_handles[i], to);
+        else if (!strcmp(open_paths[i], from))
+            open_handles[i] = 0;
+    }
+}
+#else
+#define track_open(handle, path) ((void)0)
+#define track_close(handle) ((void)0)
+#define track_move(from, to) ((void)0)
 #endif
 
 static int semfs_open(const char *path, struct fuse_file_info *fi)
@@ -254,6 +269,14 @@ static int semfs_write(const char *path, const char *buf, size_t size,
         return pending;
     if (offset < 0)
         return -EINVAL;
+    // The kernel appends at the size it last saw; another client may have
+    // written since. Two mounts appending at once can still overlap.
+    bool is_dir = false;
+    uint64_t end = 0;
+    if (fi && (fi->flags & O_APPEND) &&
+        !sf_p9c_getattr(&client, fuse_path(path), &is_dir, &end) &&
+        end <= SF_FILE_MAX)
+        offset = (off_t)end;
     if ((uint64_t)offset > SF_FILE_MAX ||
         size > SF_FILE_MAX - (uint64_t)offset)
         return -EFBIG;
@@ -345,16 +368,14 @@ static int semfs_release(const char *path, struct fuse_file_info *fi)
 {
     (void)path;
     int pending = pending_commit();
-    if (pending)
-        return pending;
     if (!fi || !fi->fh)
-        return 0;
+        return pending;
     uint32_t handle = (uint32_t)fi->fh;
     int rc = sf_p9c_clunk_handle(&client, handle);
     track_close(handle);
     written &= ~FH_BIT(fi->fh);
     fi->fh = 0;
-    return rc;
+    return pending ? pending : rc;
 }
 
 static int exists(const char *path)
@@ -413,6 +434,10 @@ static int semfs_create(const char *path, mode_t mode,
     if (rc)
         return rc;
     rc = sf_p9c_create(&client, fuse_path(path), false);
+    bool made = !rc;
+    // Another client made it after the kernel's lookup: open that one.
+    if (rc == -EEXIST && (fi->flags & (O_CREAT | O_EXCL)) == O_CREAT)
+        rc = 0;
     if (rc)
         return rc;
     uint32_t handle = 0;
@@ -422,6 +447,8 @@ static int semfs_create(const char *path, mode_t mode,
         fi->fh = handle;
         written &= ~FH_BIT(handle);
         track_open(handle, fuse_path(path));
+    } else if (rc == -EMFILE && made) {
+        (void)sf_p9c_unlink(&client, fuse_path(path));
     }
     return rc;
 }
@@ -436,7 +463,11 @@ static int semfs_mkdir(const char *path, mode_t mode)
 static int semfs_unlink(const char *path)
 {
     int rc = pending_commit();
-    return rc ? rc : sf_p9c_unlink(&client, fuse_path(path));
+    if (!rc)
+        rc = sf_p9c_unlink(&client, fuse_path(path));
+    if (!rc)
+        track_move(fuse_path(path), NULL);
+    return rc;
 }
 
 static int semfs_rmdir(const char *path)
@@ -456,8 +487,12 @@ static int semfs_rename(const char *from, const char *to, unsigned int flags)
     if (flags & ~SEMFS_NOREPLACE)
         return -EINVAL;
     int rc = pending_commit();
-    return rc ? rc : sf_p9c_rename(&client, fuse_path(from), fuse_path(to),
-                                   flags != 0);
+    if (!rc)
+        rc = sf_p9c_rename(&client, fuse_path(from), fuse_path(to),
+                           flags != 0);
+    if (!rc)
+        track_move(fuse_path(from), fuse_path(to));
+    return rc;
 }
 
 #if defined(__OpenBSD__) || defined(SEMFS_FUSE26)
