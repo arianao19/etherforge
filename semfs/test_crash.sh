@@ -190,13 +190,22 @@ sha256_file() {
     fi
 }
 
+# OpenBSD's NFS client commits on fsync, not on close, and can miss a write
+# to send again after a server restart: there an operation counts once synced.
+settle() {
+    test -n "$late" || return 0
+    s=$mnt/$(target "$1")
+    test ! -f "$s" ||
+        perl -MIO::Handle -e 'open(F, "+<", $ARGV[0]) && F->sync or exit 1' "$s"
+}
+
 writer() {
     w=$1
     while :; do
         echo "B $w" >> "$tmp/ops"
         # stdout too: bash's printf builtin keeps output a failed write could
         # not deliver and prints it once the redirection is undone.
-        if (op "$w" "$mnt") >/dev/null 2>&1; then
+        if (op "$w" "$mnt" && settle "$w") >/dev/null 2>&1; then
             t=$(target "$w")
             # A read after the acknowledged close can hang on a dead NFS
             # mount; bound it so the writer still exits after a kill. A dead
