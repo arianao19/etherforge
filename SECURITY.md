@@ -16,7 +16,9 @@ Use GitHub's private vulnerability reporting ("Report a vulnerability" under the
 
 ## What it does not protect
 
-- Without `--sync-key`, sync is plaintext and unauthenticated. Use it only on a trusted network or inside a tunnel such as WireGuard.
+- Without `--sync-key`, sync is plaintext and unauthenticated, and its port listens on every interface. Use it only on a trusted network or inside a tunnel such as WireGuard.
+- With `--nfs-port`, any local user can connect and read and write the whole tree: the port listens on `127.0.0.1` only, but NFS credentials are not checked.
+- After a receiver restarts, packets of the peer's current epoch recorded earlier are accepted once more. Records already merged are dropped as duplicates.
 - Anyone with the key file can write to every node, under any node's origin, and can retire any node (`--retire`). All key holders are trusted alike. Guard the key like an SSH private key.
 - Deleting `WAL.epoch`, or restoring an older copy, while the key is in use can repeat nonces. Make a new key if that file is lost.
 - Traffic timing and volume are visible on the network.

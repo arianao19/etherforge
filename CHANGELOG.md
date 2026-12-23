@@ -32,6 +32,15 @@ All notable changes are listed here. Dates are UTC. Format: [Keep a Changelog](h
 
 ### Fixed
 
+- semfs: tombstones are collected when a record cannot reserve memory, so create and delete churn no longer fills the index, and remote renames fit after collection. Compaction and reclaim no longer refuse logs with reused names or long rename histories. Tests: `test_gc`, `test_reclaim`.
+- semfs: a 9P fid or NFS handle on a conflict name stays valid after the write that gives it a real file. Tests: `test_p9`, `test_nfs`.
+- semfs: the suite passes with `SF_WAL_VALUE_MAX=1048576`; the value must be 64 KiB to 16 MiB.
+- semfsd: a new node that is restarted before it has caught up still refuses local writes. Test: `test_daemon`.
+- semfsd: heartbeats no longer announce records that are not on disk, and records left by a killed run are flushed at start. A failed `fsync` is no longer retried into a false success: the WAL refuses writes until it is reopened. Tests: `test_durable`, `test_wal`.
+- semfsd NFS: a client sending endless empty RPC fragments no longer hangs the daemon. Test: `test_daemon`.
+- semfsd, chrono: started with stdin, stdout or stderr closed, messages are no longer written into the WAL. Tests: `test_daemon`, `test_cli.sh`.
+- semfs, chrono: a short file that is not a WAL is refused instead of being cut to nothing. Tests: `test_wal`, `test_cli.sh`.
+- semfs_fuse: appends go to the current end of file, open files follow renames, and a failed create leaves no file. 9P and NFS: stale fids stay stale, and listings survive changes made while they are read.
 - semfs_fuse: a FUSE `flush` commits only when its handle wrote since the last commit. A shell's `> file` closes a dup of the `O_TRUNC` descriptor before writing; that flush committed an empty version, so a crash before the write's own flush left the file empty. Found by `test_crash.sh` with `MOUNT=fuse` on Linux.
 - semfsd: fragments of a split record past the next sequence number left reassembly state for that future record, so every later in-order frame was a fragment gap and TCP catch-up kept aborting; a split record's first fragment past `agreed + 1` is now a record gap (`SF_SYNC_GAP`) and does not touch reassembly state. Test: `test_sync` future-record fragments then an in-order record.
 - semfsd: `Twstat` truncate to the current file size is now a no-op and does not mark the session dirty. NetBSD's FUSE client sends a setattr truncate to the new size after each write; the clunk after each path-based truncate committed the session mid-write, so a kill could leave a prefix version. Test: `test_p9` same-size truncate leaves the session clean.
