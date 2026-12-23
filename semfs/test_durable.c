@@ -69,6 +69,7 @@ static void test_heartbeat(const char *path, bool synced)
     assert(!arrived(peer_fd));
     close(peer_fd);
     close(d->sync_fd);
+    sf_index_free(&d->index);
     assert(sf_wal_close(&d->wal) && unlink(path) == 0);
 }
 
