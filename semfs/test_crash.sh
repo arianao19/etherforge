@@ -79,7 +79,7 @@ do_mount_nfs() {
         Darwin) mount_nfs -o vers=3,tcp,soft,timeo=2,retrans=1,port="$nfs_port",mountport="$nfs_port",locallocks,actimeo=0 127.0.0.1:/ "$mnt" ;;
         Linux) mount -t nfs -o vers=3,proto=tcp,soft,timeo=2,retrans=1,port="$nfs_port",mountport="$nfs_port",mountproto=tcp,mountvers=3,nolock,actimeo=0 127.0.0.1:/ "$mnt" ;;
         FreeBSD) mount_nfs -o nfsv3,tcp,soft,timeo=2,retrans=1,port="$nfs_port",mountport="$nfs_port",nolockd,actimeo=0 127.0.0.1:/ "$mnt" ;;
-        OpenBSD) mount_nfs -3 -T -o soft,timeo=2,retrans=1,port="$nfs_port",noac 127.0.0.1:/ "$mnt" ;;
+        OpenBSD) mount_nfs -3 -T -s -t 200 -x 1 -o port="$nfs_port",noac 127.0.0.1:/ "$mnt" ;;
         NetBSD) mount_nfs -3 -T -s -t 2 -x 1 -o port="$nfs_mount_port",noac 127.0.0.1:/ "$mnt" ;;
         esac
     do
@@ -316,7 +316,8 @@ for delay in $(awk -v s="$seed" -v n="$cycles" \
     else
         t=$(target "$last")
         d=$(diff -rq "$mnt" "$tmp/post" 2>&1 || true)
-        test "$(printf '%s\n' "$d" | wc -l)" -eq 1 || fail "more than one path differs"
+        # OpenBSD prints the diff command above each differing file.
+        test "$(printf '%s\n' "$d" | grep -vc '^diff ')" -eq 1 || fail "more than one path differs"
         case $(($last % 10)) in
         8) fail "rename left a state that is neither old nor new" ;;
         esac

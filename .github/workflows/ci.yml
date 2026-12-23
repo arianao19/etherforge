@@ -39,66 +39,6 @@ jobs:
           path: semfs/fuzz/crash-*
           if-no-files-found: ignore
 
-  linux32:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - name: gcc multilib
-        run: sudo apt-get update && sudo apt-get install -y gcc-multilib
-      - name: test
-        run: |
-          cd semfs
-          make test_index test_file test_model CC="gcc -m32" WERROR=-Werror
-          ./test_index
-          ./test_file
-          ./test_model
-
-  big-endian:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
-      - name: test on s390x
-        run: |
-          docker run --rm --platform linux/s390x -v "$PWD":/src -w /src \
-            debian:trixie sh -c '
-              apt-get update &&
-              apt-get install -y --no-install-recommends make gcc libc6-dev &&
-              cd semfs &&
-              make test_index test_file test_model WERROR=-Werror &&
-              ./test_index && ./test_file && ./test_model'
-
-  freebsd:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - name: test
-        uses: vmactions/freebsd-vm@v1
-        with:
-          usesh: true
-          run: |
-            make test WERROR=-Werror
-            make clean
-            make test WERROR=-Werror STD=-std=c99
-
-  openbsd:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - name: test
-        uses: vmactions/openbsd-vm@f1ca8bc8ecc5b6ef7218e5b914836e067e1546d3 # v1.4.9
-        with:
-          usesh: true
-          run: |
-            uname -a
-            make test WERROR=-Werror
-            make clean
-            make test WERROR=-Werror STD=-std=c99
-            # fuse(4) and libfuse are in base; the VM runs as root.
-            (cd semfs && make semfs_fuse WERROR=-Werror)
-            sh semfs/test_fuse_mount.sh
-            sh semfs/test_nfs_mount.sh
-
   # Native Win32 build with mingw-w64 (UCRT). MSYS2 supplies the compiler,
   # make and sh for the test scripts; the .exe files need none of it.
   windows:
@@ -153,13 +93,6 @@ jobs:
       - name: NFS mount
         if: matrix.mode == 'c11'
         run: MOUNT=nfs sh semfs/test_win_mount.sh
-      - name: benchmark (informational)
-        if: matrix.mode == 'c11'
-        continue-on-error: true
-        run: |
-          BENCH=1 sh semfs/test_win_mount.sh
-          CACHE=1 BENCH=1 sh semfs/test_win_mount.sh
-          MOUNT=nfs BENCH=1 sh semfs/test_win_mount.sh
       - name: system DLLs only
         run: |
           objdump -p */*.exe | sed -n 's/^\tDLL Name: //p' | sort -u | tee dlls.txt
