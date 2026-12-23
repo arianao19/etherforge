@@ -47,7 +47,10 @@ OpenBSD | NetBSD) # their mount_nfs asks port 111 for MOUNT: serve both there
 esac
 # NetBSD stores the NFS port in host byte order; the kernel reads network order.
 test "$(uname -s)" != NetBSD || nfs_mount_port=$(((111 & 255) << 8 | 111 >> 8))
-pid= writer= keep= fuse=
+pid= writer= keep= fuse= late=
+# OpenBSD's NFS client retries a dead TCP server for ever, even in umount -f:
+# the killed writer and the mount only go once semfsd answers again.
+test "$method$(uname -s)" != nfsOpenBSD || late=1
 unmount_nfs() {
     case $(uname -s) in
     Darwin | FreeBSD | OpenBSD | NetBSD)
@@ -90,6 +93,13 @@ do_mount_nfs() {
     done
 }
 
+drop_mount() { # after the kill: the writer ends, the next start mounts anew
+    test -z "$writer" || wait "$writer" 2>/dev/null || true
+    writer=
+    test "$method" = v9fs && sudo umount -l "$mnt"
+    test "$method" != nfs || unmount_nfs
+}
+
 kill_tree() { # pid: terminate it and all descendants
     for c in $(ps -axo pid=,ppid= 2>/dev/null | awk -v p="$1" '$2 == p { print $1 }'); do
         kill_tree "$c"
@@ -116,6 +126,7 @@ start() {
         sudo mount -t 9p -o "trans=unix,version=9p2000,dfltuid=$(id -u),dfltgid=$(id -g)" \
             "$tmp/sock" "$mnt"
     elif test "$method" = nfs; then
+        test -z "$late" || drop_mount
         do_mount_nfs
     elif test -z "$fuse"; then
         ./semfs_fuse --socket "$tmp/sock" ${CACHE:+--cache-timeout "$CACHE"} \
@@ -265,10 +276,7 @@ for delay in $(awk -v s="$seed" -v n="$cycles" \
         fi
         sleep 0.1
     done
-    wait "$writer" 2>/dev/null || true
-    writer=
-    test "$method" = v9fs && sudo umount -l "$mnt"
-    test "$method" = nfs && unmount_nfs
+    test -n "$late" || drop_mount
     cp "$tmp/wal" "$tmp/wal.killed" # as the kill left it, before repair
     # Every third restart compacts the log first; every sixth kills the
     # compaction part way. Either way the checks below must hold.
