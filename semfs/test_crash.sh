@@ -40,12 +40,13 @@ else
 fi
 nfs_port=$((20000 + $$ % 20000))
 nfs_mount_port=$nfs_port
-if test "$(uname -s)" = NetBSD; then
-    # NetBSD mount_nfs asks port 111 for MOUNT and stores the NFS port in host
-    # byte order; the kernel reads network order. Serve both on 111.
+case $(uname -s) in
+OpenBSD | NetBSD) # their mount_nfs asks port 111 for MOUNT: serve both there
     nfs_port=111
-    nfs_mount_port=$(( ((111 & 255) << 8) | ((111 >> 8) & 255) ))
-fi
+    nfs_mount_port=111 ;;
+esac
+# NetBSD stores the NFS port in host byte order; the kernel reads network order.
+test "$(uname -s)" != NetBSD || nfs_mount_port=$(((111 & 255) << 8 | 111 >> 8))
 pid= writer= keep= fuse=
 unmount_nfs() {
     case $(uname -s) in
