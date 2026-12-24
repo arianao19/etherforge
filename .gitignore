@@ -2,9 +2,6 @@
 *.o
 *.exe
 *.dSYM/
-/wirebus/probe
-/wirebus/test_frame
-/wirebus/test_transport
 /semfs/semfsd
 /semfs/semfs_fuse
 /semfs/bench
@@ -37,6 +34,4 @@
 /semfs/test_reclaim
 /semfs/test_sync
 /semfs/test_wal
-/chrono/chrono
-/chrono/test_chrono
-/chrono/test_chrono_wal
+.DS_Store

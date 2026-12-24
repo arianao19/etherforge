@@ -110,59 +110,19 @@ static bool valid_path(const uint8_t *path, size_t len)
     return true;
 }
 
-static bool parse_edge(const uint8_t *key, size_t key_len,
-                       const uint8_t **from, size_t *from_len,
-                       const uint8_t **to, size_t *to_len)
+// Tags (t path NUL text) and edges (e path NUL path) of older versions:
+// nothing reads or writes them now, but logs and peers may still hold some.
+static bool valid_pair_key(const uint8_t *key, size_t key_len)
 {
-    if (!key || key_len < 2 || key[0] != 'e')
-        return false;
-    const uint8_t *body = key + 1;
-    size_t len = key_len - 1;
-    const uint8_t *separator = memchr(body, 0, len);
+    const uint8_t *body = key + 1, *separator = memchr(body, 0, key_len - 1);
     if (!separator)
         return false;
     size_t first = (size_t)(separator - body);
     const uint8_t *second = separator + 1;
-    size_t second_len = len - first - 1;
-    if (!valid_path(body, first) || !valid_path(second, second_len))
-        return false;
-    if (from) {
-        *from = body;
-        *from_len = first;
-    }
-    if (to) {
-        *to = second;
-        *to_len = second_len;
-    }
-    return true;
-}
-
-static bool parse_tag(const uint8_t *key, size_t key_len,
-                      const uint8_t **path, size_t *path_len,
-                      const uint8_t **tag, size_t *tag_len)
-{
-    if (!key || key_len < 2 || key[0] != 't')
-        return false;
-    const uint8_t *body = key + 1;
-    size_t len = key_len - 1;
-    const uint8_t *separator = memchr(body, 0, len);
-    if (!separator)
-        return false;
-    size_t first = (size_t)(separator - body);
-    const uint8_t *second = separator + 1;
-    size_t second_len = len - first - 1;
-    if (!valid_path(body, first) || !second_len ||
-        memchr(second, 0, second_len))
-        return false;
-    if (path) {
-        *path = body;
-        *path_len = first;
-    }
-    if (tag) {
-        *tag = second;
-        *tag_len = second_len;
-    }
-    return true;
+    size_t second_len = key_len - first - 2;
+    return valid_path(body, first) &&
+           (key[0] == 'e' ? valid_path(second, second_len)
+                          : second_len && !memchr(second, 0, second_len));
 }
 
 static bool valid_key(const uint8_t *key, size_t key_len)
@@ -171,11 +131,7 @@ static bool valid_key(const uint8_t *key, size_t key_len)
         return false;
     if (key[0] == 'p' || key[0] == 'd')
         return valid_path(key + 1, key_len - 1);
-    if (key[0] == 'e')
-        return parse_edge(key, key_len, NULL, NULL, NULL, NULL);
-    if (key[0] == 't')
-        return parse_tag(key, key_len, NULL, NULL, NULL, NULL);
-    return false;
+    return (key[0] == 'e' || key[0] == 't') && valid_pair_key(key, key_len);
 }
 
 static const uint8_t *slot_key(const SfIndex *index, const SfIndexSlot *slot)
@@ -2090,7 +2046,7 @@ static bool append_apply(SfIndex *index, SfWal *wal, const SfStamp *stamp,
                                 key_len, value, value_len, seq_out);
 }
 
-// Random, so independent writers (daemon, FUSE, chrono) never share a dot.
+// Random, so independent writers (two nodes, or a new WAL) never share a dot.
 static uint32_t new_origin(void)
 {
     uint32_t id = 0;
@@ -2296,7 +2252,6 @@ enum SfIndexRemote sf_index_commit_remote(SfIndex *index, SfWal *wal,
 }
 
 // shortcut: single-threaded callers only (semfsd loop, FUSE with -s).
-static uint8_t joined[SF_WAL_VALUE_MAX];
 static uint8_t copy_value_buf[SF_WAL_VALUE_MAX];
 
 static bool commit_synced(SfIndex *index, SfWal *wal, unsigned op,
@@ -2329,7 +2284,7 @@ static bool find_path_slot(SfIndex *index, const char *path,
 
 uint64_t sf_index_now_ms(void)
 {
-    return wb_monotonic_ns() / 1000000u;
+    return sf_monotonic_ns() / 1000000u;
 }
 
 static void format_digits(char *out, unsigned value)
@@ -4526,108 +4481,24 @@ static bool has_children(const SfIndex *index, const char *path, size_t len)
     return false;
 }
 
-// Tag/edge key naming path (as tagged path, edge source or edge target)
-// rebuilt for `to`; *len 0 when the key does not mention path.
-static bool relinked_key(const uint8_t *key, size_t key_len, const char *path,
-                         size_t path_len, const char *to, uint8_t *out,
-                         size_t *len)
+// Room for the new name, checked before anything is written. The old key
+// stays as a tombstone (it may still win against a peer), so it does not
+// count as freed. src/dst: keys of the names (the file's own value is checked
+// by the commit).
+static bool rename_fits(SfIndex *index, uint8_t *src, uint8_t *dst,
+                        size_t src_len, size_t dst_len)
 {
-    const uint8_t *a = NULL, *b = NULL;
-    size_t a_len = 0, b_len = 0;
-    *len = 0;
-    bool tag = parse_tag(key, key_len, &a, &a_len, &b, &b_len);
-    if (!tag && !parse_edge(key, key_len, &a, &a_len, &b, &b_len))
-        return true;
-    bool hit_a = a_len == path_len && !memcmp(a, path, path_len);
-    bool hit_b = !tag && b_len == path_len && !memcmp(b, path, path_len);
-    if (!hit_a && !hit_b)
-        return true;
-    size_t to_len = strlen(to);
-    size_t first = hit_a ? to_len : a_len, second = hit_b ? to_len : b_len;
-    if (2 + first + second > SF_WAL_KEY_MAX)
-        return false;
-    out[0] = key[0];
-    memcpy(out + 1, hit_a ? (const uint8_t *)to : a, first);
-    out[1 + first] = 0;
-    memcpy(out + 2 + first, hit_b ? (const uint8_t *)to : b, second);
-    *len = 2 + first + second;
-    return true;
-}
-
-// Rename moves every tag and edge naming path. Checks key lengths and
-// capacity before writing anything: running out halfway left the file moved
-// and some tags on the old name. Old keys stay as tombstones (they may still
-// win against a peer), so none count as freed. src/dst: keys of the names
-// (the file's own value is checked by the first commit, before any write).
-static bool relink_fits(SfIndex *index, const char *path, const char *to,
-                        uint8_t *src, uint8_t *dst, size_t src_len,
-                        size_t dst_len)
-{
-    uint8_t moved[SF_WAL_KEY_MAX];
-    size_t path_len = strlen(path), moved_len = 0;
-    uint64_t keys = 0, key_bytes = 0;
+    uint64_t keys = 0;
     for (int pass = 0; pass < 2; pass++) {
         src[0] = dst[0] = pass ? 'd' : 'p';
         const SfIndexSlot *from = find_slot(index, src, src_len);
-        if (from && from->live && !find_slot(index, dst, dst_len)) {
+        if (from && from->live && !find_slot(index, dst, dst_len))
             keys++;
-            key_bytes += dst_len;
-        }
-    }
-    for (uint32_t i = 0; i < index->entry_count; i++) {
-        const SfIndexSlot *slot = &index->slots[i];
-        if (!slot->live)
-            continue;
-        if (!relinked_key(slot_key(index, slot), slot->key_len, path,
-                          path_len, to, moved, &moved_len))
-            return false;
-        if (moved_len && !find_slot(index, moved, moved_len)) {
-            keys++;
-            key_bytes += moved_len;
-        }
     }
     uint64_t horizon = index->gc_candidate > index->gc_horizon
                            ? index->gc_candidate
                            : index->gc_horizon;
-    return room_for_keys(index, keys, key_bytes, horizon);
-}
-
-static bool relink(SfIndex *index, SfWal *wal, const char *path,
-                   const char *to, uint64_t *seq_out)
-{
-    static uint8_t key[SF_WAL_KEY_MAX], moved[SF_WAL_KEY_MAX];
-    size_t path_len = strlen(path), moved_len = 0;
-    for (bool more = true; more;) {
-        more = false;
-        for (uint32_t i = 0; i < index->entry_count && !more; i++) {
-            const SfIndexSlot *slot = &index->slots[i];
-            if (!slot->live ||
-                !relinked_key(slot_key(index, slot), slot->key_len, path,
-                              path_len, to ? to : path, moved, &moved_len) ||
-                !moved_len)
-                continue;
-            // Copy first: committing may move slots and keys under the slot.
-            size_t key_len = slot->key_len, len = 0;
-            const uint8_t *val = NULL;
-            memcpy(key, slot_key(index, slot), key_len);
-            if (slot->val_len &&
-                (!ensure_read_buf(index) ||
-                 !read_head_record(index, slot,
-                                   &slot->heads[slot_main_index(slot)],
-                                   index->read_buf, SF_WAL_RECORD_MAX, &val,
-                                   &len)))
-                return false;
-            if (len)
-                memcpy(joined, val, len);
-            if ((to && !sf_index_commit(index, wal, SF_WAL_PUT, moved,
-                                        moved_len, joined, len, seq_out)) ||
-                !sf_index_commit(index, wal, SF_WAL_DELETE, key, key_len, NULL,
-                                 0, seq_out))
-                return false;
-            more = true;
-        }
-    }
-    return true;
+    return room_for_keys(index, keys, keys * dst_len, horizon);
 }
 
 bool sf_index_create(SfIndex *index, SfWal *wal, const char *path, bool dir,
@@ -4693,7 +4564,7 @@ bool sf_index_remove(SfIndex *index, SfWal *wal, const char *path,
     if (ok && has_dir)
         ok = sf_index_commit(index, wal, SF_WAL_DELETE, dir, key_len, NULL, 0,
                              seq_out);
-    return ok && relink(index, wal, path, NULL, seq_out) && sf_wal_sync(wal);
+    return ok && sf_wal_sync(wal);
 }
 
 // 1: go ahead, 0: same name (nothing to do), -1: refused.
@@ -4721,7 +4592,7 @@ static int rename_check(SfIndex *index, const char *from, const char *to,
         return -1;
     if ((sf_index_exists(index, to, &to_dir) &&
          (to_dir != from_dir || has_children(index, to, *dst_len - 1))) ||
-        !relink_fits(index, from, to, src, dst, *src_len, *dst_len))
+        !rename_fits(index, src, dst, *src_len, *dst_len))
         return -1;
     return 1;
 }
@@ -4736,7 +4607,7 @@ bool sf_index_rename_ok(SfIndex *index, const char *from, const char *to,
 }
 
 // Rename is one v3 record carrying both the new name and the old-name
-// tombstone. Tags and edges move in records after it.
+// tombstone.
 bool sf_index_rename(SfIndex *index, SfWal *wal, const char *from,
                      const char *to, bool *busy_dir, uint64_t *seq_out)
 {
@@ -4773,7 +4644,7 @@ bool sf_index_rename(SfIndex *index, SfWal *wal, const char *from,
             !commit_value_at(index, wal, 'd', to, copy_value_buf, value_len,
                              seq_out))
             return false;
-        return relink(index, wal, from, to, seq_out) && sf_wal_sync(wal);
+        return sf_wal_sync(wal);
     }
     // Source file: a real p slot or a derived conflict head.
     SfIndexSlot *sslot = NULL;
@@ -4842,7 +4713,7 @@ bool sf_index_rename(SfIndex *index, SfWal *wal, const char *from,
         !commit_value_at(index, wal, 'p', to, copy_value_buf, value_len,
                          seq_out))
         return false;
-    return relink(index, wal, from, to, seq_out) && sf_wal_sync(wal);
+    return sf_wal_sync(wal);
 }
 
 static bool resolve_file_head(SfIndex *index, const char *path,
@@ -5389,90 +5260,4 @@ bool sf_index_list_scratch(SfIndex *index, const char *dir, size_t *count)
                        (size_t)index->list_cap * 2))
             return false;
     }
-}
-
-bool sf_index_tags(const SfIndex *index, const char *path,
-                   SfIndexRef *tags, size_t capacity, size_t *count)
-{
-    if (!index || !path || !tags || !count)
-        return false;
-    size_t path_len = strlen(path);
-    if (!valid_path((const uint8_t *)path, path_len) ||
-        path_len + 1 > SF_WAL_KEY_MAX) {
-        *count = 0;
-        return false;
-    }
-    size_t used = 0;
-    for (uint32_t i = 0; i < index->entry_count; i++) {
-        const SfIndexSlot *slot = &index->slots[i];
-        if (!slot->live)
-            continue;
-        const uint8_t *key = slot_key(index, slot);
-        const uint8_t *tag_path, *tag;
-        size_t tag_path_len, tag_len;
-        if (!parse_tag(key, slot->key_len, &tag_path, &tag_path_len,
-                       &tag, &tag_len))
-            continue;
-        if (tag_path_len != path_len || memcmp(tag_path, path, path_len))
-            continue;
-        if (used >= capacity) {
-            *count = used;
-            return false;
-        }
-        tags[used].bytes = tag;
-        tags[used].len = tag_len;
-        used++;
-    }
-    *count = used;
-    return true;
-}
-
-static bool edge_query(const SfIndex *index, const char *path,
-                       SfIndexRef *out, size_t capacity, size_t *count,
-                       bool want_from)
-{
-    if (!index || !path || !out || !count)
-        return false;
-    size_t path_len = strlen(path);
-    if (!valid_path((const uint8_t *)path, path_len) ||
-        path_len + 1 > SF_WAL_KEY_MAX) {
-        *count = 0;
-        return false;
-    }
-    size_t used = 0;
-    for (uint32_t i = 0; i < index->entry_count; i++) {
-        const SfIndexSlot *slot = &index->slots[i];
-        if (!slot->live)
-            continue;
-        const uint8_t *key = slot_key(index, slot);
-        const uint8_t *from, *to;
-        size_t from_len, to_len;
-        if (!parse_edge(key, slot->key_len, &from, &from_len, &to, &to_len))
-            continue;
-        const uint8_t *match = want_from ? from : to;
-        size_t match_len = want_from ? from_len : to_len;
-        if (match_len != path_len || memcmp(match, path, path_len))
-            continue;
-        if (used >= capacity) {
-            *count = used;
-            return false;
-        }
-        out[used].bytes = want_from ? to : from;
-        out[used].len = want_from ? to_len : from_len;
-        used++;
-    }
-    *count = used;
-    return true;
-}
-
-bool sf_index_edges(const SfIndex *index, const char *from,
-                    SfIndexRef *targets, size_t capacity, size_t *count)
-{
-    return edge_query(index, from, targets, capacity, count, true);
-}
-
-bool sf_index_backlinks(const SfIndex *index, const char *to,
-                        SfIndexRef *sources, size_t capacity, size_t *count)
-{
-    return edge_query(index, to, sources, capacity, count, false);
 }

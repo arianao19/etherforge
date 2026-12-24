@@ -383,11 +383,13 @@ class Node:
 class Proxy:
     def __init__(self, face_a, face_b, port_a, port_b, log):
         self.args = [proxy_bin, "--proxy", str(face_a), str(face_b),
-                     str(port_a), str(port_b), "1", "1", "1", "1"]
+                     str(port_a), str(port_b), "1", "1", "1", "1", "1"]
         self.log = log
         self.proc = None
         self.env = os.environ.copy()
         self.env["SEMFS_PROXY_SECONDS"] = str(duration + 7200)
+        # One chunk in so many cuts the stream or has a bit flipped.
+        self.env.setdefault("SEMFS_PROXY_FAULTS", "50")
 
     def start(self):
         log = open(self.log, "ab")
@@ -463,39 +465,22 @@ def main():
               (duration, seed, tmp), flush=True)
 
         restarts = 0
-        stalls = 0
-
-        def restart_all():
-            nonlocal restarts, stalls
-            for n in nodes:
-                n.kill9()
-            time.sleep(0.5)
-            for n in nodes:
-                n.start()
-            restarts += 3
-            stalls += 1
 
         def wait_file(name, data, timeout=30):
-            for attempt in range(4):
-                deadline = time.monotonic() + timeout
-                while time.monotonic() < deadline:
-                    good = True
-                    for n in nodes:
-                        try:
-                            if n.client.read_file(name) != data:
-                                good = False
-                                break
-                        except (OSError, P9Error):
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                good = True
+                for n in nodes:
+                    try:
+                        if n.client.read_file(name) != data:
                             good = False
                             break
-                    if good:
-                        return
-                    time.sleep(0.2)
-                if attempt == 3:
-                    break
-                print("soak: waiting for %s stalled, restarting all nodes" %
-                      name, flush=True)
-                restart_all()
+                    except (OSError, P9Error):
+                        good = False
+                        break
+                if good:
+                    return
+                time.sleep(0.2)
             raise RuntimeError("initial sync timeout for %s" % name)
 
         for i in range(3):
@@ -645,15 +630,9 @@ def main():
         def converge(timeout):
             deadline = time.monotonic() + timeout
             reason = "not checked"
-            last_sig = None
-            last_change = time.monotonic()
             while time.monotonic() < deadline:
                 try:
                     names_sets = [set(n.client.list_root()) for n in nodes]
-                    sig = tuple(len(s) for s in names_sets)
-                    if sig != last_sig:
-                        last_sig = sig
-                        last_change = time.monotonic()
                     if all(s == names_sets[0] for s in names_sets[1:]) and \
                             len(names_sets[0]) == expected_files:
                         maps = []
@@ -669,19 +648,13 @@ def main():
                             return
                 except (OSError, P9Error, socket.timeout) as exc:
                     reason = "client error: %r" % exc
-                if time.monotonic() - last_change > 120:
-                    print("soak: convergence stalled (%s), restarting all nodes"
-                          % reason, flush=True)
-                    restart_all()
-                    last_sig = None
-                    last_change = time.monotonic()
                 time.sleep(2)
             raise RuntimeError("convergence failed: %s" % reason)
 
         converge(max(120, min(900, duration)))
         print("soak: PASS duration=%ds seed=%d writes=%d conflicts=%d "
-              "restarts=%d stalls=%d bytes=%d files=%d" %
-              (duration, seed, writes, conflicts, restarts, stalls,
+              "restarts=%d bytes=%d files=%d" %
+              (duration, seed, writes, conflicts, restarts,
                bytes_written, expected_files), flush=True)
         ok = True
     except BaseException as exc:

@@ -4,18 +4,21 @@
 # Not part of `make test`: mounting depends on host setup. Changes no system config.
 # Two semfsd nodes sync over localhost; A and B are each mounted through
 # their 9P socket. A write on A's mount must show up on B's.
-# Usage: sh test_fuse_mount.sh   (PORT_A/PORT_B pick other UDP/TCP ports;
+# Usage: sh test_fuse_mount.sh   (PORT_A/PORT_B pick other TCP ports;
 # CACHE=SECONDS passes --cache-timeout to semfs_fuse)
 set -eu
 cd "$(dirname "$0")"
 . ./mount_lib.sh
 
-make semfsd semfs_fuse test_fuse_ops chrono >/dev/null
+make semfsd semfs_fuse test_fuse_ops >/dev/null
 ./test_fuse_ops
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/semfs-fuse.XXXXXX")
 port_a=${PORT_A:-$((20000 + $$ % 20000))}
 port_b=${PORT_B:-$((port_a + 1))}
 mkdir "$tmp/a" "$tmp/b"
+unmounted=$(ls -di "$tmp/a") # the inode changes with the mount
+dd if=/dev/urandom of="$tmp/key" bs=32 count=1 2>/dev/null
+chmod 600 "$tmp/key"
 pids= mounts=
 cleanup() {
     set +e
@@ -32,7 +35,7 @@ trap 'exit 1' INT TERM
 node() { # name port peer_port session peer_session
     ./semfsd --wal "$tmp/$1.wal" --socket "$tmp/$1.sock" \
         --sync-port "$2" --sync-session "$4" \
-        --sync-peer "127.0.0.1:$3" --sync-peer-session "$5" \
+        --sync-peer "127.0.0.1:$3" --sync-peer-session "$5" --sync-key "$tmp/key" \
         2>>"$tmp/$1.log" &
     pids="$pids $!"
     n=0
@@ -47,22 +50,23 @@ node() { # name port peer_port session peer_session
     mounts="$mounts $tmp/$1"
 }
 
-../chrono/chrono run --wal "$tmp/a.wal" -- /bin/sh -c 'exit 0' >/dev/null
 node a "$port_a" "$port_b" 1 2
 node b "$port_b" "$port_a" 2 1
 mnt=$tmp/a
 tries=0
-until ls "$mnt/chrono" >/dev/null 2>&1; do
+while test "$(ls -di "$mnt")" = "$unmounted"; do
     tries=$((tries + 1))
     test "$tries" -lt 50 || { echo "mount did not appear" >&2; exit 1; }
     sleep 0.1
 done
-
-# One file per run, one line per event (START, EXIT, RESOURCE).
-test "$(ls "$mnt/chrono" | wc -l | tr -d ' ')" -eq 1
-file=$(find "$mnt/chrono" -type f | head -n 1)
-grep -q "kind=START" "$file"
-test "$(wc -l < "$file" | tr -d ' ')" -eq 3
+# A new node takes writes once it has read its peer's log.
+tries=0
+until mkdir "$mnt/dir" 2>/dev/null; do
+    tries=$((tries + 1))
+    test "$tries" -lt 100 || { echo "no writes accepted" >&2; exit 1; }
+    sleep 0.1
+done
+file=$mnt/dir/file
 printf 'hello' > "$file"
 printf ' world' >> "$file"
 test "$(cat "$file")" = "hello world"

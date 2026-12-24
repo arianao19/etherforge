@@ -1,5 +1,5 @@
-#ifndef WB_OS_H
-#define WB_OS_H
+#ifndef SF_OS_H
+#define SF_OS_H
 
 // Native Windows (mingw-w64): the POSIX calls the modules make, mapped to
 // Win32 and Winsock in os_win.c. Include it last, after every system header:
@@ -83,6 +83,9 @@ int os_lstat(const char *path, struct os_stat *st);
 
 #ifndef O_NONBLOCK
 #define O_NONBLOCK 0x100000 // sockets only, through fcntl
+#endif
+#ifndef O_CLOEXEC
+#define O_CLOEXEC 0 // os_open never lets a child inherit
 #endif
 #ifndef F_OK
 #define F_OK 0
@@ -261,7 +264,7 @@ pid_t os_spawn(const char *path, char *const argv[], int in, int out,
                int err);
 // Path of the running executable, UTF-8.
 const char *os_self(void);
-// Process creation shared with chrono: argv[0] is searched as CreateProcess
+// Process creation under os_spawn: argv[0] is searched as CreateProcess
 // does; the child gets this process's standard handles and starts suspended
 // in job when job is not NULL. Returns the process handle, or NULL with the
 // Win32 error in *error.

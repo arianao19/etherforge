@@ -44,12 +44,12 @@ static void die(const char *what, int err)
 
 static void start(void)
 {
-    t0 = wb_monotonic_ns();
+    t0 = sf_monotonic_ns();
 }
 
 static void lap(const char *name)
 {
-    printf("%s\t%.1f\n", name, (double)(wb_monotonic_ns() - t0) / 1e6);
+    printf("%s\t%.1f\n", name, (double)(sf_monotonic_ns() - t0) / 1e6);
     fflush(stdout);
 }
 

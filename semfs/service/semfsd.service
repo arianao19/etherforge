@@ -1,0 +1,15 @@
+# systemd, for one user:
+#   cp semfsd.service ~/.config/systemd/user/
+#   cp semfsd.conf ~/.config/semfsd.conf    (and edit it)
+#   systemctl --user enable --now semfsd
+#   loginctl enable-linger                  (keep it running after logout)
+[Unit]
+Description=semfs replicated file store
+
+[Service]
+ExecStart=/usr/local/sbin/semfsd -f %h/.config/semfsd.conf
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

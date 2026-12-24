@@ -377,6 +377,60 @@ static bool handle_version(SfP9Session *session, Reader *r, uint8_t *out,
     return reply_done(out, &pos, out_len);
 }
 
+static const SfP9Qid status_qid = {0, 0, UINT64_MAX};
+
+static bool attach_status(SfP9Session *session, uint32_t fid, uint8_t *out,
+                          size_t cap, uint16_t tag, size_t *out_len)
+{
+    SfP9Fid *entry = fid_alloc(session, fid, "/", 1, 0);
+    if (!entry)
+        return reply_error(out, cap, tag, "fid in use", out_len);
+    entry->status = true;
+    entry->path[0] = 0;
+    entry->path_len = 0;
+    size_t pos = 0;
+    if (!reply_start(out, cap, SF_P9_RATTACH, tag, &pos) ||
+        !put_qid(out, cap, &pos, status_qid))
+        return false;
+    return reply_done(out, &pos, out_len);
+}
+
+static bool open_status(SfP9Session *session, SfP9Fid *entry, uint8_t mode,
+                        uint8_t *out, size_t cap, uint16_t tag,
+                        size_t *out_len)
+{
+    if (mode != 0)
+        return reply_error(out, cap, tag, "bad mode", out_len);
+    session->status(session->status_ctx, session->status_text,
+                    sizeof session->status_text);
+    entry->open = true;
+    size_t pos = 0;
+    if (!reply_start(out, cap, SF_P9_ROPEN, tag, &pos) ||
+        !put_qid(out, cap, &pos, status_qid) || !put32(out, cap, &pos, 0))
+        return false;
+    return reply_done(out, &pos, out_len);
+}
+
+static bool read_status(const SfP9Session *session, uint64_t offset,
+                        uint32_t count, uint8_t *out, size_t cap, uint16_t tag,
+                        size_t *out_len)
+{
+    size_t len = strlen(session->status_text);
+    size_t start = offset < len ? (size_t)offset : len;
+    size_t n = len - start < count ? len - start : count;
+    if (cap < 11)
+        return false;
+    if (n > cap - 11)
+        n = cap - 11;
+    size_t pos = 0;
+    if (!reply_start(out, cap, SF_P9_RREAD, tag, &pos) ||
+        !put32(out, cap, &pos, (uint32_t)n) ||
+        !put_bytes(out, cap, &pos,
+                   (const uint8_t *)session->status_text + start, n))
+        return false;
+    return reply_done(out, &pos, out_len);
+}
+
 static bool handle_attach(SfP9Session *session, Reader *r, uint8_t *out,
                           size_t cap, uint16_t tag, size_t *out_len)
 {
@@ -390,6 +444,8 @@ static bool handle_attach(SfP9Session *session, Reader *r, uint8_t *out,
     (void)uname_len;
     if (afid != SF_P9_NOFID)
         return reply_error(out, cap, tag, "auth not supported", out_len);
+    if (session->status && aname_len == 6 && !memcmp(aname, "status", 6))
+        return attach_status(session, fid, out, cap, tag, out_len);
     if (aname_len && !(aname_len == 1 && aname[0] == '/'))
         return reply_error(out, cap, tag, "bad aname", out_len);
     uint64_t generation = 0;
@@ -476,6 +532,8 @@ static bool handle_open(SfP9Session *session, Reader *r, uint8_t *out,
     SfP9Fid *entry = fid_find(session, fid);
     if (!entry || entry->open)
         return reply_error(out, cap, tag, "bad fid", out_len);
+    if (entry->status)
+        return open_status(session, entry, mode, out, cap, tag, out_len);
     if (!entry->path_len)
         return reply_error(out, cap, tag, "bad fid", out_len);
     if (!fid_current(session, entry))
@@ -597,6 +655,8 @@ static bool handle_read(SfP9Session *session, Reader *r, uint8_t *out,
     SfP9Fid *entry = fid_find(session, fid);
     if (!entry || !entry->open)
         return reply_error(out, cap, tag, "bad fid", out_len);
+    if (entry->status)
+        return read_status(session, offset, count, out, cap, tag, out_len);
     if (!fid_current(session, entry))
         return reply_error(out, cap, tag, "Stale file handle", out_len);
     if (entry->is_dir)

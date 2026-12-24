@@ -5,7 +5,7 @@ set -eu
 cd "$(dirname "$0")"
 . ./mount_lib.sh
 
-make semfsd chrono >/dev/null
+make semfsd >/dev/null
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/semfs-9p.XXXXXX")
 mnt=$tmp/mnt
 mkdir "$mnt"
@@ -19,7 +19,6 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 1' INT TERM
 
-../chrono/chrono run --wal "$tmp/wal" -- /bin/sh -c 'exit 0' >/dev/null
 ./semfsd --wal "$tmp/wal" --socket "$tmp/sock" &
 pid=$!
 tries=0
@@ -32,10 +31,8 @@ done
 sudo mount -t 9p -o "trans=unix,version=9p2000,dfltuid=$(id -u),dfltgid=$(id -g)" \
     "$tmp/sock" "$mnt"
 
-test "$(ls "$mnt/chrono" | wc -l | tr -d ' ')" -eq 1
-file=$(find "$mnt/chrono" -type f | head -n 1)
-grep -q "kind=START" "$file"
-test "$(wc -l < "$file" | tr -d ' ')" -eq 3
+mkdir "$mnt/dir"
+file=$mnt/dir/file
 printf 'hello' > "$file"
 printf ' world' >> "$file"
 test "$(cat "$file")" = "hello world"

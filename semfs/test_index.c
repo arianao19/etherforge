@@ -21,12 +21,6 @@
 static SfIndex index_state;
 static void fresh(char *path);
 
-static bool key_is(const SfIndexRef *ref, const char *text)
-{
-    return ref->len == strlen(text) &&
-           !memcmp(ref->bytes, text, ref->len);
-}
-
 static bool child_is(const SfIndexEntry *entry, const char *name,
                      unsigned type)
 {
@@ -1278,6 +1272,17 @@ static void test_session_powerloss(void)
     sf_index_init(&index_state);
 }
 
+static bool has_key(const uint8_t *key, size_t len)
+{
+    for (uint32_t i = 0; i < index_state.entry_count; i++) {
+        const SfIndexSlot *slot = &index_state.slots[i];
+        if (slot->live && slot->key_len == len &&
+            !memcmp(index_state.keys + slot->key_off, key, len))
+            return true;
+    }
+    return false;
+}
+
 static void test_fs_ops(const char *tmp)
 {
     SfWal wal;
@@ -1309,42 +1314,20 @@ static void test_fs_ops(const char *tmp)
     assert(sf_index_rename(&index_state, &wal, "/g", "/h", NULL, NULL));
     expect_value("/h", "data");
 
-    // Tags and edges follow a rename and go away with an unlink.
-    static const uint8_t tag_key[] = "t/h\0blue", edge_out[] = "e/h\0/e";
-    static const uint8_t edge_in[] = "e/e\0/h", loop[] = "e/h\0/h";
-    const uint8_t *keys[4] = {tag_key, edge_out, edge_in, loop};
-    size_t lens[4] = {sizeof tag_key - 1, sizeof edge_out - 1,
-                      sizeof edge_in - 1, sizeof loop - 1};
-    for (unsigned i = 0; i < 4; i++)
-        assert(sf_index_commit(&index_state, &wal, SF_WAL_PUT, keys[i],
-                               lens[i], NULL, 0, NULL));
+    // Tags and edges of older versions are carried along, bound to nothing.
+    static const uint8_t tag_key[] = "t/h\0blue", edge_key[] = "e/e\0/h";
+    assert(sf_index_commit(&index_state, &wal, SF_WAL_PUT, tag_key,
+                           sizeof tag_key - 1, NULL, 0, NULL) &&
+           sf_index_commit(&index_state, &wal, SF_WAL_PUT, edge_key,
+                           sizeof edge_key - 1, NULL, 0, NULL));
     assert(sf_index_rename(&index_state, &wal, "/h", "/k", NULL, NULL));
-    SfIndexRef refs[4];
-    assert(sf_index_tags(&index_state, "/k", refs, 4, &count) && count == 1 &&
-           key_is(&refs[0], "blue"));
-    assert(sf_index_tags(&index_state, "/h", refs, 4, &count) && count == 0);
-    assert(sf_index_edges(&index_state, "/k", refs, 4, &count) && count == 2);
-    assert(sf_index_backlinks(&index_state, "/k", refs, 4, &count) &&
-           count == 2); // from /e and the self-loop
-    assert(sf_index_edges(&index_state, "/h", refs, 4, &count) && count == 0);
     assert(sf_index_rename(&index_state, &wal, "/k", "/h", NULL, NULL));
-    // A rename whose moved keys would exceed SF_WAL_KEY_MAX is refused whole.
-    char long_path[SF_WAL_KEY_MAX - 4];
-    memset(long_path, 'x', sizeof long_path - 1);
-    long_path[0] = '/';
-    long_path[sizeof long_path - 1] = 0;
-    assert(!sf_index_rename(&index_state, &wal, "/h", long_path, NULL, NULL));
     expect_value("/h", "data");
     assert(sf_index_remove(&index_state, &wal, "/e", NULL));
     assert(!sf_index_remove(&index_state, &wal, "/e", NULL));
-    // Removing /e dropped the edges naming it; removing /h drops the rest.
-    assert(sf_index_backlinks(&index_state, "/h", refs, 4, &count) &&
-           count == 1); // only the self-loop remains
     assert(sf_index_remove(&index_state, &wal, "/h", NULL));
-    assert(sf_index_tags(&index_state, "/h", refs, 4, &count) && count == 0);
-    assert(sf_index_edges(&index_state, "/h", refs, 4, &count) && count == 0);
-    assert(sf_index_backlinks(&index_state, "/h", refs, 4, &count) &&
-           count == 0);
+    assert(has_key(tag_key, sizeof tag_key - 1) &&
+           has_key(edge_key, sizeof edge_key - 1));
     assert(sf_index_write(&index_state, &wal, "/h", 0, "data", 4, NULL));
     // Create/remove churn past the initial heap capacities.
     char name[32];
@@ -1511,7 +1494,6 @@ static void test_bad_paths(void)
     static const char *bad[] = {"", "a", "/a/", "//a", "/a//b", "/a/./b",
                                 "/a/../b", "/.", "/.."};
     SfIndexEntry entries[2];
-    SfIndexRef refs[2];
     const uint8_t *value = NULL;
     size_t count = 9, len = 0;
     bool is_dir = false;
@@ -1522,11 +1504,6 @@ static void test_bad_paths(void)
         assert(!sf_index_list(&index_state, bad[i], entries, 2, &count) &&
                count == 0);
         count = 9;
-        assert(!sf_index_tags(&index_state, bad[i], refs, 2, &count) &&
-               count == 0);
-        count = 9;
-        assert(!sf_index_edges(&index_state, bad[i], refs, 2, &count) &&
-               count == 0);
     }
     static char long_path[SF_WAL_KEY_MAX + 1];
     memset(long_path, 'x', SF_WAL_KEY_MAX);
@@ -1538,12 +1515,20 @@ static void test_bad_paths(void)
     assert(!sf_index_can_apply(&index_state, SF_WAL_PUT, nul_key,
                                sizeof nul_key - 1, 0));
     assert(!sf_index_can_apply(&index_state, SF_WAL_PUT, NULL, 0, 0));
+    // Tags and edges: a valid path, a NUL, then text or another path.
+    static const struct { const char *key; size_t len; bool ok; } pairs[] = {
+        {"t/a\0x", 5, true},  {"e/a\0/b", 6, true}, {"t/a", 3, false},
+        {"e/a", 3, false},    {"t", 1, false},      {"t/a\0", 4, false},
+        {"e/a\0", 4, false},  {"ta\0x", 4, false},  {"e/a\0b", 5, false},
+        {"t/a\0x\0y", 7, false}, {"e/a\0/b\0/c", 9, false}};
+    for (unsigned i = 0; i < sizeof pairs / sizeof pairs[0]; i++)
+        assert(sf_index_can_apply(&index_state, SF_WAL_PUT,
+                                  (const uint8_t *)pairs[i].key, pairs[i].len,
+                                  0) == pairs[i].ok);
     assert(!sf_index_lookup(NULL, "/a", &value, &len) &&
            !sf_index_lookup(&index_state, NULL, &value, &len) &&
            !sf_index_exists(&index_state, "/a", NULL) &&
            !sf_index_list(&index_state, "/", NULL, 0, &count) &&
-           !sf_index_tags(&index_state, "/a", refs, 2, NULL) &&
-           !sf_index_backlinks(NULL, "/a", refs, 2, &count) &&
            !sf_index_load(NULL, NULL) && !sf_index_ensure_self(NULL, NULL));
     sf_index_init(NULL);
     assert(sf_index_vv(NULL, 1) == 0 && !sf_index_retired(NULL, 1, NULL));
@@ -1585,40 +1570,16 @@ static void test_edges_of_limits(void)
     assert(sf_index_truncate(&index_state, &wal, "/max", 2, NULL));
     expect_value("/max", "bb");
 
-    static const uint8_t tags[2][8] = {"t/max\0a", "t/max\0b"};
-    static const uint8_t edges[2][10] = {"e/max\0/x1", "e/max\0/x2"};
-    for (unsigned i = 0; i < 2; i++) {
-        assert(sf_index_commit(&index_state, &wal, SF_WAL_PUT, tags[i], 7,
-                               NULL, 0, NULL));
-        assert(sf_index_commit(&index_state, &wal, SF_WAL_PUT, edges[i], 9,
-                               NULL, 0, NULL));
-    }
     SfIndexEntry entries[2];
-    SfIndexRef refs[2];
     size_t count = 0;
     assert(!sf_index_list(&index_state, "/", entries, 1, &count) &&
            count == 1);
     assert(sf_index_list(&index_state, "/", entries, 2, &count) && count == 2);
-    assert(!sf_index_tags(&index_state, "/max", refs, 1, &count) &&
-           count == 1);
-    assert(!sf_index_edges(&index_state, "/max", refs, 1, &count) &&
-           count == 1);
-    assert(sf_index_backlinks(&index_state, "/x1", refs, 1, &count) &&
-           count == 1 && key_is(&refs[0], "/max"));
-    assert(!sf_index_backlinks(&index_state, "/x1", refs, 0, &count) &&
-           count == 0);
-    // The longest valid path is a valid edge query too (it just has none).
-    path[SF_WAL_KEY_MAX - 1] = 0;
-    count = 9;
-    assert(sf_index_edges(&index_state, path, refs, 2, &count) && count == 0);
-    // Missing output or count alone is refused, even when edges match.
-    assert(!sf_index_edges(&index_state, "/max", NULL, 2, &count));
-    assert(!sf_index_edges(&index_state, "/max", refs, 2, NULL));
     assert(sf_wal_close(&wal) && unlink(tmp) == 0);
 }
 
 // A directory with any child stays: a child in the first slot, or only a
-// subdirectory. A rename whose moved tag key is exactly SF_WAL_KEY_MAX fits.
+// subdirectory. A rename whose new key is exactly SF_WAL_KEY_MAX fits.
 static void test_dir_children(void)
 {
     char tmp[32];
@@ -1634,18 +1595,14 @@ static void test_dir_children(void)
     assert(sf_index_create(&index_state, &wal, "/e/s", true, NULL));
     assert(!sf_index_remove(&index_state, &wal, "/e", NULL));
 
-    // 't' + path + NUL + 1-byte tag: path of SF_WAL_KEY_MAX - 3 bytes.
+    // 'p' + path.
     static char to[SF_WAL_KEY_MAX];
-    memset(to, 'n', SF_WAL_KEY_MAX - 3);
+    memset(to, 'n', SF_WAL_KEY_MAX - 1);
     to[0] = '/';
-    to[SF_WAL_KEY_MAX - 3] = 0;
+    to[SF_WAL_KEY_MAX - 1] = 0;
     assert(sf_index_write(&index_state, &wal, "/a", 0, "v", 1, NULL));
-    assert(sf_index_commit(&index_state, &wal, SF_WAL_PUT,
-                           (const uint8_t *)"t/a\0t", 5, NULL, 0, NULL));
     assert(sf_index_rename(&index_state, &wal, "/a", to, NULL, NULL));
-    SfIndexRef refs[2];
-    size_t count = 0;
-    assert(sf_index_tags(&index_state, to, refs, 2, &count) && count == 1);
+    expect_value(to, "v");
     assert(sf_wal_close(&wal) && unlink(tmp) == 0);
 }
 
@@ -1889,7 +1846,7 @@ static void test_rollback(void)
     assert(sf_wal_close(&wal) && unlink(tmp) == 0);
 }
 
-// Rename argument edges, and a tag carrying a value moving with its path.
+// Rename argument edges.
 static void test_rename_args(void)
 {
     char tmp[32];
@@ -1898,9 +1855,6 @@ static void test_rename_args(void)
     assert(sf_wal_open(&wal, tmp, true, true));
     assert(sf_index_load(&index_state, &wal));
     assert(sf_index_write(&index_state, &wal, "/a", 0, "A", 1, NULL));
-    static const uint8_t tag[] = "t/a\0color";
-    assert(sf_index_commit(&index_state, &wal, SF_WAL_PUT, tag,
-                           sizeof tag - 1, (const uint8_t *)"red", 3, NULL));
     uint64_t tip = wal.next_seq;
     assert(!sf_index_rename(&index_state, &wal, "/a", "/b/../c", NULL, NULL));
     assert(!sf_index_rename(&index_state, &wal, "/a", "/", NULL, NULL));
@@ -1909,28 +1863,7 @@ static void test_rename_args(void)
     assert(sf_index_rename(&index_state, &wal, "/a", "/a", NULL, NULL));
     assert(wal.next_seq == tip); // nothing logged by any of the above
     assert(sf_index_rename(&index_state, &wal, "/a", "/c", NULL, NULL));
-    SfIndexRef refs[2];
     size_t count = 0;
-    assert(sf_index_tags(&index_state, "/c", refs, 2, &count) && count == 1 &&
-           key_is(&refs[0], "color"));
-    static const uint8_t moved[] = "t/c\0color";
-    unsigned hits = 0;
-    for (uint32_t i = 0; i < index_state.entry_count; i++) {
-        const SfIndexSlot *slot = &index_state.slots[i];
-        if (!slot->live || slot->key_len != sizeof moved - 1 ||
-            memcmp(index_state.keys + slot->key_off, moved, slot->key_len))
-            continue;
-        uint8_t rec[SF_WAL_RECORD_MAX];
-        assert(slot->rec_len <= sizeof rec &&
-               pread(wal.fd, rec, slot->rec_len, (off_t)slot->rec_off) ==
-                   (ssize_t)slot->rec_len);
-        const uint8_t *v = NULL;
-        size_t vl = 0;
-        assert(sf_wal_parse_record(rec, slot->rec_len, NULL, NULL, NULL, NULL,
-                                   &v, &vl));
-        hits += vl == 3 && !memcmp(v, "red", 3);
-    }
-    assert(hits == 1); // the tag's value moved with it
     // Listing: a name that prefixes another sorts first; a raw key for "/"
     // itself is not a child of "/".
     static const uint8_t root_dir[] = "d/";
@@ -2998,19 +2931,11 @@ int main(int argc, char **argv)
     assert(sf_index_list(&index_state, "/none", entries, 8, &count) &&
            count == 0);
 
-    SfIndexRef refs[4];
-    assert(sf_index_tags(&index_state, "/docs/readme", refs, 4, &count) &&
-           count == 1 && key_is(&refs[0], "important"));
-    assert(sf_index_tags(&index_state, "/docs/guide", refs, 4, &count) &&
-           count == 0);
-    assert(sf_index_edges(&index_state, "/projects/a", refs, 4, &count) &&
-           count == 1 && key_is(&refs[0], "/docs/readme"));
-    assert(sf_index_edges(&index_state, "/docs/readme", refs, 4, &count) &&
-           count == 0);
-    assert(sf_index_backlinks(&index_state, "/docs/readme", refs, 4, &count) &&
-           count == 1 && key_is(&refs[0], "/projects/a"));
-    assert(sf_index_backlinks(&index_state, "/docs/guide", refs, 4, &count) &&
-           count == 0);
+    // Replayed from an older log and kept, deleted ones dropped.
+    assert(has_key((const uint8_t *)"t/docs/readme\0important", 23) &&
+           !has_key((const uint8_t *)"t/docs/readme\0draft", 19) &&
+           has_key((const uint8_t *)"e/projects/a\0/docs/readme", 25) &&
+           !has_key((const uint8_t *)"e/docs/readme\0/docs/guide", 25));
 
     uint8_t key[SF_WAL_KEY_MAX];
     size_t key_len = path_key(key, "/dup");

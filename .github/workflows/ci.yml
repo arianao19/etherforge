@@ -24,6 +24,12 @@ jobs:
             c99) make test WERROR=-Werror STD=-std=c99 ;;
             sanitize) make test CC="cc -fsanitize=address,undefined -fno-sanitize-recover=all -g" ;;
           esac
+      - name: install
+        if: matrix.mode == 'c11'
+        run: |
+          make install DESTDIR="$PWD/stage"
+          test -x stage/usr/local/sbin/semfsd
+          test -f stage/usr/local/man/man8/semfsd.8
 
   fuzz:
     runs-on: ubuntu-latest
@@ -95,13 +101,11 @@ jobs:
         run: MOUNT=nfs sh semfs/test_win_mount.sh
       - name: system DLLs only
         run: |
-          objdump -p */*.exe | sed -n 's/^\tDLL Name: //p' | sort -u | tee dlls.txt
+          objdump -p semfs/*.exe | sed -n 's/^\tDLL Name: //p' | sort -u | tee dlls.txt
           ! grep -viE '^(kernel32|ws2_32|bcrypt|advapi32|shell32|user32|api-ms-win-[a-z0-9-]+)\.dll$' dlls.txt
       - name: keep the programs
         if: matrix.mode == 'c11'
         uses: actions/upload-artifact@v6
         with:
           name: etherforge-windows-x86_64
-          path: |
-            */*.exe
-            chrono/test_cli.sh
+          path: semfs/*.exe

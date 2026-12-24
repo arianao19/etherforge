@@ -93,7 +93,7 @@ static void crypto_bench(const char *dir)
 
 static double seconds(void)
 {
-    return (double)wb_monotonic_ns() / 1e9;
+    return (double)sf_monotonic_ns() / 1e9;
 }
 
 static void report(const char *phase, double elapsed, unsigned ops)

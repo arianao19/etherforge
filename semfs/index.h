@@ -123,11 +123,6 @@ enum SfIndexRemote {
     SF_INDEX_REMOTE_REJECTED
 };
 
-typedef struct {
-    const uint8_t *bytes;
-    size_t len;
-} SfIndexRef;
-
 enum SfIndexRead {
     SF_INDEX_READ_OK = 0,
     SF_INDEX_READ_MISSING = 1,
@@ -243,11 +238,5 @@ bool sf_index_list(const SfIndex *index, const char *dir,
                    SfIndexEntry *entries, size_t capacity, size_t *count);
 // Listing into a buffer owned by the index, valid until its next call.
 bool sf_index_list_scratch(SfIndex *index, const char *dir, size_t *count);
-bool sf_index_tags(const SfIndex *index, const char *path,
-                   SfIndexRef *tags, size_t capacity, size_t *count);
-bool sf_index_edges(const SfIndex *index, const char *from,
-                    SfIndexRef *targets, size_t capacity, size_t *count);
-bool sf_index_backlinks(const SfIndex *index, const char *to,
-                        SfIndexRef *sources, size_t capacity, size_t *count);
 
 #endif

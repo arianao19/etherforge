@@ -2,14 +2,13 @@
 
 ## Goal
 
-`semfs` stores files, tags, and links between paths in a write-ahead log and serves them over 9P or FUSE. A node keeps working while the network or another node is down; its changes reach the others later. Sync uses `wirebus` v2 only to move records. The log is the only source of truth.
+`semfs` stores files in a write-ahead log and serves them over 9P, FUSE or NFS. A node keeps working while the network or another node is down; its changes reach the others later. Sync streams log records to each peer over TCP. The log is the only source of truth.
 
 ## Limits and guardrails
 
-- The storage and index core is C11 with no external dependencies. Heap is allocated only when the index grows, by doubling, bounded by `--index-mem` (default 25% of physical RAM, at least 64 MiB, at most 1 GiB on 32-bit); an allocation failure is handled as index full. Packet and replay buffers stay fixed.
+- The storage and index core is C11 with no external dependencies. Heap is allocated only when the index grows, by doubling, bounded by `--index-mem` (default 25% of physical RAM, at least 64 MiB, at most 1 GiB on 32-bit); an allocation failure is handled as index full. Network and replay buffers stay fixed.
 - The mount layer is separate from the storage core.
-- `wirebus` v2 (P1/P2) is frozen; P3 FEC interleaving stays an optional backlog item.
-- `wirebus` has no authentication or encryption. `semfsd --sync-key` seals every datagram on top of it (see [Sync security](#sync-security)); without a key, use it only on a LAN or a trusted overlay.
+- Sync is always encrypted and authenticated with a shared key (see [Sync security](#sync-security)). There is no plaintext mode.
 - On the wire, fields have explicit widths and are big-endian; no pointers or ABI padding.
 
 ## Layer architecture
@@ -17,8 +16,8 @@
 | Layer | Responsibility | Status |
 |---|---|---|
 | Local WAL | Append-only operation log, CRC, monotonic order, replay and tail repair | Done: `wal.c` |
-| Graph/index | Mapping of nodes, virtual paths, edges, and versions from WAL replay; slots hold WAL record offsets, not value bytes | Done: `index.c` |
-| Sync engine | WAL records to N peers over `wirebus`, version vectors, offline resume | Done: `sync.c`, `semfsd.c` |
+| Graph/index | Mapping of paths and versions from WAL replay; slots hold WAL record offsets, not value bytes | Done: `index.c` |
+| Sync engine | WAL records to N peers over TCP, version vectors, offline resume | Done: `sync.c`, `auth.c` |
 | Mount/local API | 9P, FUSE, NFS loopback | 9P over `AF_UNIX` (`semfsd`), FUSE3 (`semfs_fuse`, a 9P client of it) and NFSv3 over loopback TCP (`semfsd --nfs-port`) done |
 | Blob store | File contents in the WAL as immutable chunks and trees | Done: depth 0 inline up to `SF_INLINE_MAX` (63,365 B), depth 1-3 chunks/pages up to `SF_FILE_MAX` (64 TiB) |
 
@@ -47,18 +46,18 @@ v1 records read as origin `0`, `oseq = lamport = seq`, so old WALs open without 
 Semantics:
 
 - The writer only appends at the end of the file; `next_seq = last_seq + 1`.
-- `seq` is the local log number, not the `wirebus` packet number.
-- `sf_wal_open` takes a POSIX write lock (`fcntl F_SETLK`) on the whole file, so a second process (e.g. `chrono --wal` while `semfsd` runs) fails closed. Within one process, a dev/inode registry rejects a second `SfWal` before `open()`, because a POSIX lock is released when *any* fd to the file is closed.
-- `sf_wal_read` keeps up to `SF_WAL_CURSORS` (16) (seq, offset) cursors and resumes from the nearest one at or before the requested seq. Each sync link and resend therefore reads sequentially in O(1) amortized, even with links at different positions. Append writes header+key+value with one `writev` at the file offset, which open, truncate and a failed append leave at `valid_end` (no `lseek` per record). Replay reads through a 320 KiB window and `sf_wal_read` through its own 128 KiB window, one `pread` per window. Bytes below `valid_end` never change; open, truncate and close drop the window. The cursors and windows assume no other process changes the file; the single-writer lock keeps other semfs processes out, not other programs.
-- `fsync`: user writes (`sf_index_write`, used by 9P/FUSE) are flushed before success is returned, via `sf_wal_durable`: `F_FULLFSYNC` on Darwin (where `fsync` does not empty the disk cache; Apple's man fsync(2)), `fsync` elsewhere. Records from peers are not fsynced one by one, but `semfsd` fsyncs the WAL before sending any packet (record or heartbeat), so a crash never takes back a dot or Lamport value a peer has already seen. At start it also fsyncs what an earlier, killed run left in the log. A failed flush is final: the kernel may drop the pages it could not write and report the next `fsync` as good (Rebello et al., *Can Applications Recover from fsync Failures?*, USENIX ATC 2020), so the WAL then refuses appends and flushes until it is reopened. The daemon keeps serving reads, sends nothing to peers, and logs this once.
+- `seq` is the local log number. Sync identifies a record by its dot, never by `seq`.
+- `sf_wal_open` takes a POSIX write lock (`fcntl F_SETLK`) on the whole file, so a second process fails closed. Within one process, a dev/inode registry rejects a second `SfWal` before `open()`, because a POSIX lock is released when *any* fd to the file is closed.
+- `sf_wal_read` keeps up to `SF_WAL_CURSORS` (16) (seq, offset) cursors and resumes from the nearest one at or before the requested seq. Each sync link therefore reads sequentially in O(1) amortized, even with links at different positions. Append writes header+key+value with one `writev` at the file offset, which open, truncate and a failed append leave at `valid_end` (no `lseek` per record). Replay reads through a 320 KiB window and `sf_wal_read` through its own 128 KiB window, one `pread` per window. Bytes below `valid_end` never change; open, truncate and close drop the window. The cursors and windows assume no other process changes the file; the single-writer lock keeps other semfs processes out, not other programs.
+- `fsync`: user writes (`sf_index_write`, used by 9P/FUSE) are flushed before success is returned, via `sf_wal_durable`: `F_FULLFSYNC` on Darwin (where `fsync` does not empty the disk cache; Apple's man fsync(2)), `fsync` elsewhere. Records from peers are not fsynced one by one, but `semfsd` fsyncs the WAL before sending any record or heartbeat, so a crash never takes back a dot or Lamport value a peer has already seen. At start it also fsyncs what an earlier, killed run left in the log. A failed flush is final: the kernel may drop the pages it could not write and report the next `fsync` as good (Rebello et al., *Can Applications Recover from fsync Failures?*, USENIX ATC 2020), so the WAL then refuses appends and flushes until it is reopened. The daemon keeps serving reads, sends nothing to peers, and logs this once.
 - `DELETE` is a tombstone with an empty value.
 - Replay validates magic, version, lengths, seq order, and CRC before calling the callback.
 - Only a torn tail is truncated, and only when opening with `repair_tail=true`. A torn tail starts with the record magic, or as much of it as was written before EOF or zeros; a short file that is not a WAL is refused unchanged. A torn tail is: an incomplete header, a header that fails to parse with only zeros after it (torn at a sector edge), a record running past EOF, a record with a bad CRC followed only by zeros up to EOF (the last record, or an extent not yet flushed when power failed between appends without `fsync`), or an all-zero remainder of the file. A damaged record followed by non-zero data, a record with a correct CRC but a decreasing `seq`, or a record that passes its CRC once one length field is changed so it ends at EOF or where a later whole record (of any seq) starts, is corruption: the open fails and nothing is truncated. Without `repair_tail`, a torn tail also fails the open.
-- Compaction (`semfsd --wal W --compact`, daemon stopped) rewrites each overwritten v2 `PUT` or `DELETE` as a 48-byte `NOOP` header with the same seq and stamp. It leaves v3 commits and deletes, chunk records (`c`), `IDENT`, `HORIZON`, `RETIRE` and v1 records as they are, and also a v2 `DELETE` whose tombstone is gone: the GC horizon says what this node has, not what its peers have, so a peer that is behind may still need them. Only `--reclaim` drops those, once every node reports the same cut. Seqs and dots stay gap-free, so peers and their resend cursors are unaffected. The copy goes to `W.compact`, is fsynced, and is replayed into a second index that must match the live one: same keys, stamps, lengths, record CRCs, version vector, horizon and watermark. Dead heads, legacy kills and generations at or below the horizon may differ. If the copy does not load under the memory cap, the compaction is refused and the log stays as it was. Record offsets move with the copy, so the live index adopts the replayed copy's offsets; if the rename over `W` succeeded but the directory sync failed, the rebuilt index is still installed and `wal` refuses further appends. Tombstones GC may already drop are not compared, because when they go depends on when the slot table filled, which the copy does not repeat. Only then is it renamed over `W` and the directory fsynced. A kill at any point leaves the old or the new log; a leftover `W.compact` is removed by the next run. Each overwritten write still costs 48 bytes: bounding the log fully needs a snapshot transfer, which does not exist yet.
+- Compaction (`semfsd --wal W --compact`, daemon stopped) rewrites each overwritten v2 `PUT` or `DELETE` as a 48-byte `NOOP` header with the same seq and stamp. It leaves v3 commits and deletes, chunk records (`c`), `IDENT`, `HORIZON`, `RETIRE` and v1 records as they are, and also a v2 `DELETE` whose tombstone is gone: the GC horizon says what this node has, not what its peers have, so a peer that is behind may still need them. Only `--reclaim` drops those, once every node reports the same cut. Seqs and dots stay gap-free, so peers are unaffected. The copy goes to `W.compact`, is fsynced, and is replayed into a second index that must match the live one: same keys, stamps, lengths, record CRCs, version vector, horizon and watermark. Dead heads, legacy kills and generations at or below the horizon may differ. If the copy does not load under the memory cap, the compaction is refused and the log stays as it was. Record offsets move with the copy, so the live index adopts the replayed copy's offsets; if the rename over `W` succeeded but the directory sync failed, the rebuilt index is still installed and `wal` refuses further appends. Tombstones GC may already drop are not compared, because when they go depends on when the slot table filled, which the copy does not repeat. Only then is it renamed over `W` and the directory fsynced. A kill at any point leaves the old or the new log; a leftover `W.compact` is removed by the next run. Each overwritten write still costs 48 bytes: bounding the log fully needs a snapshot transfer, which does not exist yet.
 
 ## Virtual directory and graph index
 
-`sf_index_load` builds the index (`SfIndex`) from WAL replay. Slots keep a list of version heads: each head has a dot stamp, the WAL record offset and length, the record value length, cached file size, mtime, record version (2 legacy or 3) and live/tombstone flag. Slots store the WAL record offset and length plus the cached value length (file size); values stay in the WAL and are read with `pread` after checking the record CRC, key and stamp. Heap arrays (slot table, hash, key arena, per-slot head lists and per-origin dot-offset arrays) grow by doubling, all-or-nothing, up to a memory cap: `--index-mem BYTES`, default 25% of physical RAM, at least 64 MiB, at most 1 GiB on 32-bit. Dirty session pages, the page index, rollback id lists, directory list/conflict scratch and the temporary conflict collision cache are charged against the same cap; each session's 64 KiB chunk buffer and 1024-id top array are outside it. Past the cap the index is full (writes are refused before the WAL append; a remote record is refused and its link waits); a log needing more than the cap fails the open. `sf_index_lookup` returns a value up to 64 KiB through a per-index record buffer valid until the next index call; `sf_index_read` reads a slice of a larger value straight from the WAL. `sf_index_list_scratch` lists into an index-owned buffer valid until its next call. Pointers returned by lookup/listing/tag/edge stay valid until the next change.
+`sf_index_load` builds the index (`SfIndex`) from WAL replay. Slots keep a list of version heads: each head has a dot stamp, the WAL record offset and length, the record value length, cached file size, mtime, record version (2 legacy or 3) and live/tombstone flag. Slots store the WAL record offset and length plus the cached value length (file size); values stay in the WAL and are read with `pread` after checking the record CRC, key and stamp. Heap arrays (slot table, hash, key arena, per-slot head lists and per-origin dot-offset arrays) grow by doubling, all-or-nothing, up to a memory cap: `--index-mem BYTES`, default 25% of physical RAM, at least 64 MiB, at most 1 GiB on 32-bit. Dirty session pages, the page index, rollback id lists, directory list/conflict scratch and the temporary conflict collision cache are charged against the same cap; each session's 64 KiB chunk buffer and 1024-id top array are outside it. Past the cap the index is full (writes are refused before the WAL append; a remote record is refused and its link waits); a log needing more than the cap fails the open. `sf_index_lookup` returns a value up to 64 KiB through a per-index record buffer valid until the next index call; `sf_index_read` reads a slice of a larger value straight from the WAL. `sf_index_list_scratch` lists into an index-owned buffer valid until its next call. Pointers returned by lookup and listing stay valid until the next change.
 
 ### Versions, heads and conflicts (v3)
 
@@ -69,22 +68,23 @@ WAL key namespace:
 | Key | Meaning | Value |
 |---|---|---|
 | `p` + `/path` | Virtual node/path | content/metadata bytes |
-| `t` + `/path` + NUL + `tag` | Node tag | optional, empty in the prototype |
-| `e` + `/from` + NUL + `/to` | Directed graph edge | optional, empty in the prototype |
+| `t` + `/path` + NUL + `tag` | Tag, from older versions | ignored |
+| `e` + `/from` + NUL + `/to` | Edge, from older versions | ignored |
 | `d` + `/path` | Explicit directory (`mkdir`), so empty directories persist | empty |
 
 Rules:
 
 - Paths must be absolute, with no NUL, no `//`, no `.`/`..` segments, and no trailing slash except `/`.
 - `PUT` creates or updates an entry; `DELETE` kills the slot. Dead slots (and their key bytes) are compacted when the slot table or key arena is full, so create/remove churn does not exhaust capacity.
+- Tags and edges are no longer written and nothing reads them. Logs and peers may still hold them, so replay, merge and compaction accept and carry them like any other key; they do not follow a rename or a delete of the path they name.
 - Directories, tags and edges keep one last-writer-wins head: the highest `(lamport, origin)` stamp among their v2 and v3 records, live or tombstone. A v3 directory rename's old-name tombstone competes by the same stamp order, and replay recreates a slot dropped by compaction before applying it.
 - `seq` must be greater than `index.last_seq`; duplicate or out-of-order records are rejected without changing state.
 - Keys with an invalid namespace or format are rejected.
 - Virtual directories come from the path prefixes of live nodes and from `d` keys. Listing returns direct children, merges duplicate names into a directory when needed, and sorts lexicographically.
-- Query API: `sf_index_lookup`, `sf_index_list`, `sf_index_tags`, `sf_index_edges`, `sf_index_backlinks`.
+- Query API: `sf_index_lookup`, `sf_index_read`, `sf_index_list`.
 - With `repair_tail=true`, the damaged tail is truncated before replay; the index must be rebuilt from the repaired WAL.
-- `sf_index_commit` validates the record and reserves every allocation apply will need (origin dots, slots, head lists) before the WAL append, so an accepted record applies without fallible allocation. When the reservation fails, tombstones GC may drop are collected (a `HORIZON` record) and it is tried once more. A forced apply refusal truncates the record and reloads the index while detached staged sessions stay intact. A smaller cap refuses the whole log. A rename checks room for every key it will write (new name, moved tags and edges) before the first record. Slot and key compaction drops tombstones GC may collect so churn reuses entries, but the heap arrays do not shrink. No snapshot or recursive subtree delete yet.
-- Namespace operations: `sf_index_create` (file or directory; fails if the path exists), `sf_index_remove` (directory must be empty; deletes the `p` and/or `d` key), `sf_index_rename` (file or empty directory; the target may be replaced if it is the same kind and, for a directory, empty). Rename is one v3 record that carries the new name and the old-name tombstone (and any replaced conflict head), so a crash leaves either the old names or the new one. Tags and edges move in records after it; a crash between leaves them naming the old path. Non-empty directories are not renamed (`busy_dir`); the FUSE adapter returns `EXDEV` so `mv` copies and then deletes.
+- `sf_index_commit` validates the record and reserves every allocation apply will need (origin dots, slots, head lists) before the WAL append, so an accepted record applies without fallible allocation. When the reservation fails, tombstones GC may drop are collected (a `HORIZON` record) and it is tried once more. A forced apply refusal truncates the record and reloads the index while detached staged sessions stay intact. A smaller cap refuses the whole log. A rename checks room for its new name before it writes the record. Slot and key compaction drops tombstones GC may collect so churn reuses entries, but the heap arrays do not shrink. No snapshot or recursive subtree delete yet.
+- Namespace operations: `sf_index_create` (file or directory; fails if the path exists), `sf_index_remove` (directory must be empty; deletes the `p` and/or `d` key), `sf_index_rename` (file or empty directory; the target may be replaced if it is the same kind and, for a directory, empty). Rename is one v3 record that carries the new name and the old-name tombstone (and any replaced conflict head), so a crash leaves either the old names or the new one. Non-empty directories are not renamed (`busy_dir`); the FUSE adapter returns `EXDEV` so `mv` copies and then deletes.
 
 ## Sessions and commits
 
@@ -130,18 +130,8 @@ staged bytes while other nodes see only commits.
   discard is a newly opened session whose first staging operation failed.
 - While a session is staging, the daemon's `make_durable` (the flush before
   records leave to a peer) runs at most every 50 ms, so records wait for it
-  instead of forcing a flush at every 2.5 ms send slot. Local commits still
+  instead of forcing a flush for each. Local commits still
   flush before replying.
-
-## Mapping to `wirebus` v2
-
-- One `wirebus` stream per peer and direction, identified by the sending node's session id.
-- The replication unit is a WAL record. Each link replays the sender's WAL in order. The receiver merges by dot `(origin, oseq)`, ignoring duplicates, and asks for a resend from `agreed + 1` when it sees a gap (see N-node replication).
-- The `wirebus` payload is 1184 bytes (1182 with XOR); records are split into fragments with a 20-byte header (see WAL sync).
-- `wirebus` handles the jitter buffer, SACK, retry deadline, and XOR FEC. `semfs` handles ordering, dedup and resend.
-- Every seq stays in the WAL, which lets a node that was offline catch up from any point. After compaction it gets `NOOP`s for writes that were since overwritten, then their newer versions: the end state is the same.
-- Each node holds the whole WAL and the replayed index, so reads stay local while peers are unreachable.
-- Conflicts: immutable versions; the highest live head is shown under the path and other heads under conflict names (legacy v2 records use last-writer-wins).
 
 ## 9P core protocol
 
@@ -160,7 +150,6 @@ Mapping to the index:
 - `Twrite` and `Topen` with `OTRUNC` stage into the path's session with `pwrite` semantics (overwrite at the offset, extend past the end, fill holes with zeros); maximum final size is `SF_FILE_MAX`. A zero-length `Twrite` returns success without opening a session or changing the size, and `Topen` preserves a dirty flag set by a `Twstat` truncate. `Rwrite` is not durable. `Tclunk` of a fid that wrote or truncated commits the path's session (one record, one durable flush), and a `Twstat` with every field "don't touch" is a sync request that commits and flushes the session. Any namespace operation (`Tremove`, `Tcreate`, a rename through `Twstat`) commits the path's session first. `Tversion` clunks all fids, committing their sessions.
 - Replies are limited by the negotiated `msize`. Directory `Tread` returns only whole stat entries; the offset must be on an entry boundary.
 - `Tstat` fills in qid, mode (`DMDIR|0755` or `0644`), file length, basename, and uid/gid `semfs`. The qid path is a 64-bit FNV-1a style hash of the path (offset basis 1469598103934665603, not the standard one).
-- `t` tags and `e` edges are not yet exposed as virtual files in 9P; graph access goes through the index API. A read-only projection (for example a `.graph/` directory) is deferred.
 
 Prototype limits: one session per `SfP9Session`, no xattr/lock/symlink yet.
 
@@ -235,41 +224,70 @@ Clients by platform:
 - NFS: `semfsd --nfs-port` serves NFSv3 on `127.0.0.1` for the NFS clients built into macOS, Linux, the BSDs and Windows Pro/Enterprise (see [NFSv3 loopback server](#nfsv3-loopback-server)). `sh test_nfs_mount.sh` mounts two synced nodes with the OS client and passes on macOS 27, OpenBSD 8.0 and NetBSD 11.1 (local VM, amd64 emulated); the other clients are not tested. NetBSD's `mount_nfs -o port=P` stores P in host order where the kernel reads network order, so the NetBSD test branch passes the byte-swapped value; mounting without `port=` uses the portmapper reply and works.
 - Windows: `semfsd` runs natively and serves 9P on an `AF_UNIX` socket (Windows 10 1803 or later) and NFSv3 with `--nfs-port`. The Windows kernel has no 9P or FUSE client: `semfs_fuse` mounts through WinFsp (installed by the user), and Windows Pro/Enterprise can mount the NFS server with its own Client for NFS. CI tests both on `windows-latest` with `test_win_mount.sh`. Mobile is not supported.
 
-## WAL sync over `wirebus`
+## Sync over TCP
 
-`sync.h`/`sync.c` send raw WAL records (`SFW1`, including key/value/CRC) as fragments inside the `wirebus` v2 DATA payload.
+`sync.h`/`sync.c` hold all of it: `sf_sync_service` does the work that is possible now and never blocks, `sf_sync_poll` and `sf_sync_timeout` tell the daemon's `poll(2)` what to wait for.
 
-20-byte big-endian fragment header:
+Every node dials each of its peers and sends its own log on the connection it dialed. A pair of nodes therefore has two connections, one per direction, and both must be reachable on their `--sync-port`. The kernel does loss recovery, ordering, pacing and congestion control; above it, sync only has to decide which records the peer lacks.
 
-| Offset | Size | Field | Rule |
-|---:|---:|---|---|
-| 0 | 2 | magic | ASCII `SS` |
-| 2 | 1 | version | `1` |
-| 3 | 1 | flags | must be `0` |
-| 4 | 8 | wal_seq | record seq in the sender's local WAL |
-| 12 | 4 | total_len | full WAL record length (28..`SF_WAL_RECORD_MAX`) |
-| 16 | 2 | frag_index | 0..frag_count-1 |
-| 18 | 2 | frag_count | number of fragments |
-| 20 | <=1000 | chunk | slice of the WAL record |
+A node is known by its session id, not by its address: the accepted connection may come from any port, and the key proves who it is.
 
-The maximum fragment payload is 1020 bytes, which fits in the `wirebus` payload (`WB_BODY` 1184, or 1182 with XOR). A large record is split in order; the receiver reassembles it in the fixed `SfSyncRx` buffer, then validates the WAL header, CRC and seq.
+### Handshake
 
-Packing. `semfsd` sends one payload per 2.5 ms slot, so one record per payload would cap sync at 400 records/s. A payload therefore carries either one fragment of a split record, or several whole records back to back, each as a one-fragment frame (`frag_count` 1, header + `total_len` bytes), up to 1020 bytes. The receiver applies the frames in order and stops at the first one that is neither merged nor a duplicate (a gap or an invalid frame); records before it stay merged. A frame with `frag_count` > 1 is valid only alone. On localhost with 316-byte records: 122 KB/s with one record per payload, 363 KB/s packed.
+```
+dialer                                      listener
+  hello, 48 bytes, plaintext           -->
+                                       <--  nonce, 32 bytes, plaintext
+                                       <--  'V' version vector, sealed
+  'K', sealed                          -->
+```
 
-Catch-up over TCP. The 2.5 ms slot keeps live latency low but caps a link near 400 KB/s, so a long backlog (a new node, or one back after a week offline) would take minutes. Bulk data over UDP should be congestion-controlled (RFC 8085 §3.1), and replicated systems keep the two jobs apart: Raft has AppendEntries and InstallSnapshot, PostgreSQL streams WAL over TCP. So with `--sync-key`, a sender more than 1000 records (`BULK_MIN`) ahead on a link opens one TCP connection to the peer's sync address (same port number as UDP) and sends the backlog there, paced by the kernel's congestion control.
+| Offset | Size | Hello field |
+|---:|---:|---|
+| 0 | 4 | `SFS` and protocol version 3 |
+| 4 | 4 | session id of the dialer |
+| 8 | 4 | session id of the listener |
+| 12 | 4 | WAL format of the dialer |
+| 16 | 32 | random nonce of the dialer |
 
-Each TCP frame is `len[2]` (big-endian) + one sealed message as on UDP (`epoch[4] counter[8] ciphertext tag[16]`). Its keys come from the same derivation with channel byte `b` in place of `0` (see Sync security), so the TCP counter, which also starts at 0, never shares a (key, nonce) pair with UDP.
+- The listener closes the connection if the version, its own session id or the dialer's session id is not one it is configured for. With another WAL format it also logs once per link: `peer session S uses WAL format N, this node M: not syncing; run the same format on both`. No link mixes formats, so upgrade all nodes together when the format changes.
+- `V` proves the listener's key to the dialer, `K` the dialer's to the listener. Until `K` arrives the connection holds one of `SF_SYNC_PENDING` (8) places, for at most 2 s; when all are taken the oldest is closed, so strangers cannot keep a peer out for long. After `K` it becomes that link's incoming stream and replaces an older one.
+- A dialer whose handshake fails logs that once per link until one succeeds, and dials again after 1 s. A peer that dials in is dialed back at once.
 
-1. Sender → receiver: hello, plaintext `'S' 'B' 1 seq[8]` with seq 0.
-2. Receiver → sender: hello with seq = `agreed + 1` for that link. The stream starts there, with no gap. `agreed` is kept in memory only, so after a receiver restart the stream starts at 1 and records already merged are sent again and dropped as duplicates. A hello from a sender that restarted carries a higher epoch; the receiver resets `agreed` to 0 before it replies (see Peer restart), so the reply is 1.
-3. Sender → receiver: payloads of up to 16 KiB laid out as in Packing (one fragment, or whole one-fragment records), durable records only.
-4. The sender closes once its whole log is sent. The receiver then asks for `agreed + 1` once on `wirebus`, and live records continue there.
+### Frames
 
-While a stream runs, the receiver ignores record payloads from that peer on `wirebus` (heartbeats and gossip still count), and the sender sends only heartbeats there and ignores resend requests. A daemon runs one stream in each direction; another sender is refused and retries after 2 s. Timeouts: the receiver waits 2 s for the hello, the sender 5 s for the reply; 5 s without progress. Any failure (refused, timeout, a frame that fails verification, a gap) closes the stream and `wirebus` carries on from `agreed + 1`. TCP makes catch-up faster but never decides what is merged. A node does not stream back to a peer that is streaming to it, since those would be the peer's own records; it follows afterward. Each side handles about 256 KiB per loop pass, so the 2.5 ms slots of other links stay on time.
+After the handshake both directions carry frames: `length[4]`, then `length` sealed bytes, then a 16-byte tag. Integers are big-endian. The first payload byte is the type:
 
-`make_durable` runs only when a record not yet on disk is about to leave. Running it every slot would make a node merging a stream call `F_FULLFSYNC` 400 times a second.
+| Type | From | Payload after the type byte |
+|---|---|---|
+| `R` | dialer | records, each `length[4]` + the raw WAL record |
+| `H` | dialer | position[8], all[1], count[1], count × (origin[4], writes[8], lamport[8]) |
+| `V` | listener | position[8], 0[1], count[1], count × (origin[4], highest dot[8], 0[8]) |
 
-Measured on localhost (macOS arm64): 100,000 records of 316 B at 0.363 MB/s on `wirebus` alone and 86 MB/s over TCP; 30,000 records of 2 KB at 99 MB/s; in a chain A-B-C, C has all 100,000 records 0.71 s after A starts. At that rate the receiver's profile is dominated by HMAC-SHA256 and one `writev` per merged record. `test_daemon.c` runs 3000 records over TCP and again with a listener that never answers (wirebus only), and checks that both end in the same state.
+An `R` frame holds at most one full-size record, or many small ones up to that size. `H` is the heartbeat: the next `seq` the sender will offer, whether that is its whole log, its own snapshot and the snapshots gossiped to it (see [Tombstone GC](#tombstone-gc)). `V` answers each `H` with the receiver's version vector and repeats the position.
+
+A malformed frame, a tag that does not verify, or a record that merge rejects closes the stream. A rejected record is logged once; the peer offers it again on its next connection, so the link stands still there (fail-closed) until the cause is gone.
+
+### What is sent
+
+The dialer keeps, per link, the highest dot per origin that the peer is known to hold. It starts as the `V` of the handshake and rises with every record sent to the peer and every record received from it. The dialer walks its log in order and sends the records whose dot is above that; the others are passed over. So a restart of either side sends nothing the peer has, and a record is never sent back to the node it came from.
+
+Where the walk starts after a connect:
+
+1. The peer's vector covers ours: at the end of the log.
+2. It covers the vector the peer had at a position we remember (`base`): at that position. `base` moves with every `V` that answers a heartbeat, and is set when the first record of a connection is sent. It is kept in memory only.
+3. Otherwise at the first record. Reading a log this way costs disk reads, not traffic.
+
+One pass of the daemon loop sends at most 4 frames or reads 1024 records per link, then serves its other clients.
+
+### Heartbeats and failure
+
+- A heartbeat is sent when it would say something new, at most every 100 ms, once when a connection has carried the whole log, and otherwise every 5 s. Two idle nodes exchange about 300 bytes per second, TCP headers included, and the daemon sleeps in `poll(2)` for up to 250 ms.
+- A connection with no sign of life for 60 s is closed; a dialer dials again after 1 s.
+- Nothing leaves before it is on disk (`make_durable`): a crash must never take back a dot or Lamport value a peer has seen. The flush runs only when a record not yet on disk is about to leave.
+- After a failed flush the node closes every sync connection and opens none until it is restarted.
+
+Measured on localhost (macOS arm64): 100,000 records of 316 B (31 MB) reach an empty node at 91 to 95 MB/s, where HMAC-SHA256 and one `writev` per merged record take most of the time.
 
 ### N-node replication (version vector + LWW)
 
@@ -279,18 +297,17 @@ Topology: every daemon has 1..`SF_SYNC_PEERS_MAX` (default 8) peers, and records
 |---|---|
 | Lamport timestamp per write, total order `(lamport, origin)` | Lamport, *Time, Clocks, and the Ordering of Events*, CACM 1978 |
 | Dot `(origin, oseq)` + version vector (highest contiguous oseq per origin) for dedup | Parker et al., *Detection of Mutual Inconsistency*, IEEE TSE 1983; Almeida et al., *dotted version vectors*, DAIS 2014 |
-| Per-link anti-entropy: the sender's log is replayed in order, the receiver dedups per dot and forwards | Demers et al., *Epidemic Algorithms*, PODC 1987; Petersen et al., *Bayou anti-entropy*, SOSP 1997 |
+| Per-link anti-entropy: the sender walks its log in order, the receiver's version vector says what to skip, and the receiver forwards | Demers et al., *Epidemic Algorithms*, PODC 1987; Petersen et al., *Bayou anti-entropy*, SOSP 1997 |
 | Last-writer-wins register per key (commutative, idempotent) | Shapiro et al., *CRDTs*, SSS 2011 |
 | Tombstone GC once causally stable (matrix clock) | Wuu & Bernstein, *Replicated Log and Dictionary*, PODC 1984 |
 
 Rules:
 
-- Per-link acceptance (`SfSyncRx.agreed`): only the peer's local record `agreed + 1` is processed. `seq <= agreed` is a duplicate; `seq > agreed + 1` is a GAP (request a resend from `agreed + 1`). Each link replays the peer's log in order.
 - Merge (`sf_index_commit_remote`): if the dot has `oseq <= vv[origin]`, it is a duplicate. If `oseq == vv+1`, compare `(lamport, origin)` with the key slot's timestamp (tombstones included). If the record wins, it is written as-is (original timestamp) to the local WAL. If it loses, it is written as a NOOP (dot only, no key/value) so the version vector stays contiguous and the record can be forwarded.
 - Replay does not compare timestamps: a record enters the WAL as PUT/DELETE only if it won at append time, so local WAL order is already winner order. Replay is deterministic and matches the live state (tested with random restarts in `test_converge.c`).
 - Fail-closed: a record is rejected if there is a gap in one origin's stream, if the origin equals self (the dot came back, for example after restoring a backup), or if an unknown origin carries a timestamp `<= gc_watermark` (it could revive a key whose tombstone was already GCed; this is the "death certificate" problem of Demers 1987, Cassandra's *zombies*). `gc_watermark` is the highest stamp of any tombstone at or below the GC horizon, dropped yet or not, including deletes of unknown keys skipped for that reason, and at least the stamp of the last `HORIZON` record. It follows from the records and the horizon alone, so replaying a compacted log rebuilds it.
-- Restore from an older copy of a node's own WAL (same origin, shorter log): its peers may hold writes of that origin that the copy lacks, and a new local write would reuse one of those dots with other contents, which the peers would drop as a duplicate. `semfsd` detects it when a peer's heartbeat gossips a write count for the node's origin above the node's own, or a peer offers a record of that origin above it. From then on the node refuses local writes (logged once) and stays frozen until it exits; it still serves reads, and its link to that peer stops at the first record of its own origin, as for any rejected record. To make it writable, start it with a new, empty WAL: it gets a new origin and takes in the whole log, including the writes the copy lacked. Limit: writes accepted before any peer was heard from (restored while every peer is unreachable) reuse dots, and if the peers then hold no more writes of that origin than the node, nothing detects it. Do not bring a node back from a backup of its WAL while its peers keep a newer log; start it empty.
-- Node identity: an `IDENT` record with a random 32-bit origin (`/dev/urandom`, fallback clock+pid) is written before the first local write, so `semfsd`, `semfs_fuse`, and `chrono` never share dots. The sync daemon writes it at start so it can announce it from the first heartbeat.
+- Restore from an older copy of a node's own WAL (same origin, shorter log): its peers may hold writes of that origin that the copy lacks, and a new local write would reuse one of those dots with other contents, which the peers would drop as a duplicate. `semfsd` detects it when a peer's version vector or heartbeat names a write of the node's origin above the node's own, or a peer offers such a record. From then on the node refuses local writes (logged once) and stays frozen until it exits; it still serves reads, and its link to that peer stops at the first record of its own origin, as for any rejected record. To make it writable, start it with a new, empty WAL: it gets a new origin and takes in the whole log, including the writes the copy lacked. Limit: writes accepted before any peer was heard from (restored while every peer is unreachable) reuse dots, and if the peers then hold no more writes of that origin than the node, nothing detects it. Do not bring a node back from a backup of its WAL while its peers keep a newer log; start it empty.
+- Node identity: an `IDENT` record with a random 32-bit origin (`/dev/urandom`, fallback clock+pid) is written before the first local write, so two WALs never share dots. The sync daemon writes it at start so it can announce it from the first heartbeat.
 - New node: a sync daemon whose WAL holds no write of its own rejects local writes (`frozen`) until it has caught up with every peer's log once, also when it is restarted before that. It then logs a `NOOP` of its own, so later restarts write at once even while a peer is away. Its timestamps then sit above the GC horizon its peers use.
 - Result: clients see an old value replaced by the winning value, with no rebase or temporary rollback.
 
@@ -326,50 +343,45 @@ A node that is gone for good never sends a new snapshot, so H stops rising (the 
 - A retired node rejects local writes (and prints a warning when it learns it was retired), because its writes no longer hold back GC. It rejoins with a new WAL (new origin).
 - Operator precondition: the target is really dead and all its writes have spread (`--members` shows the same write count on every node). Cassandra's `nodetool removenode` has the same precondition.
 
-### Fragments and control
-
-- A fragment ahead of `next_frag`, a later record's fragment while an older record is incomplete, or a first fragment that is missing starts a fragment gap (`SF_SYNC_FRAG_GAP`) without changing the reassembly offset; the receiver requests the missing fragment. A split record's first fragment past `agreed + 1` is a record gap (`SF_SYNC_GAP`) and is not reassembled, so an out-of-order `wirebus` frame for a future record cannot leave partial state that refuses the next in-order frame over TCP. Fragments below `next_frag` and a bad magic/version/length/CRC are rejected with `SF_SYNC_INVALID` without changing state. A peer record rejected by merge is logged to stderr once and the link stops there (fail-closed): nothing more from that peer is merged, deletes included, until space is freed locally, and the sender keeps offering the record (UDP every 20 ms, TCP every 2 s). Only a complete record that fails to parse is logged once per link as unparseable, with the peer's session id and its version byte, and nothing is merged from it; a bad fragment, a sequence mismatch or a frame rejected at its header is not logged that way.
-- Handshake: the peer's first heartbeat carries its WAL format in the `FM` entry: `3` for this release. A peer with no `FM` entry is format 2. If the formats differ, the node sends no record and no catch-up stream, merges nothing from that peer, and logs once per peer and run: `peer SESSION uses WAL format N, this node M: not syncing; run the same format on both`. Heartbeats continue so both sides log, and no link mixes formats. A rolling upgrade therefore splits the cluster into format-2 and format-3 parts until every node is upgraded; v2 records written meanwhile are valid history for v3 nodes and concurrent versions show as conflicts. A TCP catch-up stream waits for the handshake before its hello is answered, so a sender that saw the receiver's heartbeat first cannot have its stream accepted and dropped before the receiver saw its own; while its hello waits, the sender keeps sending heartbeats.
-- `sf_sync_send_wal` reads local records in order through `sf_wal_read` and splits them into the emit callback.
-- Catch-up hello (`SB`): 11-byte payload `SB` + version 1 + `seq` u64, only on the TCP catch-up stream (see Catch-up over TCP).
-- Resend (`SR`): 11-byte payload `SR` + version 1 + `seq` u64. On a record GAP, a `wirebus` playout gap between records, or a heartbeat showing the peer has records not yet merged (`tip > agreed + 1`), the receiver requests `agreed + 1` (at most once per 20 ms per link); the sender resets that link's cursor.
-- Fragment resend (`SF`): 13-byte payload `SF` + version 1 + `seq` u64 + `frag_index` u16. On a fragment gap, a `wirebus` playout gap while a record is being reassembled, or a heartbeat tip while a record is incomplete, the receiver requests the first missing fragment (at most once per 20 ms per link). The sender rewinds that link's cursor to the record and starts at `frag_index` (reading the record from the WAL), then continues with the records after it. After four `SF` sends for the same gap it falls back to `SR`, so a peer that ignores `SF` still recovers by whole-record resend. This makes a lost fragment on a large record cost the rest of that record, not the whole record from fragment 0.
-- Heartbeat (`SH`): `SH` + `tip` u64 + `count` u8 + `count` × (`origin` u32, `n` u64, `lamport` u64), at most `SF_INDEX_ORIGINS_MAX + 3` entries (a static assert checks it fits in one payload). The first origin-0 entry carries the sender's run id in `n` (`lamport` 0), random at each start (see Peer restart); the next origin-0 entry carries `"FM"` `0x0000` and the WAL format u32 in `n` (`lamport` 0). Gossip already skipped origin 0 and reads only the first origin-0 entry for the run id, so older nodes ignore the `FM` entry, and a heartbeat without it is still accepted as format 2. The old 2- and 10-byte formats are still accepted.
-
 ## Sync security
 
-`--sync-key FILE` (≥ 32 bytes, regular file with mode `0600`) enables `auth.c` around every `wirebus` datagram (data, parity, SACK):
+`--sync-key FILE` (at least 32 bytes, a regular file with mode `0600`) is required for sync. `auth.c` turns it into keys for one connection:
 
 ```
-epoch[4] counter[8] ciphertext[n] tag[16]      (28-byte overhead, MTU 1200 → 1228)
+base = HMAC(key, "semfs-sync-3\0" || hello || listener nonce)
+enc  = HMAC(base, d || "e")     d = "d" from the dialer, "l" from the listener
+mac  = HMAC(base, d || "m")
 ```
 
-- Keys per (sender, receiver) pair: `enc = HMAC(psk, "sfe\0" || sender_be32 || receiver_be32)`, `mac = HMAC(psk, "sfm\0" || sender_be32 || receiver_be32)`. The TCP catch-up stream uses `"sfeb"` and `"sfmb"` in place of `"sfe\0"` and `"sfm\0"`. A node with several peers uses the same epoch and a counter starting at 0 on each link; since keys differ per link, the keystream never repeats, and a packet sealed for one peer fails verification at another. Every node holding the PSK is trusted: forwarded records are not authenticated per origin.
-- ChaCha20 encryption (RFC 8439) with nonce `epoch || counter`, then HMAC-SHA256 over header + ciphertext, truncated to 16 bytes (*encrypt-then-MAC*). The tag is compared in constant time before decryption.
-- `epoch` is read from `WAL.epoch`, incremented, raised to the current Unix time in seconds when that is higher, written in place and fsynced (plus a directory `fsync` when the file is new) before the first packet is sent. The keys depend only on the session ids, so the clock is what keeps the epoch rising when a node starts under the same session with another WAL, and so a new `WAL.epoch`: without it, the new run would start at epoch 1 again, reuse (key, nonce) pairs of the earlier run, and its packets would be dropped as replays until its counter passed the earlier run's. The daemon then waits until the clock has passed its epoch (at most 2 s, usually under 1 s), so the next start gets a higher one unless the clock is set back. The file has fixed-width 22-byte lines: line 0 is the own epoch, then one `session epoch` line per peer; old single-peer files are still readable. The highest authentic peer epoch is stored too, so packets from an old epoch (recordings of a previous session) are rejected, also after a restart. The file is rewritten whole and `ftruncate`d, so old peer lines are not read back; if a session appears twice, the highest epoch wins. Within one epoch, a 64-packet sliding window over `counter` (RFC 4303 §3.4.3) rejects replayed packets, also after the `wirebus` stream is reopened. The window is not saved: after the receiver restarts, packets recorded in the peer's current epoch are accepted once more.
-- Packets that fail verification are dropped silently, like lost packets; recovery still goes through SACK/resend.
-- Tested with SHA-256 vectors, HMAC RFC 4231 (cases 2 and 6), ChaCha20 RFC 8439 §2.4.2, plus tamper, wrong key, reflection, epoch replay, in-epoch replay (sliding window), inter-link key isolation and TCP/UDP channel key isolation (`test_auth.c`), and end to end in `test_daemon.c`.
+- Each frame is encrypted with ChaCha20 (RFC 8439) and then authenticated with HMAC-SHA256 over nonce and ciphertext, truncated to 16 bytes (encrypt-then-MAC). The nonce is a 64-bit frame counter per direction. It is not sent: a frame that is missing, repeated, reordered or moved to the other direction does not verify, and the stream closes. The tag is compared in constant time before decryption.
+- Both sides put 32 random bytes into the transcript, so no two connections share a key, a recording of one is useless in another, and nothing has to be kept on disk between runs. Nonces come from `/dev/urandom` (`BCryptGenRandom` on Windows); without it there is no connection.
+- The frame length is in the clear and bounded before anything is read. A changed length ends in a failed tag.
+- Every node holding the key is trusted: relayed records are not authenticated per origin. Any holder can read and write everything and can claim another node's session id.
+- There is no forward secrecy: whoever gets the key can decrypt traffic recorded earlier. That needs a Diffie-Hellman exchange, which this code does not have.
+- Tested with SHA-256 vectors, HMAC RFC 4231 (cases 2 and 6), ChaCha20 RFC 8439 §2.4.2, every single-bit change of a frame, wrong key, reflection, repeat and omission (`test_auth.c`), hostile peers and replayed handshakes (`test_sync.c`), and end to end in `test_daemon.c`.
 
 ## `semfsd` daemon/CLI
 
-`semfsd.c` combines WAL + index + `AF_UNIX` 9P listener + `wirebus` sync in one process with no heap on the message path.
+`semfsd.c` combines WAL + index + `AF_UNIX` 9P listener + NFS + sync in one process with no heap on the message path.
 
 Example arguments:
 
 ```sh
-./semfsd --wal /path/semfs.wal --socket /tmp/semfs.sock
-./semfsd --wal /path/semfs.wal --socket /tmp/semfs.sock \
-  --sync-port 31001 --sync-session 101 \
-  --sync-peer 10.0.0.2:31002 --sync-peer-session 102 \
-  --sync-peer 10.0.0.3:31003 --sync-peer-session 103 --wifi
+./semfsd --wal ~/semfs.wal --socket ~/semfs.sock
+./semfsd --wal ~/semfs.wal --socket ~/semfs.sock \
+  --sync-key ~/sync.key --sync-port 31001 --sync-session 101 \
+  --sync-peer 192.0.2.2:31002 --sync-peer-session 102 \
+  --sync-peer 192.0.2.3:31003 --sync-peer-session 103
 ```
 
+- `-f FILE` reads options from a file, one per line without the dashes. Each line goes through the same parser as the command line, so there is no second syntax to keep in step. The other modes accept the file too and use only what they need from it.
 - `--wal` opens or creates the WAL with `repair_tail=true`, then rebuilds the index through replay. `--index-mem BYTES` caps the index heap (default 25% of physical RAM, at least 64 MiB, at most 1 GiB on 32-bit); the offline admin modes accept it too.
-- `--socket` opens the local 9P listener. Connections are served nonblocking alongside the sync loop in `SF_DAEMON_CLIENTS` fixed slots (default 4, changeable through `CPPFLAGS`), each with its own request/response buffers and `SfP9Session`, no heap. When the slots are full, new connections wait in the listener backlog until one frees up.
-- Sync flags are optional. If used, `--sync-port`, `--sync-session`, and at least one `--sync-peer` + `--sync-peer-session` pair are required (paired in order, max `SF_SYNC_PEERS_MAX`; all ids distinct; one address family). `--sync-peer` accepts `IPv4:PORT`, `[IPv6]:PORT`, or `hostname:PORT` (resolved once at start through `getaddrinfo`). `--wifi` enables the `wirebus` Wi-Fi profile. With `--sync-key`, `semfsd` also listens on TCP at the `--sync-port` number for catch-up; if that fails it warns and syncs over UDP only.
-- When idle, the sync sender sends an `SH` heartbeat payload every 2.5 ms so the `wirebus` DATA sequence stays contiguous and the receiver does not see a gap. WAL fragments are sent only on the same tick and are not interleaved with heartbeats. The heartbeat carries the sender's WAL tip and origin snapshots (format under Fragments and control). A receiver that has not merged up to that tip (`tip > agreed + 1`) requests a resend from `agreed + 1`, or the missing fragment when a record is partway reassembled (at most once per 20 ms). This covers the stall where the last record, or the resend request itself, is lost and no later record would trigger gap detection. If a peer is silent for more than 1 second (process paused, network down, host overloaded), `wirebus` closes the receive stream permanently; `semfsd` reopens it and requests a resend from `agreed + 1`. Without this, sync would stop for good after a short pause (found on the Pi; tested with a 1.5-second SIGSTOP in `test_daemon.c`). The same path recovers when the sender's non-wrapping `wirebus` seq runs out (after about 124 days at 400 packets/s): the sender starts a fresh stream, and the receiver closes the old one after 1 s and reopens. No test covers this case.
-- Peer restart. The per-link sync cursor starts at WAL seq 1 on every start, and the restarted peer may have another log (same, longer, shorter or different WAL), so `agreed` from its previous run no longer says which of its records were merged. When a receiver sees that a peer restarted, it sets `agreed` for that link to 0 and asks for seq 1; the peer's log is read again and records already held are dropped by dot. Signals: with `--sync-key`, a higher authentic peer epoch on UDP or in a TCP hello, seen before any record of the new run (the `wirebus` stream from that peer is reopened at once); without a key, a change of the run id in the peer's heartbeat. Without a key the restart is seen at the first heartbeat of the new run, sent when the peer has nothing queued for that link; records that arrive before it may be dropped and are read again after it. If the new log is longer, a record past the old `agreed` may be one merge refuses (its origin's earlier records were among those dropped); the peer then keeps offering it and never idles. A peer's log holds each origin's records in order, so a record refused for a gap in its origin's dots shows that `agreed` counted another run: the receiver reads that peer once more from seq 1. A record refused again after that pass, or for any other reason (capacity, watermark, own origin), is logged and asked for again from `agreed` as before. If the receiver merged records of the peer before it learned any run id (the previous run was sending its log the whole time, and stopped before its first heartbeat was played), it cannot tell which run they came from, so the first run id it sees resets `agreed` too. Without a key this costs one extra pass over a peer's log when a receiver starts while that peer is sending it records. A false signal costs one more pass over the peer's log, never a record. A peer running older code sends no run id, so without a key its restart is not seen, and records it sends with a seq at or below the old `agreed` are dropped until the receiver restarts. Concurrent writers on any node are safe (see N-node replication).
-- Offline admin (without `--socket`): `--members` prints every origin with its write count (`vv`) and status (`self`/`active`/`retired`), then `cut <digest>` for the version vectors. `--retire ORIGIN` writes a RETIRE record and exits; it fails for an unknown origin, for self, or when this node has already been retired. `--compact` compacts the WAL (see WAL) and prints the size before and after. `--reclaim CUT` checks the cut digest and runs the reclaim compaction, printing the size before and after.
+- `--socket` opens the local 9P listener. Connections are served nonblocking alongside the sync loop in `SF_DAEMON_CLIENTS` fixed slots (default 4, changeable through `CPPFLAGS`), each with its own request/response buffers and `SfP9Session`, no heap. When the slots are full, new connections wait in the listener backlog until one frees up. Put the socket in a directory only you can write: in a shared one such as `/tmp`, another user can take the name before the daemon starts and then receive what your clients send.
+- Sync flags are optional. If used, `--sync-key`, `--sync-port`, `--sync-session`, and at least one `--sync-peer` + `--sync-peer-session` pair are required (paired in order, max `SF_SYNC_PEERS_MAX`; all ids distinct; one address family). `--sync-peer` accepts `IPv4:PORT`, `[IPv6]:PORT`, or `hostname:PORT` (resolved once at start through `getaddrinfo`). A `--sync-port` that is taken fails the start.
+- `--user NAME` gives up root. The daemon binds the NFS port first (OpenBSD, NetBSD and Windows clients need 111), then changes groups, group and user for good, and only then opens the WAL, the sockets for clients and peers, and the key. All of those must be accessible to `NAME`. Without `--user`, a daemon started as root says so and stays root.
+- On OpenBSD the daemon then limits itself with `unveil(2)` (the WAL for `statvfs`, the socket path to remove it, `/dev/urandom`) and `pledge(2)` (`stdio rpath cpath inet unix`). FreeBSD's Capsicum does not fit: in capability mode a process cannot `connect(2)`, and a node dials its peers. There and elsewhere `--user` is the only confinement.
+- `--status` reads the status file of a running daemon over its socket (attach with aname `status`, open, read). Being a file, it needs no message of our own, and any 9P client can read it. It is outside the user's tree, so it cannot collide with a name there and is never logged or replicated; every request on it other than open, read and clunk is refused. `Topen` takes the text, so one reader sees one moment. In sync means that the peer has acknowledged every write we hold and that we hold every write it told us of: version vectors are compared, not log positions, so a record the peer rejected still counts as missing.
+- Offline admin (the daemon is stopped): `--members` prints every origin with its write count (`vv`) and status (`self`/`active`/`retired`), then `cut <digest>` for the version vectors. `--retire ORIGIN` writes a RETIRE record and exits; it fails for an unknown origin, for self, or when this node has already been retired. `--compact` compacts the WAL (see WAL) and prints the size before and after. `--reclaim CUT` checks the cut digest and runs the reclaim compaction, printing the size before and after.
 - `SIGINT`/`SIGTERM` stop the loop, close connections, commit every open session, `fsync` the WAL, close and unlink the socket, then exit. A restart recovers state from the WAL. The loop also commits sessions idle for 30 s.
 
 ## Cross-OS mount plan
@@ -386,7 +398,7 @@ Mounts are 9P clients of `semfsd` and never touch the WAL. A write from a mount 
 
 ## Windows
 
-The same sources build as native Win32 programs with mingw-w64 (`wirebus/os.h`, `wirebus/os_win.c`). The WAL format, the sync protocol and the tests are the same; these mappings differ:
+The same sources build as native Win32 programs with mingw-w64 (`os.h`, `os_win.c`). The WAL format, the sync protocol and the tests are the same; these mappings differ:
 
 - Durability: `sf_wal_durable` and `fsync` call `FlushFileBuffers`, which writes the file data, its metadata and the NTFS log to stable storage. A record is reported durable only after it returns success.
 - Directory sync: a directory cannot be flushed without opening it for writing, so `sf_wal_sync_dir` only checks that the directory exists. Renames use `MoveFileExW` with `MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH`, which returns after the rename is committed to the NTFS log.
@@ -394,7 +406,7 @@ The same sources build as native Win32 programs with mingw-w64 (`wirebus/os.h`, 
 - Locking: `LockFileEx` takes an exclusive lock on one byte at offset 2^62, far past any record, because Windows range locks are mandatory and would otherwise block reads of the log. The lock is held per handle, so a second `sf_wal_open` in the same process also fails; the dev/inode registry stays as the first check. Files are opened with full share mode, so `unlink` and `rename` behave as on POSIX (POSIX delete semantics where the file system supports them).
 - Socket: `AF_UNIX` stream sockets need Windows 10 1803 or later. The socket file is a reparse point that `stat` reports as `S_IFSOCK`. Its mode `0600` becomes a protected DACL with full access for the current user, SYSTEM and Administrators, set before `listen`. `stat` reports group and other bits from allow entries for any other account, so the `--sync-key` file check (`mode 0600`) refuses a key readable by other users; `icacls KEY /inheritance:r /grant:r %USERNAME%:F` fixes it.
 - Signals: Ctrl+C, Ctrl+Break, closing the console, logoff and shutdown stop the daemon as `SIGINT`/`SIGTERM` do.
-- Random: `BCryptGenRandom` replaces `/dev/urandom` for the origin id and the run id.
+- Random: `BCryptGenRandom` replaces `/dev/urandom` for the origin id and the handshake nonces.
 - NFS: Windows has no uid, so files are reported as owned by uid and gid 4294967294 (-2), the default anonymous identity of the Windows NFS client. The NFS write verifier uses `GetSystemTimePreciseAsFileTime`.
 - `semfs_fuse` builds against WinFsp's FUSE3 headers and loads `winfsp-x64.dll` from the install folder recorded in the registry (`HKLM\Software\WinFsp`, 32-bit view), so the program needs no DLL on `PATH`. WinFsp ignores `fuse_config` from `init`, so `open` and `create` set `direct_io` themselves and `main` adds `-o ThreadCount=1,FileInfoTimeout=0,uid=-1,gid=-1`: one dispatcher thread (with `-s` alone WinFsp still starts its default number of dispatcher threads), no attribute cache, the mounting user as owner. `readdir` passes each entry's attributes (`FUSE_CAP_READDIRPLUS`), or WinFsp would send a `getattr` per entry. The volume is case-sensitive.
 
@@ -402,20 +414,24 @@ The same sources build as native Win32 programs with mingw-w64 (`wirebus/os.h`, 
 
 - `DESIGN.md`: this document.
 - `wal.h`, `wal.c`: append-only WAL API and implementation.
-- `index.h`, `index.c`: WAL replay into a fixed-arena path/tag/edge index.
+- `index.h`, `index.c`: WAL replay into a path index.
 - `p9.h`, `p9.c`: 9P2000 message handler on top of WAL + index.
 - `p9_server.h`, `p9_server.c`: `sf_p9_listen`, the owner-only `AF_UNIX` listening socket.
 - `nfs.h`, `nfs.c`: NFSv3, MOUNT v3 and portmap v2 call handler (ONC RPC, XDR) on top of WAL + index.
 - `p9_client.h`, `p9_client.c`: blocking 9P2000 client of a `semfsd` socket.
 - `semfs_fuse.c`: high-level FUSE3 mount on top of `p9_client` (build uses `pkg-config fuse3`; on Windows, WinFsp's headers).
 - `bench_mount.c`: timings of file operations in a folder or straight over 9P, and the 9P reads the mount tests check with.
-- `sync.h`, `sync.c`: WAL record fragmentation and reassembly in the `wirebus` v2 payload, plus the duplicate/gap guard.
-- `semfsd.c`: daemon and CLI for WAL + index + AF_UNIX 9P + loopback NFS + wirebus sync.
-- `auth.c` / `auth.h`: SHA-256, HMAC-SHA256, ChaCha20, and sync packet seal/open.
-- `test_auth.c`: official crypto vectors, tamper, wrong key, reflection, epoch replay, in-epoch replay window, per-link and per-channel key isolation, in-place open.
+- `sync.h`, `sync.c`: replication over TCP: handshake, streams, version vectors, membership gossip.
+- `semfsd.c`: daemon and CLI for WAL + index + AF_UNIX 9P + loopback NFS + sync.
+- `auth.c` / `auth.h`: SHA-256, HMAC-SHA256, ChaCha20, and the keys and frames of one sync connection.
+- `priv.c` / `priv.h`: `--user`, and `pledge`/`unveil` on OpenBSD.
+- `os.h`, `os_win.c`: the POSIX calls on Win32 and Winsock. `monotime.h`: monotonic clock, also for old Darwin.
+- `semfsd.8`, `semfs_fuse.1`: manual pages, installed by `make install`.
+- `service/`: example configuration, systemd unit, launchd agent, `rc.d` scripts; installed as examples only.
+- `test_auth.c`: official crypto vectors, every single-bit change, wrong key, reflection, repeated and missing frames, counter limits.
 - `test_wal.c`: replay, re-append, torn tail (including a torn record followed by zeros), damaged CRC, locks, v1/v2/v3 records, torn v3 tails, the read window after truncate and reopen, and a failed append (file size limit) that leaves no bytes behind.
-- `test_durable.c`: heartbeats and a daemon start flush the WAL first; after a failed flush nothing is announced.
-- `test_index.c`: index reconstruction, tombstones, directory listing, tags, edges/backlinks, duplicate seq, create/remove/rename, reads after compaction (offsets move), a flipped value byte (EIO), allocation failure at each growth point, 1M-entry churn, a log needing more than the cap failing the open, sessions (LRU cap, 30 s idle commit, one flush per multi-write session, namespace commit first), a power-loss cut at every record boundary and inside every record of a multi-write session script, and conflict names (exact UTC name, collision `-oseq`, 255-byte stem cut, hidden real path, materialize on write, delete promoting a conflict head).
+- `test_durable.c`: a daemon start flushes what a killed run left; after a failed flush sync stops and says so; an offline retire near the memory cap collects nothing.
+- `test_index.c`: index reconstruction, tombstones, directory listing, tags and edges of older logs carried along, duplicate seq, create/remove/rename, reads after compaction (offsets move), a flipped value byte (EIO), allocation failure at each growth point, 1M-entry churn, a log needing more than the cap failing the open, sessions (LRU cap, 30 s idle commit, one flush per multi-write session, namespace commit first), a power-loss cut at every record boundary and inside every record of a multi-write session script, and conflict names (exact UTC name, collision `-oseq`, 255-byte stem cut, hidden real path, materialize on write, delete promoting a conflict head).
 - `test_reclaim.c`: compaction with a peer behind, a rename accepted near the memory cap, reclaim at a cut with unreachable chunk drop, refused digest mismatch, post-reclaim sync.
 - `test_model.c`: reference model checker: 3-5 real `SfWal` + `SfIndex` nodes, random sessions, deletes, renames, conflict-name operations, crashes cut back to the durable point, compactions, and random per-link delivery in log order; a brute-force model predicts every node's heads, listing and contents after every step.
 - `test_p9.c`: the 9P protocol (version, attach, walk, open, create, read, write, stat, wstat, remove, clunk, error).
@@ -424,14 +440,14 @@ The same sources build as native Win32 programs with mingw-w64 (`wirebus/os.h`, 
 - `test_nfs_daemon.c`: a real `semfsd --nfs-port` over TCP and UDP: NFS write read over 9P and back, an NFS `UNSTABLE` write and a 9P write sharing one session on a path, fragmented and pipelined records, handles and a new write verifier after restart, hostile records, bad ports.
 - `test_nfs_mount.sh`: manual; two synced nodes, each mounted with the OS's NFS client.
 - `test_p9_client.c`: the 9P client against `sf_p9_handle` in a forked child (every operation and its errno, `msize` 65536 and 256, deep walks, short `Rwrite`, broken, missing and late replies, bit flips) and against a real `semfsd` (held-fid handles, open/read/write/truncate/sync/clunk and their 30-fid limit, death, reconnect, WAL contents after stop).
-- `test_sync.c`: large-record fragmentation, idempotent replay, gap/resend, out-of-order fragments, invalid magic, and cross-node transfer over the `wirebus` transport.
-- `test_daemon.c`: end-to-end test of two `semfsd` instances: several concurrent 9P sessions on node A; 9P write on A → `wirebus` sync → 9P read on B; write back on B → sync back → 9P read on A; graceful shutdown; WAL persistence after restart. It also runs `chrono run --wal` on node A, syncs the `p/chrono/<start_seconds>-<pid>` record to node B, reads the event over 9P on B, then checks the WAL/index after stop. This pair uses `--sync-key` (encrypted) and checks the contents of `WAL.epoch`; a key with mode `0644` is rejected. With and without a key, a peer restarts with another, shorter WAL (over TCP with a key) and then with the same WAL; the other node must hold all of its log and later writes, each dot once. A node restored from an older copy of its WAL must refuse local writes.
+- `test_sync.c`: merge and retire rules between four nodes; two nodes over real sockets counting the records sent after a restart, a cut and a relay; and a hand-made peer that sends wrong hellos, replayed handshakes, malformed frames, gaps and the node's own writes.
+- `test_daemon.c`: end-to-end test of real `semfsd` processes: 9P writes on either node read on the other, a three-node chain, a catch-up through a proxy that cuts, damages and hangs the stream while either end is killed, a full index, a wrong key, another WAL format, a peer that comes back with another WAL, a node restored from an older copy, and every start-up error.
 - `test_file.c`: sparse file model, chunk edges, holes, huge offsets, shrink-then-extend, rename without copying data, and a 100 MiB session power-loss cut test.
-- `test_fuzz.c`: fuzzes every parser that takes bytes from a peer or a 9P client (`wirebus` frames, SACK, parity, sealed packets, WAL records and files, sync fragments, 9P requests) with mutated valid input and well-formed input with hostile fields. Checks output bounds, forgery and replay, no trailing bytes in a record, and that the merged WAL replays the same. Deterministic per seed (`./test_fuzz ITERATIONS SEED`).
-- `Makefile`: `make test` with no external dependencies. `WB_DIR` points to the `wirebus` sources (default `../wirebus`); `CHRONO_DIR` points to the `chrono` module for the trace integration test (default `../chrono`).
+- `test_fuzz.c`: fuzzes every parser that takes bytes from a peer or a 9P client (sealed frames, WAL records and files, sync records, heartbeats and vectors, 9P requests) with mutated valid input and well-formed input with hostile fields. Checks output bounds, forgery and replay, no trailing bytes in a record, and that the merged WAL replays the same. Deterministic per seed (`./test_fuzz ITERATIONS SEED`).
+- `Makefile`: `make test` with no external dependencies.
 
 ## Criteria for moving to the next stage
 
-- All WAL, index, 9P, socket listener, `wirebus` sync, end-to-end daemon, and 9P client tests pass on Mac, Pi, and FreeBSD with sanitizers.
+- All WAL, index, 9P, socket listener, sync, end-to-end daemon, and 9P client tests pass on Mac, Pi, and FreeBSD with sanitizers.
 - `semfs_fuse` passes the manual kernel mount and crash tests on macOS, FreeBSD, Linux and NetBSD 11.1 (pkgsrc fuse + perfused, local VM amd64 emulated); `semfsd` passes the Linux v9fs mount test and the NetBSD NFS mount and crash tests.
-- Next stage: optional `.graph/` projection, mount tests in CI, a TCP transport for other 9P clients, NFS client tests on OpenBSD and Windows.
+- Next stage: mount tests in CI, a TCP transport for other 9P clients, NFS client tests on OpenBSD and Windows.

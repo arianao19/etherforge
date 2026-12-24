@@ -13,8 +13,9 @@
 #include <unistd.h>
 #endif
 
-// NetBSD 11.1 panics when a connect meets a listen in progress: bind under
-// another name and rename once listening.
+// NetBSD PR kern/61237: a connect that meets a listen in progress panics the
+// kernel, so bind under another name and rename once listening. Remove this
+// once every supported NetBSD release has the fix.
 #ifdef __NetBSD__
 #define BIND_SUFFIX ".new"
 #else

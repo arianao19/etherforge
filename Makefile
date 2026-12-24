@@ -1,8 +1,5 @@
-# Every module also builds on its own: cd MODULE && make test.
 # Variables pass through: make test CC=clang STD=-std=c99 WERROR=-Werror
-MODULES = wirebus semfs chrono
+all semfs_fuse test clean install uninstall:
+	@cd semfs && $(MAKE) $@
 
-test clean:
-	@for m in $(MODULES); do (cd $$m && $(MAKE) $@) || exit 1; done
-
-.PHONY: test clean
+.PHONY: all semfs_fuse test clean install uninstall

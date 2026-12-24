@@ -1412,12 +1412,12 @@ static void test_readdir(const Fh *root)
 
 static void test_fs_info(const Fh *root, const char *path)
 {
-    // Others write to the disk too: compare only when its free space was the
-    // same before and after the call.
+    // Others write to the disk too: repeat until the answer agrees with the
+    // system. Same before and after does not prove same in between.
     bool same = false;
     for (unsigned i = 0; i < 1000 && !same; i++) {
 #ifndef _WIN32
-        struct statvfs vfs, after;
+        struct statvfs vfs;
         assert(statvfs(path, &vfs) == 0);
 #endif
         begin(NFS, 3, 18); // FSSTAT
@@ -1432,13 +1432,9 @@ static void test_fs_info(const Fh *root, const char *path)
         (void)path;
         same = true;
 #else
-        assert(statvfs(path, &after) == 0);
-        same = vfs.f_bfree == after.f_bfree && vfs.f_ffree == after.f_ffree &&
-               vfs.f_files == after.f_files;
-        assert(!same ||
-               (tbytes == (uint64_t)vfs.f_bsize * vfs.f_blocks &&
-                fbytes == (uint64_t)vfs.f_bsize * vfs.f_bfree &&
-                tfiles == vfs.f_files && ffiles == vfs.f_ffree));
+        same = tbytes == (uint64_t)vfs.f_bsize * vfs.f_blocks &&
+               fbytes == (uint64_t)vfs.f_bsize * vfs.f_bfree &&
+               tfiles == vfs.f_files && ffiles == vfs.f_ffree;
 #endif
         (void)r32();
         done();

@@ -1,0 +1,14 @@
+#!/bin/ksh
+# OpenBSD: install as /etc/rc.d/semfsd, mode 0555, write /etc/semfsd.conf,
+# then: rcctl enable semfsd; rcctl start semfsd
+# rcctl set semfsd logger daemon.info sends its messages to syslog.
+
+daemon="/usr/local/sbin/semfsd"
+daemon_flags="-f /etc/semfsd.conf"
+
+. /etc/rc.d/rc.subr
+
+rc_bg=YES
+rc_reload=NO
+
+rc_cmd $1

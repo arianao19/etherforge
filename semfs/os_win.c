@@ -912,7 +912,7 @@ int os_clock_gettime(int clock, struct timespec *ts)
 {
     uint64_t ns;
     if (clock == CLOCK_MONOTONIC) {
-        ns = wb_monotonic_ns();
+        ns = sf_monotonic_ns();
     } else if (clock == CLOCK_REALTIME) {
         FILETIME now; // 100 ns units since 1601
         GetSystemTimePreciseAsFileTime(&now);
@@ -935,11 +935,11 @@ int os_nanosleep(const struct timespec *want, struct timespec *left)
         return fail_errno(EINVAL);
     uint64_t span = (uint64_t)want->tv_sec * UINT64_C(1000000000) +
                     (uint64_t)want->tv_nsec;
-    uint64_t start = wb_monotonic_ns();
+    uint64_t start = sf_monotonic_ns();
     HANDLE timer = CreateWaitableTimerExW(
         NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
     for (;;) {
-        uint64_t spent = wb_monotonic_ns() - start;
+        uint64_t spent = sf_monotonic_ns() - start;
         if (spent >= span)
             break;
         uint64_t rest = span - spent;
@@ -1261,6 +1261,8 @@ const char *os_self(void)
 
 void os_main_init(int *argc, char ***argv)
 {
+    // msvcrt.dll buffers stderr when it is a file; POSIX and UCRT do not.
+    setvbuf(stderr, NULL, _IONBF, 0);
     _setmode(_fileno(stdout), _O_BINARY);
     _setmode(_fileno(stderr), _O_BINARY);
     int count = 0;
@@ -1432,7 +1434,7 @@ int os_getaddrinfo(const char *host, const char *service,
 // Pipes or files in the set: check them by hand, 1 ms apart (tests only).
 static int poll_mixed(struct pollfd *fds, nfds_t count, int timeout)
 {
-    uint64_t start = wb_monotonic_ns();
+    uint64_t start = sf_monotonic_ns();
     for (;;) {
         int ready = 0;
         for (nfds_t i = 0; i < count; i++) {
@@ -1472,7 +1474,7 @@ static int poll_mixed(struct pollfd *fds, nfds_t count, int timeout)
         }
         if (ready ||
             (timeout >= 0 &&
-             wb_monotonic_ns() - start >= (uint64_t)timeout * 1000000u))
+             sf_monotonic_ns() - start >= (uint64_t)timeout * 1000000u))
             return ready;
         Sleep(1);
     }

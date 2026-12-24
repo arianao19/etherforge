@@ -1,0 +1,60 @@
+.Dd December 24, 2026
+.Dt SEMFS_FUSE 1
+.Os
+.Sh NAME
+.Nm semfs_fuse
+.Nd mount the files of a running semfsd
+.Sh SYNOPSIS
+.Nm
+.Fl -socket Ar path
+.Op Fl -cache-timeout Ar seconds
+.Ar mountpoint
+.Op Ar FUSE options
+.Sh DESCRIPTION
+.Nm
+mounts the files that
+.Xr semfsd 8
+serves on the Unix socket
+.Ar path .
+.Bl -tag -width Ds
+.It Fl -socket Ar path
+The socket of the daemon.
+.It Fl -cache-timeout Ar seconds
+Let the kernel keep names and attributes for this long.
+Changes made elsewhere can stay unseen for that time.
+The default is 0.
+File contents are never cached.
+.El
+.Pp
+Other options go to FUSE, for example
+.Fl f
+to stay in the foreground.
+.Pp
+Data is on disk after
+.Xr fsync 2
+or
+.Xr close 2 .
+Modes, owners and times that are set are accepted and not stored.
+.Pp
+While the daemon is away, calls fail with
+.Er EIO
+or
+.Er ENOTCONN .
+The mount works again once it is back.
+.Pp
+Renaming a directory that is not empty fails with
+.Er EXDEV ,
+so
+.Xr mv 1
+copies it.
+.Sh EXIT STATUS
+.Ex -std
+.Sh EXAMPLES
+.Dl $ semfs_fuse --socket ~/brain.sock ~/brain
+.Pp
+Unmount with
+.Xr umount 8 ,
+or on Linux with
+.Ql fusermount3 -u ~/brain .
+.Sh SEE ALSO
+.Xr semfsd 8

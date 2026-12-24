@@ -661,9 +661,6 @@ int main(void)
     assert(access(sock, F_OK) != 0);
     close(busy);
 
-    char epoch[48];
-    snprintf(epoch, sizeof epoch, "%s.epoch", wal);
-    unlink(epoch);
     unlink(semfsd_log);
     assert(unlink(wal) == 0);
     puts("test_nfs_daemon: ok");

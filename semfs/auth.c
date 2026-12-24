@@ -129,8 +129,10 @@ void sf_sha256(const void *data, size_t len, uint8_t out[32])
     sf_sha256_final(&state, out);
 }
 
-void sf_hmac_sha256(const uint8_t *key, size_t key_len, const void *msg,
-                    size_t len, uint8_t out[32])
+// HMAC over head then body, so a frame's counter needs no copy in front of it.
+static void hmac2(const uint8_t *key, size_t key_len, const void *head,
+                  size_t head_len, const void *body, size_t body_len,
+                  uint8_t out[32])
 {
     uint8_t block[64] = {0}, pad[64], inner[32];
     if (key_len > 64)
@@ -142,7 +144,8 @@ void sf_hmac_sha256(const uint8_t *key, size_t key_len, const void *msg,
         pad[i] = block[i] ^ 0x36;
     sf_sha256_init(&s);
     sf_sha256_update(&s, pad, 64);
-    sf_sha256_update(&s, msg, len);
+    sf_sha256_update(&s, head, head_len);
+    sf_sha256_update(&s, body, body_len);
     sf_sha256_final(&s, inner);
     for (int i = 0; i < 64; i++)
         pad[i] = block[i] ^ 0x5c;
@@ -150,6 +153,12 @@ void sf_hmac_sha256(const uint8_t *key, size_t key_len, const void *msg,
     sf_sha256_update(&s, pad, 64);
     sf_sha256_update(&s, inner, 32);
     sf_sha256_final(&s, out);
+}
+
+void sf_hmac_sha256(const uint8_t *key, size_t key_len, const void *msg,
+                    size_t len, uint8_t out[32])
+{
+    hmac2(key, key_len, msg, len, NULL, 0, out);
 }
 
 static uint32_t le32(const uint8_t *p)
@@ -206,103 +215,67 @@ void sf_chacha20(const uint8_t key[32], const uint8_t nonce[12],
     }
 }
 
-// Keys per (sender, receiver) pair: one node talking to several peers under
-// one PSK, one epoch and counters that all start at 0 must never reuse a
-// ChaCha20 key/nonce, and a packet sealed for one peer must fail at another.
-static void derive(const uint8_t *psk, size_t psk_len, uint32_t sender,
-                   uint32_t receiver, uint8_t channel, SfAuthKeys *keys)
+void sf_auth_wipe(void *data, size_t len)
 {
-    uint8_t label[12] = {'s', 'f', 'e', channel};
-    put_be32(label + 4, sender);
-    put_be32(label + 8, receiver);
-    sf_hmac_sha256(psk, psk_len, label, sizeof label, keys->enc);
-    label[2] = 'm';
-    sf_hmac_sha256(psk, psk_len, label, sizeof label, keys->mac);
+    // volatile: a plain memset of a dead buffer may be dropped.
+    for (volatile uint8_t *p = data; len; len--)
+        *p++ = 0;
 }
 
 bool sf_auth_init(SfAuth *auth, const uint8_t *psk, size_t psk_len,
-                  uint32_t session, uint32_t peer_session, uint32_t epoch,
-                  uint32_t peer_epoch)
+                  const void *transcript, size_t transcript_len, bool dialer)
 {
-    return sf_auth_init_channel(auth, psk, psk_len, session, peer_session,
-                                epoch, peer_epoch, 0);
-}
-
-bool sf_auth_init_channel(SfAuth *auth, const uint8_t *psk, size_t psk_len,
-                          uint32_t session, uint32_t peer_session,
-                          uint32_t epoch, uint32_t peer_epoch, uint8_t channel)
-{
-    if (!auth || !psk || psk_len < SF_AUTH_KEY_MIN || session == peer_session ||
-        !epoch)
+    if (!auth || !psk || psk_len < SF_AUTH_KEY_MIN || !transcript ||
+        !transcript_len)
         return false;
     memset(auth, 0, sizeof *auth);
-    derive(psk, psk_len, session, peer_session, channel, &auth->out);
-    derive(psk, psk_len, peer_session, session, channel, &auth->in);
-    auth->epoch = epoch;
-    auth->peer_epoch = peer_epoch;
-    return true;
-}
-
-bool sf_auth_seal(SfAuth *auth, const uint8_t *in, size_t len, uint8_t *out,
-                  size_t capacity, size_t *out_len)
-{
-    if (!auth || (len && !in) || !out || !out_len ||
-        capacity < SF_AUTH_OVERHEAD || len > capacity - SF_AUTH_OVERHEAD ||
-        auth->counter == UINT64_MAX)
-        return false;
-    uint64_t counter = auth->counter++;
-    put_be32(out, auth->epoch);
-    put_be32(out + 4, (uint32_t)(counter >> 32));
-    put_be32(out + 8, (uint32_t)counter);
-    uint8_t nonce[12], tag[32];
-    memcpy(nonce, out, 12);
-    if (len)
-        memmove(out + 12, in, len);
-    sf_chacha20(auth->out.enc, nonce, 0, out + 12, len);
-    sf_hmac_sha256(auth->out.mac, 32, out, 12 + len, tag);
-    memcpy(out + 12 + len, tag, SF_AUTH_TAG);
-    *out_len = len + SF_AUTH_OVERHEAD;
-    return true;
-}
-
-bool sf_auth_open(SfAuth *auth, const uint8_t *in, size_t len, uint8_t *out,
-                  size_t capacity, size_t *out_len, bool *advanced)
-{
-    if (!auth || !in || !out || !out_len || !advanced ||
-        len < SF_AUTH_OVERHEAD || len - SF_AUTH_OVERHEAD > capacity)
-        return false;
-    *advanced = false;
-    size_t body = len - SF_AUTH_OVERHEAD;
-    uint8_t tag[32], diff = 0;
-    sf_hmac_sha256(auth->in.mac, 32, in, 12 + body, tag);
-    for (int i = 0; i < SF_AUTH_TAG; i++)
-        diff |= (uint8_t)(tag[i] ^ in[12 + body + i]);
-    uint32_t epoch = be32(in);
-    uint64_t counter = (uint64_t)be32(in + 4) << 32 | be32(in + 8);
-    if (diff || epoch < auth->peer_epoch || !epoch)
-        return false;
-    // Anti-replay inside an epoch: 64-packet sliding window (RFC 4303 3.4.3).
-    if (epoch > auth->peer_epoch) {
-        auth->peer_epoch = epoch;
-        auth->peer_max = counter;
-        auth->window = 1;
-        *advanced = true;
-    } else if (!auth->window || counter > auth->peer_max) {
-        uint64_t shift = auth->window ? counter - auth->peer_max : 64;
-        auth->window = (shift >= 64 ? 0 : auth->window << shift) | 1;
-        auth->peer_max = counter;
-    } else {
-        uint64_t age = auth->peer_max - counter;
-        uint64_t bit = age < 64 ? UINT64_C(1) << age : 0;
-        if (!bit || (auth->window & bit))
-            return false; // too old, or seen
-        auth->window |= bit;
+    uint8_t base[32];
+    static const char label[] = "semfs-sync-3";
+    hmac2(psk, psk_len, label, sizeof label, transcript, transcript_len, base);
+    for (int i = 0; i < 2; i++) { // 0: dialer to listener, 1: back
+        SfAuthKey *key = (i == 0) == dialer ? &auth->tx : &auth->rx;
+        uint8_t use[2] = {i ? 'l' : 'd', 'e'};
+        sf_hmac_sha256(base, sizeof base, use, sizeof use, key->enc);
+        use[1] = 'm';
+        sf_hmac_sha256(base, sizeof base, use, sizeof use, key->mac);
     }
-    uint8_t nonce[12];
-    memcpy(nonce, in, 12); // in may alias out
-    if (body)
-        memmove(out, in + 12, body);
-    sf_chacha20(auth->in.enc, nonce, 0, out, body);
-    *out_len = body;
+    sf_auth_wipe(base, sizeof base);
+    return true;
+}
+
+static void nonce_of(uint64_t counter, uint8_t nonce[12])
+{
+    memset(nonce, 0, 4);
+    put_be32(nonce + 4, (uint32_t)(counter >> 32));
+    put_be32(nonce + 8, (uint32_t)counter);
+}
+
+bool sf_auth_seal(SfAuthKey *key, uint8_t *data, size_t len,
+                  uint8_t tag[SF_AUTH_TAG])
+{
+    if (key->counter == UINT64_MAX)
+        return false;
+    uint8_t nonce[12], full[32];
+    nonce_of(key->counter++, nonce);
+    sf_chacha20(key->enc, nonce, 0, data, len);
+    hmac2(key->mac, 32, nonce, sizeof nonce, data, len, full);
+    memcpy(tag, full, SF_AUTH_TAG);
+    return true;
+}
+
+bool sf_auth_open(SfAuthKey *key, uint8_t *data, size_t len,
+                  const uint8_t tag[SF_AUTH_TAG])
+{
+    if (key->counter == UINT64_MAX)
+        return false;
+    uint8_t nonce[12], full[32], diff = 0;
+    nonce_of(key->counter, nonce);
+    hmac2(key->mac, 32, nonce, sizeof nonce, data, len, full);
+    for (int i = 0; i < SF_AUTH_TAG; i++)
+        diff |= (uint8_t)(tag[i] ^ full[i]);
+    if (diff)
+        return false;
+    key->counter++;
+    sf_chacha20(key->enc, nonce, 0, data, len);
     return true;
 }

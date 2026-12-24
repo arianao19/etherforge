@@ -32,7 +32,7 @@ enum {
     SF_WAL_HEADER_V2 = 48,
     SF_WAL_KEY_MAX = 1024,
     SF_WAL_RECORD_MAX = SF_WAL_HEADER_V2 + SF_WAL_KEY_MAX + SF_WAL_VALUE_MAX,
-    SF_WAL_CURSORS = 16 // sf_wal_read positions kept: sync links + resends
+    SF_WAL_CURSORS = 16 // sf_wal_read positions kept: sync links + own reads
 };
 
 enum SfWalOp {

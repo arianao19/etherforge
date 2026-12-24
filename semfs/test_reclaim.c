@@ -346,12 +346,12 @@ static void test_compact_lagging_peer(void)
     deliver(1, 0);
     for (unsigned i = 0; i < 2; i++) {
         bool is_dir;
-        SfIndexRef ref;
-        size_t count = 9;
         assert(!sf_index_exists(&nodes[i].index, "/x", &is_dir) &&
                sf_index_exists(&nodes[i].index, "/y", &is_dir));
-        assert(sf_index_tags(&nodes[i].index, "/y", &ref, 1, &count) &&
-               !count);
+        const SfIndex *index = &nodes[i].index;
+        for (uint32_t j = 0; j < index->entry_count; j++)
+            assert(!index->slots[j].live ||
+                   index->keys[index->slots[j].key_off] != 't');
     }
     assert(sf_index_vv(&a->index, 100) == sf_index_vv(&b->index, 100));
     stop_nodes();

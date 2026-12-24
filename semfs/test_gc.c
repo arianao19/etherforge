@@ -44,9 +44,13 @@ static bool present(const char *path)
 
 static size_t tag_count(const char *path)
 {
-    SfIndexRef refs[8];
-    size_t count = 0;
-    assert(sf_index_tags(&index_state, path, refs, 8, &count));
+    size_t count = 0, len = strlen(path);
+    for (uint32_t i = 0; i < index_state.entry_count; i++) {
+        const SfIndexSlot *slot = &index_state.slots[i];
+        const uint8_t *key = index_state.keys + slot->key_off;
+        count += slot->live && key[0] == 't' && slot->key_len > len + 2 &&
+                 !memcmp(key + 1, path, len + 1);
+    }
     return count;
 }
 
@@ -74,9 +78,9 @@ static bool put_v2_path(SfWal *wal, const char *path)
                            (const uint8_t *)"v", 1, NULL);
 }
 
-// A rename adds one key per moved tag/edge and its old keys stay as
-// tombstones. Short of slots it must fail before writing anything, not
-// after moving the file and some of its tags.
+// A rename adds a key and its old one stays as a tombstone. Short of slots it
+// must fail before writing anything. Tags of older versions take slots, stay
+// where they are and survive a reload.
 static void test_rename_full(void)
 {
     char path[32];
@@ -88,8 +92,8 @@ static void test_rename_full(void)
                            sizeof tag_x - 1, NULL, 0, NULL));
     assert(sf_index_commit(&index_state, &wal, SF_WAL_PUT, tag_y,
                            sizeof tag_y - 1, NULL, 0, NULL));
-    assert(put(&wal, "/o1") && put(&wal, "/o2") && put(&wal, "/o3"));
-    // 6 live, 2 free; the rename needs 3 new keys.
+    assert(put(&wal, "/o1") && put(&wal, "/o2") && put(&wal, "/o3") &&
+           put(&wal, "/o4") && put(&wal, "/o5"));
     uint64_t tip = wal.next_seq;
     assert(!sf_index_rename(&index_state, &wal, "/a", "/b", NULL, NULL));
     assert(wal.next_seq == tip && present("/a") && !present("/b") &&
@@ -100,13 +104,13 @@ static void test_rename_full(void)
            sf_index_remove(&index_state, &wal, "/o3", NULL));
     index_state.gc_candidate = index_state.lamport;
     assert(sf_index_rename(&index_state, &wal, "/a", "/b", NULL, NULL));
-    assert(!present("/a") && present("/b") && tag_count("/a") == 0 &&
-           tag_count("/b") == 2);
+    assert(!present("/a") && present("/b") && tag_count("/a") == 2 &&
+           tag_count("/b") == 0);
     uint32_t entries = index_state.entry_count;
     assert(sf_wal_close(&wal) && sf_wal_open(&wal, path, false, false));
     assert(sf_index_load(&index_state, &wal));
     assert(index_state.entry_count == entries && present("/b") &&
-           tag_count("/b") == 2 && !present("/a"));
+           tag_count("/a") == 2 && !present("/a"));
     assert(sf_wal_close(&wal) && unlink(path) == 0);
 }
 

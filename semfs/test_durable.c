@@ -1,5 +1,5 @@
-// Nothing a peer can see is ahead of the disk. White-box: a power cut between
-// a heartbeat and the next fsync cannot be timed from outside the daemon.
+// What a start and an offline retire leave on disk. White-box: a power cut
+// between two steps cannot be timed from outside the daemon.
 #undef NDEBUG
 
 #define main semfsd_main
@@ -7,71 +7,11 @@
 #undef main
 
 #include <assert.h>
+#ifndef _WIN32
+#include <sys/wait.h>
+#endif
 
 static Daemon daemon_state;
-
-static int udp_socket(struct sockaddr_in *address)
-{
-    int fd = socket(AF_INET, SOCK_DGRAM, 0);
-    memset(address, 0, sizeof *address);
-    address->sin_family = AF_INET;
-    address->sin_addr.s_addr = htonl(UINT32_C(0x7f000001));
-    socklen_t len = sizeof *address;
-    assert(fd >= 0 && bind(fd, (const struct sockaddr *)address, len) == 0 &&
-           getsockname(fd, (struct sockaddr *)address, &len) == 0);
-    return fd;
-}
-
-static bool arrived(int fd)
-{
-    struct pollfd p = {fd, POLLIN, 0};
-    uint8_t packet[WB_MTU + SF_AUTH_OVERHEAD];
-    return poll(&p, 1, 200) == 1 && recv(fd, packet, sizeof packet, 0) > 0;
-}
-
-// synced: the heartbeat of a link whose log TCP carries, else the first one.
-static void test_heartbeat(const char *path, bool synced)
-{
-    Daemon *d = &daemon_state;
-    memset(d, 0, sizeof *d);
-    struct sockaddr_in peer, own;
-    int peer_fd = udp_socket(&peer);
-    d->sync_fd = udp_socket(&own);
-    d->bulk_out.fd = d->bulk_in.fd = -1;
-    assert(sf_wal_open(&d->wal, path, true, true) &&
-           sf_index_load(&d->index, &d->wal) &&
-           sf_index_ensure_self(&d->index, &d->wal) && sf_wal_sync(&d->wal));
-    d->durable_seq = d->wal.next_seq - 1;
-    d->link_count = 1;
-    Link *link = &d->links[0];
-    memcpy(&link->addr, &peer, sizeof peer);
-    link->addr_len = sizeof peer;
-    WbConfig config = {101, 2500, 150000, 4, false, true};
-    assert(wb_init(&link->out_tx, &link->out_rx_unused, config));
-    if (synced) {
-        link->handshake = true;
-        link->peer_format = SF_WAL_FORMAT;
-        d->bulk_out.fd = peer_fd;
-        d->bulk_out.link = link;
-        d->bulk_out.ready = true;
-    }
-    assert(sf_index_commit(&d->index, &d->wal, SF_WAL_PUT,
-                           (const uint8_t *)"p/x", 3, (const uint8_t *)"v", 1,
-                           NULL));
-    link->next_seq = 1;
-    assert(d->wal.synced_end < d->wal.valid_end);
-    tx_step(d, link, now_us());
-    assert(arrived(peer_fd) && d->wal.synced_end == d->wal.valid_end);
-
-    // A log whose flush failed has no tip to announce.
-    d->wal.next_seq = UINT64_MAX;
-    tx_step(d, link, now_us());
-    assert(!arrived(peer_fd));
-    close(peer_fd);
-    close(d->sync_fd);
-    sf_index_free(&d->index);
-    assert(sf_wal_close(&d->wal) && unlink(path) == 0);
-}
 
 #ifndef _WIN32
 static void on_alarm(int sig)
@@ -94,16 +34,27 @@ static void test_start(const char *path)
            sf_wal_append_stamped(&wal, &merged, SF_WAL_PUT, "p/x", 3, "v",
                                  1, NULL) &&
            sf_wal_close(&wal));
-    char sock[64], epoch[64];
+    char sock[64], key[64];
     snprintf(sock, sizeof sock, "%s.sock", path);
-    snprintf(epoch, sizeof epoch, "%s.epoch", path);
+    snprintf(key, sizeof key, "%s.key", path);
+    int fd = open(key, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    assert(fd >= 0 &&
+           write(fd, "0123456789abcdef0123456789abcdef", 32) == 32 &&
+           close(fd) == 0);
     struct sockaddr_in address;
-    int fd = udp_socket(&address);
+    memset(&address, 0, sizeof address);
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(UINT32_C(0x7f000001));
+    socklen_t len = sizeof address;
+    fd = socket(AF_INET, SOCK_STREAM, 0);
+    assert(fd >= 0 && bind(fd, (const struct sockaddr *)&address, len) == 0 &&
+           getsockname(fd, (struct sockaddr *)&address, &len) == 0);
     close(fd);
     Options options;
     memset(&options, 0, sizeof options);
     options.wal_path = path;
     options.socket_path = sock;
+    options.key_path = key;
     options.sync_port = ntohs(address.sin_port);
     options.session = 1;
     memcpy(&options.peers[0].addr, &address, sizeof address);
@@ -118,11 +69,9 @@ static void test_start(const char *path)
     signal(SIGALRM, on_alarm);
     alarm(1);
     run_daemon(&daemon_state);
-    assert(daemon_state.wal_failed && daemon_state.bulk_out.fd < 0);
+    assert(daemon_state.wal_failed && daemon_state.sync.listen_fd < 0);
 #endif
     daemon_stop(&daemon_state);
-    unlink(epoch);
-    assert(unlink(path) == 0);
 }
 
 // Offline retire near the memory cap: this process does not know what the
@@ -171,9 +120,22 @@ int main(int argc, char **argv)
     char path[] = "/tmp/semfs-durable-XXXXXX";
     int fd = mkstemp(path);
     assert(fd >= 0 && close(fd) == 0 && unlink(path) == 0);
-    test_heartbeat(path, false);
-    test_heartbeat(path, true);
+#ifdef _WIN32
     test_start(path);
+#else
+    // In a child: on OpenBSD the daemon confines its process for good.
+    int status;
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (!pid) {
+        test_start(path);
+        exit(0);
+    }
+    assert(waitpid(pid, &status, 0) == pid && status == 0);
+#endif
+    char key[64];
+    snprintf(key, sizeof key, "%s.key", path);
+    assert(unlink(key) == 0 && unlink(path) == 0);
     test_retire(path);
     puts("durable tests passed");
     return 0;

@@ -45,6 +45,8 @@ enum {
     SF_P9_RWSTAT = 127
 };
 
+enum { SF_P9_STATUS_MAX = 2048 };
+
 typedef struct {
     uint8_t type;
     uint32_t version;
@@ -53,6 +55,7 @@ typedef struct {
 
 typedef struct {
     bool used, open, is_dir, dirty;
+    bool status; // the status file; path is empty, so all but read refuse it
     uint32_t fid;
     uint8_t mode;
     uint64_t generation;
@@ -67,6 +70,11 @@ typedef struct {
     SfIndex *index;
     uint32_t msize;
     SfP9Fid fids[SF_P9_MAX_FIDS];
+    // Attach with aname "status" names one read-only file outside the user's
+    // tree, never stored or replicated. Topen takes the text; NULL: no file.
+    void (*status)(void *ctx, char *text, size_t cap);
+    void *status_ctx;
+    char status_text[SF_P9_STATUS_MAX];
 } SfP9Session;
 
 bool sf_p9_init(SfP9Session *session, SfWal *wal, SfIndex *index);

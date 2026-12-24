@@ -1,5 +1,5 @@
-#ifndef WB_MONOTIME_H
-#define WB_MONOTIME_H
+#ifndef SF_MONOTIME_H
+#define SF_MONOTIME_H
 
 // Monotonic nanoseconds on every POSIX-ish system, old ones included:
 // clock_gettime (POSIX.1-2001; glibc < 2.17 links it with LDLIBS=-lrt),
@@ -22,7 +22,7 @@
 #include <sys/time.h> // pre-2001 systems: gettimeofday is all there is
 #endif
 
-static inline uint64_t wb_monotonic_ns(void)
+static inline uint64_t sf_monotonic_ns(void)
 {
 #if defined(_WIN32)
     static LARGE_INTEGER rate;

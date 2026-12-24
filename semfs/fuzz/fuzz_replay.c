@@ -6,7 +6,7 @@
 
 #include <string.h>
 #ifdef _WIN32
-#include "os.h"
+#include "../os.h"
 #else
 #include <unistd.h>
 #endif

@@ -1,0 +1,187 @@
+.Dd December 24, 2026
+.Dt SEMFSD 8
+.Os
+.Sh NAME
+.Nm semfsd
+.Nd replicated file store served over 9P and NFS
+.Sh SYNOPSIS
+.Nm
+.Fl f Ar config
+.Op Ar option ...
+.Nm
+.Fl -wal Ar file
+.Fl -socket Ar path
+.Op Fl -sync-key Ar file Fl -sync-port Ar port Fl -sync-session Ar id
+.Op Fl -sync-peer Ar host : Ns Ar port Fl -sync-peer-session Ar id
+.Op Fl -nfs-port Ar port
+.Op Fl -user Ar name
+.Op Fl -index-mem Ar bytes
+.Nm
+.Fl -socket Ar path
+.Fl -status
+.Nm
+.Fl -wal Ar file
+.Fl -members | Fl -conflicts | Fl -compact | Fl -reclaim Ar cut |
+.Fl -retire Ar origin
+.Op Fl -index-mem Ar bytes
+.Sh DESCRIPTION
+.Nm
+keeps files in one append-only log and serves them to local clients.
+With peers it also copies the log's records to and from them over TCP, so
+all nodes end with the same files.
+A node keeps working while its peers are away.
+It stays in the foreground and writes messages to standard error.
+.Pp
+The options for a daemon are:
+.Bl -tag -width Ds
+.It Fl f Ar config
+Read options from a file, see
+.Sx CONFIGURATION FILE .
+Can be combined with every other option.
+.It Fl -wal Ar file
+The log, created if missing.
+Only one process can hold it.
+.It Fl -socket Ar path
+Serve 9P2000 on a Unix socket with mode 0600.
+Use a directory that only its owner can write: in
+.Pa /tmp
+another user can take the name first.
+.It Fl -nfs-port Ar port
+Serve NFSv3 on 127.0.0.1.
+Every local user who can connect can read and write all files.
+.It Fl -user Ar name
+Started as root: bind the NFS port, then become
+.Ar name
+for good, before any file is opened.
+The log, the key and the directory of the socket must be accessible to
+.Ar name .
+.It Fl -sync-port Ar port
+Accept peers on this TCP port, on every interface.
+.It Fl -sync-session Ar id
+The id of this node.
+.It Fl -sync-peer Ar host : Ns Ar port
+A peer, given as IPv4 address,
+.Bq IPv6
+address or host name.
+Can be repeated, up to 8 times.
+.It Fl -sync-peer-session Ar id
+The id of the peer, paired with
+.Fl -sync-peer
+in order.
+All ids must differ.
+.It Fl -sync-key Ar file
+A key of at least 32 random bytes shared by all nodes, in a regular file
+with mode 0600.
+Required for sync.
+.It Fl -index-mem Ar bytes
+Limit the memory of the index.
+Writes that need more fail.
+The default is a quarter of the physical memory.
+.El
+.Pp
+One option asks a running daemon and exits:
+.Bl -tag -width Ds
+.It Fl -status
+Print the state of this node and of each peer.
+The first line is
+.Dq ok
+if this node accepts writes and every peer is connected and holds the same
+writes, and
+.Dq not ok
+otherwise; the exit status is 0 or 1 to match.
+.El
+.Pp
+The other options work on the log of a stopped daemon and exit:
+.Bl -tag -width Ds
+.It Fl -members
+List the nodes that ever wrote, with their number of writes and status, and
+a digest of what this log holds.
+.It Fl -conflicts
+List the versions kept under a conflict name.
+.It Fl -compact
+Drop the contents of overwritten writes.
+.It Fl -reclaim Ar cut
+Also drop file contents that no current version uses.
+Stop all nodes first;
+.Ar cut
+is the digest of
+.Fl -members
+and must be the same on all of them.
+.It Fl -retire Ar origin
+Declare a lost node gone, so that it no longer holds back the removal of
+old deletions.
+.El
+.Sh CONFIGURATION FILE
+Each line is a long option without its dashes, followed by its value.
+Empty lines and lines that start with
+.Sq #
+are ignored.
+Values are taken as they are, without quotes or
+.Sq ~ ;
+relative paths start at the working directory.
+.Sh SIGNALS
+.Dv SIGINT
+and
+.Dv SIGTERM
+commit open files, flush the log, remove the socket and exit.
+.Sh FILES
+.Bl -tag -width Ds
+.It Pa /usr/local/share/examples/semfs
+An example configuration file, and service files for systemd, launchd and the
+.Xr rc.d 8
+of
+.Fx ,
+.Nx
+and
+.Ox .
+.El
+.Sh EXIT STATUS
+.Ex -std
+.Sh EXAMPLES
+Create a key, then run two nodes that know each other:
+.Bd -literal -offset indent
+$ (umask 077; head -c 32 /dev/urandom > sync.key)
+a$ semfsd --wal a.wal --socket ~/a.sock --sync-key sync.key \e
+     --sync-port 31001 --sync-session 101 \e
+     --sync-peer 192.0.2.5:31002 --sync-peer-session 102
+b$ semfsd --wal b.wal --socket ~/b.sock --sync-key sync.key \e
+     --sync-port 31002 --sync-session 102 \e
+     --sync-peer 192.0.2.10:31001 --sync-peer-session 101
+.Ed
+.Pp
+The same first node from a configuration file, and its state:
+.Bd -literal -offset indent
+a$ cat a.conf
+wal                a.wal
+socket             /home/alice/a.sock
+sync-key           sync.key
+sync-port          31001
+sync-session       101
+sync-peer          192.0.2.5:31002
+sync-peer-session  102
+a$ semfsd -f a.conf &
+a$ semfsd -f a.conf --status
+ok
+this node: ready
+peer 102: in sync
+.Ed
+.Pp
+Serve NFS on the port where the clients of
+.Ox
+and
+.Nx
+look for it:
+.Bd -literal -offset indent
+# semfsd --user alice --wal /home/alice/a.wal \e
+     --socket /home/alice/a.sock --nfs-port 111
+# mount_nfs -T -3 127.0.0.1:/ /mnt
+.Ed
+.Sh SEE ALSO
+.Xr semfs_fuse 1
+.Sh CAVEATS
+All nodes must run the same version of the sync protocol.
+.Pp
+The cryptography is part of this program and has not been audited.
+.Pp
+Whoever holds the key can change every file and can decrypt traffic
+recorded earlier.

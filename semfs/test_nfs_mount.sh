@@ -9,7 +9,7 @@ set -eu
 cd "$(dirname "$0")"
 . ./mount_lib.sh
 
-make semfsd chrono >/dev/null
+make semfsd >/dev/null
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/semfs-nfs.XXXXXX")
 a=$tmp/a
 b=$tmp/b
@@ -27,7 +27,7 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 1' INT TERM
 
-# Unused local ports (TCP for NFS, UDP for sync): any high number is fine,
+# Unused local ports (NFS and sync): any high number is fine,
 # derived from the PID so parallel runs do not collide.
 base=$((20000 + $$ % 20000))
 nfs_a=$base
@@ -43,8 +43,6 @@ esac
 dd if=/dev/urandom of="$tmp/key" bs=32 count=1 2>/dev/null # OpenBSD head has no -c
 chmod 600 "$tmp/key"
 
-# Node A has history; node B starts empty and catches up from A.
-../chrono/chrono run --wal "$tmp/wal.a" -- /bin/sh -c 'exit 0' >/dev/null
 ./semfsd --wal "$tmp/wal.a" --socket "$tmp/a.sock" --nfs-port "$nfs_a" \
     --sync-port "$sync_a" --sync-session 1 --sync-key "$tmp/key" \
     --sync-peer "127.0.0.1:$sync_b" --sync-peer-session 2 &
@@ -85,10 +83,14 @@ mount_node "$nfs_a" "$a"
 mount_node "$nfs_b" "$b"
 
 # The same checks as test_fuse_mount.sh, on node A.
-test "$(ls "$a/chrono" | wc -l | tr -d ' ')" -eq 1
-file=$(find "$a/chrono" -type f | head -n 1)
-grep -q "kind=START" "$file"
-test "$(wc -l < "$file" | tr -d ' ')" -eq 3
+# A new node takes writes once it has read its peer's log.
+tries=0
+until mkdir "$a/dir" 2>/dev/null; do
+    tries=$((tries + 1))
+    test "$tries" -lt 100 || { echo "no writes accepted" >&2; exit 1; }
+    sleep 0.1
+done
+file=$a/dir/file
 printf 'hello' > "$file"
 printf ' world' >> "$file"
 test "$(cat "$file")" = "hello world"

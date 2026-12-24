@@ -1,0 +1,18 @@
+#!/bin/sh
+# NetBSD: install as /etc/rc.d/semfsd, mode 0555, write /etc/semfsd.conf,
+# add semfsd=YES to /etc/rc.conf, then: service semfsd start
+
+# PROVIDE: semfsd
+# REQUIRE: LOGIN
+# KEYWORD: shutdown
+
+$_rc_subr_loaded . /etc/rc.subr
+
+name=semfsd
+rcvar=$name
+command=/usr/local/sbin/semfsd
+command_args="-f /etc/semfsd.conf 2>&1 | logger -t semfsd &"
+required_files=/etc/semfsd.conf
+
+load_rc_config $name
+run_rc_command "$1"

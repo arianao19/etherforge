@@ -615,7 +615,7 @@ bool sf_wal_parse_record(const uint8_t *record, size_t len, unsigned *op_out,
 }
 
 // Records are seq-ordered, so a lookup at or after the cursor resumes there:
-// sequential reads (sync send, resend, duplicate checks) cost O(1) each.
+// sequential reads (sync send, duplicate checks) cost O(1) each.
 static bool find_record(SfWal *wal, uint64_t seq, uint64_t *offset_out,
                         uint64_t *total_out)
 {

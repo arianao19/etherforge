@@ -1,0 +1,23 @@
+#!/bin/sh
+# FreeBSD: install as /usr/local/etc/rc.d/semfsd, mode 0555, write
+# /usr/local/etc/semfsd.conf, then: sysrc semfsd_enable=YES; service semfsd start
+
+# PROVIDE: semfsd
+# REQUIRE: LOGIN
+# KEYWORD: shutdown
+
+. /etc/rc.subr
+
+name=semfsd
+rcvar=semfsd_enable
+load_rc_config $name
+: ${semfsd_enable:=NO}
+: ${semfsd_config:=/usr/local/etc/semfsd.conf}
+
+pidfile=/var/run/semfsd.pid
+procname=/usr/local/sbin/semfsd
+command=/usr/sbin/daemon
+command_args="-S -T semfsd -p $pidfile $procname -f $semfsd_config"
+required_files=$semfsd_config
+
+run_rc_command "$1"

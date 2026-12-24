@@ -362,6 +362,11 @@ static void clunk(uint32_t fid, uint16_t tag)
     exchange(frame_end(pos), SF_P9_RCLUNK, tag);
 }
 
+static void give_status(void *ctx, char *text, size_t cap)
+{
+    snprintf(text, cap, "%s", (const char *)ctx);
+}
+
 // Malformed requests, names and sizes at their limits, on an attached fid 1.
 static void test_request_edges(void)
 {
@@ -381,6 +386,54 @@ static void test_request_edges(void)
     wstr(&pos, "semfs");
     wstr(&pos, "/");
     exchange(frame_end(pos), SF_P9_RATTACH, 71);
+    // aname "status" names one read-only file, where the daemon offers it.
+    for (unsigned i = 0; i < 2; i++) {
+        pos = frame_begin(SF_P9_TATTACH, 71);
+        w32(&pos, 50);
+        w32(&pos, SF_P9_NOFID);
+        wstr(&pos, "semfs");
+        wstr(&pos, "status");
+        exchange(frame_end(pos), i ? SF_P9_RATTACH : SF_P9_RERROR, 71);
+        session.status = give_status;
+        session.status_ctx = "ok\n";
+    }
+    read_error(50, 0, 1, 71); // not open yet
+    for (unsigned mode = 1; mode < 256; mode++) {
+        pos = frame_begin(SF_P9_TOPEN, 71);
+        w32(&pos, 50);
+        request[pos++] = (uint8_t)mode;
+        exchange(frame_end(pos), SF_P9_RERROR, 71);
+    }
+    pos = frame_begin(SF_P9_TOPEN, 71);
+    w32(&pos, 50);
+    request[pos++] = 0;
+    exchange(frame_end(pos), SF_P9_ROPEN, 71);
+    static const struct {
+        uint64_t offset;
+        uint32_t count, want;
+    } reads[] = {{0, 100, 3}, {1, 1, 1}, {3, 9, 0}, {UINT64_MAX, 9, 0},
+                 {0, UINT32_MAX, 3}};
+    for (unsigned i = 0; i < sizeof reads / sizeof reads[0]; i++) {
+        pos = frame_begin(SF_P9_TREAD, 71);
+        w32(&pos, 50);
+        w64(&pos, reads[i].offset);
+        w32(&pos, reads[i].count);
+        out_len = exchange(frame_end(pos), SF_P9_RREAD, 71);
+        assert(out_len == 11 + reads[i].want);
+        assert(!memcmp(response + 11, &"ok\n"[i == 1], reads[i].want));
+    }
+    // Nothing else works on it, and it touches no file.
+    static const uint8_t others[] = {SF_P9_TWRITE, SF_P9_TSTAT, SF_P9_TCREATE,
+                                     SF_P9_TWSTAT, SF_P9_TWALK};
+    for (unsigned i = 0; i < sizeof others; i++) {
+        pos = frame_begin(others[i], 71);
+        w32(&pos, 50);
+        memset(request + pos, 0, 64);
+        exchange(frame_end(pos + 64), SF_P9_RERROR, 71);
+    }
+    pos = frame_begin(SF_P9_TREMOVE, 71);
+    w32(&pos, 50);
+    exchange(frame_end(pos), SF_P9_RERROR, 71); // clunks the fid all the same
     // Topen without its mode byte is malformed.
     const char *readme_path[] = {"docs", "readme"};
     walk(1, 41, readme_path, 2, 2, 72);

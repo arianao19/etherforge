@@ -20,7 +20,7 @@ static SfWal wal;
 
 static double seconds(void)
 {
-    return (double)wb_monotonic_ns() / 1e9;
+    return (double)sf_monotonic_ns() / 1e9;
 }
 
 static uint64_t wal_bytes(void)
@@ -74,9 +74,7 @@ int main(int argc, char **argv)
         !sf_index_session_commit(&index_state, &wal, "/big"))
         return 2;
     report("1-byte overwrite", seconds() - t, wal_bytes() - before, 1);
-    printf("  flushes %llu, sync fragments ~%llu\n",
-           (unsigned long long)(wal.sync_count - syncs),
-           (unsigned long long)((wal_bytes() - before) / 1000 + 1));
+    printf("  flushes %llu\n", (unsigned long long)(wal.sync_count - syncs));
     // Random read latency (first 4 KiB of a chunk).
     uint32_t rng = 12345;
     uint8_t out[4096];
