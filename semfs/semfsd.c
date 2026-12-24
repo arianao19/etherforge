@@ -438,10 +438,8 @@ static bool nfs_bind(Daemon *daemon, int port)
 static bool nfs_open(Daemon *daemon, int port, const char *wal_path)
 {
     // Write verifier: new at every start, so clients resend unstable data.
-    struct timespec now;
-    clock_gettime(CLOCK_REALTIME, &now);
-    uint64_t verf = ((uint64_t)now.tv_sec * 1000000000u + (uint64_t)now.tv_nsec) ^
-                    ((uint64_t)getpid() << 40);
+    uint64_t verf = (uint64_t)time(NULL) << 32 ^ sf_monotonic_ns() ^
+                    (uint64_t)getpid() << 40;
     return listen(daemon->nfs_fd, 4) == 0 &&
            sf_nfs_init(&daemon->nfs, &daemon->wal, &daemon->index, wal_path,
                        verf, (uint32_t)getuid(), (uint32_t)getgid(),
@@ -1116,7 +1114,7 @@ int main(int argc, char **argv)
     // Started without stdin, stdout or stderr, the WAL could get their
     // number and take our messages as data. Read-only: writes still fail.
     int fd;
-    while ((fd = open("/dev/null", O_RDONLY | O_CLOEXEC)) >= 0 && fd <= 2)
+    while ((fd = open("/dev/null", O_RDONLY)) >= 0 && fd <= 2)
         ;
     if (fd > 2)
         close(fd);

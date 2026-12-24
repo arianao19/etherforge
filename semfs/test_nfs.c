@@ -1351,7 +1351,8 @@ static void test_readdir(const Fh *root)
     size_t name_len = strlen(first.names[cut]); // gcc: no %s into name[]
     assert(name_len < sizeof name);
     memcpy(name, first.names[cut], name_len + 1);
-    assert(strcmp(name, ".") && strcmp(name, ".."));
+    assert(strcmp(name, "."));
+    assert(strcmp(name, ".."));
     assert(make(&dir, "zz-new", 1, 0, -1, NULL) == OK);
     assert(unlink_name(&dir, name, !strcmp(name, "subdir")) == OK);
     assert(readdir_page(&dir, first.cookies[cut], 4000, &rest) == OK);

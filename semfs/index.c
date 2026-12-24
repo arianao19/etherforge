@@ -8,6 +8,9 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <time.h>
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#endif
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -863,7 +866,11 @@ uint64_t sf_index_default_mem(void)
 #ifdef _WIN32
     if (!os_phys_mem(&ram))
         ram = 0;
-#else
+#elif !defined(_SC_PHYS_PAGES) && defined(__APPLE__) // Mac OS X 10.6
+    size_t len = sizeof ram;
+    if (sysctlbyname("hw.memsize", &ram, &len, NULL, 0) < 0)
+        ram = 0;
+#elif defined(_SC_PHYS_PAGES)
     long pages = sysconf(_SC_PHYS_PAGES), page = sysconf(_SC_PAGESIZE);
     if (pages > 0 && page > 0)
         ram = (uint64_t)pages * (uint64_t)page;

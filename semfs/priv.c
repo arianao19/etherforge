@@ -1,7 +1,8 @@
 // The one file that needs more than POSIX: no _POSIX_C_SOURCE, or the BSDs
 // and macOS hide initgroups, pledge and unveil.
-#ifdef __linux__
+#if defined(__linux__) || defined(__CYGWIN__)
 #define _DEFAULT_SOURCE
+#define _BSD_SOURCE // the same before glibc 2.19
 #endif
 #include "priv.h"
 

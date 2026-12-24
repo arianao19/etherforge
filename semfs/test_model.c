@@ -490,20 +490,20 @@ static unsigned model_files(const Node *n, MFile *files)
     int heads[MAX_HEADS];
     for (unsigned p = 0; p < np; p++) {
         unsigned nh = path_heads(n, paths[p], heads);
-        unsigned main = nh;
+        unsigned main_idx = nh;
         for (unsigned i = 0; i < nh; i++)
             if (records[heads[i]].live) {
-                main = i;
+                main_idx = i;
                 break;
             }
-        if (main < nh) {
+        if (main_idx < nh) {
             assert(nreal < MAX_FILES);
             snprintf(real[nreal], MAX_NAME, "%.*s", MAX_NAME - 1, paths[p]);
             assert(nreal < MAX_FILES);
             MFile *f = &files[nreal++];
             snprintf(f->path, sizeof f->path, "%.*s",
                      (int)sizeof f->path - 1, paths[p]);
-            const Record *r = &records[heads[main]];
+            const Record *r = &records[heads[main_idx]];
             f->len = r->len;
             memcpy(f->data, r->data, r->len);
         }

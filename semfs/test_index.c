@@ -641,8 +641,9 @@ static void test_conflict_deep_suffix(void)
     ConflictList list;
     memset(&list, 0, sizeof list);
     assert(sf_index_conflicts(&index_state, collect_conflict, &list));
-    assert(list.count == 1 && !strcmp(list.orig[0], deep) &&
-           !strcmp(list.full[0], expected));
+    // Apart: old glibc's strcmp macro makes one assert text over 4095 chars.
+    assert(list.count == 1 && !strcmp(list.orig[0], deep));
+    assert(!strcmp(list.full[0], expected));
     expect_value(deep, "two");
     assert(sf_wal_close(&wal) && unlink(tmp) == 0);
     sf_index_init(&index_state);

@@ -16,6 +16,8 @@
 #include <unistd.h>
 #endif
 
+#include "monotime.h"
+
 enum {
     ROOT_FID = 0, WORK_FID = 1, HELD_FIRST = 2, HELD_LIMIT = 32,
     MAX_WELEM = 16
@@ -145,9 +147,7 @@ static size_t begin(SfP9Client *c, uint8_t type)
 
 static int64_t now_ms(void)
 {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+    return (int64_t)(sf_monotonic_ns() / 1000000u);
 }
 
 static bool wait_fd(int fd, short events, int64_t deadline)

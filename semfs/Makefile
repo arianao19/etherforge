@@ -83,7 +83,7 @@ bench_large: bench_large.c index.c wal.c index.h wal.h monotime.h os_win.c os.h
 test_powerloss: test_powerloss.c index.c wal.c index.h wal.h os_win.c os.h
 	$(CC) $(CFLAGS) -o $@ test_powerloss.c index.c wal.c os_win.c $(LDLIBS)
 
-test_p9_client: test_p9_client.c p9_client.c p9.c index.c wal.c p9_client.h p9.h index.h wal.h semfsd os_win.c os.h
+test_p9_client: test_p9_client.c p9_client.c p9.c index.c wal.c monotime.h p9_client.h p9.h index.h wal.h semfsd os_win.c os.h
 	$(CC) $(CFLAGS) -o $@ test_p9_client.c p9_client.c p9.c index.c wal.c os_win.c $(LDLIBS)
 
 # Mount timings and 9P checks for the mount tests; not part of `make test`.
@@ -95,7 +95,7 @@ WINFSP ?= C:/Program Files (x86)/WinFsp
 semfs_fuse: semfs_fuse.c
 # Calls the operations without a mount.
 test_fuse_ops: test_fuse_ops.c semfs_fuse.c
-semfs_fuse test_fuse_ops: p9_client.c p9_client.h p9.h os_win.c os.h
+semfs_fuse test_fuse_ops: p9_client.c p9_client.h p9.h monotime.h os_win.c os.h
 	@if test "$(OS)" = Windows_NT; then \
 		test -f "$(WINFSP)/inc/fuse3/fuse.h" || { echo "WinFsp not found in $(WINFSP) (skip semfs_fuse)"; exit 1; }; \
 		$(CC) $(CFLAGS) -isystem "$(WINFSP)/inc/fuse3" -o $@ $@.c p9_client.c os_win.c $(LDLIBS); \

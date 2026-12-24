@@ -908,24 +908,6 @@ pid_t os_getpid(void)
     return (pid_t)GetCurrentProcessId();
 }
 
-int os_clock_gettime(int clock, struct timespec *ts)
-{
-    uint64_t ns;
-    if (clock == CLOCK_MONOTONIC) {
-        ns = sf_monotonic_ns();
-    } else if (clock == CLOCK_REALTIME) {
-        FILETIME now; // 100 ns units since 1601
-        GetSystemTimePreciseAsFileTime(&now);
-        uint64_t ticks = (uint64_t)now.dwHighDateTime << 32 | now.dwLowDateTime;
-        ns = (ticks - UINT64_C(116444736000000000)) * 100u;
-    } else {
-        return fail_errno(EINVAL);
-    }
-    ts->tv_sec = (time_t)(ns / 1000000000u);
-    ts->tv_nsec = (long)(ns % 1000000000u);
-    return 0;
-}
-
 // Never returns early: Sleep may wake up to a timer tick before the time,
 // so a high-resolution timer waits and the clock confirms.
 int os_nanosleep(const struct timespec *want, struct timespec *left)

@@ -51,6 +51,14 @@ Tested with the current code on 24 December 2026. "Mounts" means that the mount 
 | OpenBSD 8.0 (VM) | arm64 | clang 22.1.6 | ✅ | ✅ | - (no ASan there) | fuse(4) with base libfuse, NFS |
 | NetBSD 11.1 (VM, emulated) | amd64 | gcc 12.5.0 | ✅ | - | - | pkgsrc fuse + perfused, NFS |
 | Windows 11 build 26300 (PC), native | x86_64 | gcc 14.1 (MSYS2 MINGW64, `CPPFLAGS=-D_WIN32_WINNT=0x0A00`), msvcrt | ✅ | ✅ | - | WinFsp 2.1 |
+| Mac OS X 10.6.8 Snow Leopard (UTM VM) | x86_64 | clang with the 10.6 SDK, built on macOS 27 | ✅ | ✅ | - | - |
+| Debian 8 jessie, 2015 (container) | aarch64 | gcc 4.9.2, glibc 2.19 | ✅ | ✅ | - | - |
+| Ubuntu 14.04, 2014 (container) | aarch64 | gcc 4.8.4, glibc 2.19 | ✅ | ✅ | - | - |
+| CentOS 7, 2014 (container) | aarch64 | gcc 4.8.5, glibc 2.17 | ✅ | ✅ | - | - |
+| Debian 7 wheezy, 2013 (QEMU, `LDLIBS=-lrt`) | i386 | gcc 4.7.2, glibc 2.13 | ✅ | ✅ | - | - |
+| Debian 6 squeeze, 2011 (QEMU, `LDLIBS=-lrt`) | i386 | gcc 4.4.5, glibc 2.11 | - (no C11) | ✅ | - | - |
+| Alpine 3.25 (QEMU) | x86_64 | gcc 15.2, musl | ✅ | ✅ | - | - |
+| Alpine 3.25 (QEMU) | s390x big-endian | gcc 15.2, musl | ✅ | ✅ | - | - |
 
 Tested with earlier versions, before sync moved to TCP, and not repeated yet:
 
@@ -60,18 +68,10 @@ Tested with earlier versions, before sync moved to TCP, and not repeated yet:
 | Windows 11 build 26300 (PC), native | x86_64 | gcc 16.2 (MSYS2 UCRT64) | ✅ | - | - | ✅ WinFsp 2.1, Client for NFS |
 | OpenBSD 8.0 (GitHub Actions VM) | amd64 | clang 22.1.6 | ✅ | ✅ | - | ✅ fuse(4), base libfuse |
 | FreeBSD 13.0 (UTM VM) | arm64 | clang 11.0.1 | ✅ | ✅ | - | - |
-| Mac OS X 10.6.8 Snow Leopard (UTM VM) | x86_64 | clang with the 10.6 SDK, built on macOS 27 | ✅ | ✅ | - | - |
 | Windows XP + Cygwin 2.5.2 (UTM VM) | i386 | gcc 5.4.0, newlib | ✅ | ✅ | - | - |
 | FreeBSD 10.4 userland, 2017 (chroot) | amd64 | clang 3.4.1 | ✅ | ✅ | - | - |
 | FreeBSD 9.3 userland, 2014 (chroot) | amd64 | gcc 4.2.1, clang 3.4.1 | ✅ clang | ✅ gcc, clang | - | - |
 | Debian 12 (container) | aarch64 | gcc 12.2, glibc 2.36 | ✅ | ✅ | - | - |
-| Alpine 3.25 (QEMU) | x86_64 | gcc 15.2, musl | ✅ | ✅ | - | - |
-| Alpine 3.25 (QEMU) | s390x big-endian | gcc 15.2, musl | ✅ | ✅ | - | - |
-| Debian 8 jessie, 2015 (container) | aarch64 | gcc 4.9.2, glibc 2.19 | ✅ | ✅ | - | - |
-| Ubuntu 14.04, 2014 (container) | aarch64 | gcc 4.8.4, glibc 2.19 | ✅ | ✅ | - | - |
-| CentOS 7, 2014 (container) | aarch64 | gcc 4.8.5, glibc 2.17 | ✅ | ✅ | - | - |
-| Debian 7 wheezy, 2013 (QEMU, `LDLIBS=-lrt`) | i386 | gcc 4.7.2, glibc 2.13 | ✅ | ✅ | - | - |
-| Debian 6 squeeze, 2011 (QEMU, `LDLIBS=-lrt`) | i386 | gcc 4.4.5, glibc 2.11 | - (no C11) | ✅ | - | - |
 
 All rows use `-Werror`. The Snow Leopard binaries were cross-built on macOS 27 (deployment target 10.6, so they take the `mach_absolute_time` path) and run on a real 10.6.8 install. XP needs the Cygwin packages `gcc-core`, `make` and `diffutils`. Property and stress tests are under [Build and test](#build-and-test).
 

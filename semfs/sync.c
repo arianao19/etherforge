@@ -46,7 +46,7 @@ static bool random_bytes(uint8_t *out, size_t len)
 #ifdef _WIN32
     return os_random(out, len);
 #else
-    int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    int fd = open("/dev/urandom", O_RDONLY);
     if (fd < 0)
         return false;
     bool ok = read(fd, out, len) == (ssize_t)len;
@@ -786,7 +786,7 @@ static bool pending_step(SfSync *sync, SfPending *p, uint64_t now)
 // Raw key bytes; owner-only like ssh keys, so a readable key fails closed.
 static bool load_key(SfSync *sync, const char *path)
 {
-    int fd = path ? open(path, O_RDONLY | O_CLOEXEC) : -1;
+    int fd = path ? open(path, O_RDONLY) : -1;
     if (fd < 0) {
         fprintf(stderr, "semfsd: cannot open the sync key: %s\n",
                 path ? strerror(errno) : "none given");
@@ -978,7 +978,8 @@ static void count_missing(const SfIndex *index, const SfVector *v,
                           uint64_t *they_lack, uint64_t *we_lack)
 {
     *they_lack = *we_lack = 0;
-    SfVector ours = {0};
+    SfVector ours;
+    ours.count = 0;
     for (uint32_t i = 0; i < index->origin_count; i++) {
         uint64_t have = vector_get(v, index->origins[i]);
         vector_raise(&ours, index->origins[i], index->vv[i]);

@@ -20,6 +20,8 @@
 #include <unistd.h>
 #endif
 
+#include "monotime.h"
+
 // A forked child serves sf_p9_handle over a socketpair and can break one
 // reply (or request) on purpose; semfsd itself is spawned for the real socket.
 // Windows has neither fork nor socketpair: this program runs again as the
@@ -506,8 +508,8 @@ static void test_operations(uint32_t msize)
         assert(sf_p9c_create(&client, name, i % 3 == 0) == 0);
     }
     assert(sf_p9c_readdir(&client, "/d", collect, &l) == 0);
-    assert(l.count == 21 && !strcmp(l.names[20], "n19") &&
-           !strcmp(l.names[0], "f") && !l.dirs[0]);
+    assert(l.count == 21 && !strcmp(l.names[20], "n19"));
+    assert(!strcmp(l.names[0], "f") && !l.dirs[0]);
     for (int i = 0; i < 20; i++) {
         snprintf(name, sizeof name, "n%02d", i);
         assert(!strcmp(l.names[i + 1], name) && l.dirs[i + 1] == (i % 3 == 0));
@@ -718,12 +720,9 @@ static void test_malformed(void)
     pid_t pid = start(at(SF_P9_TWRITE, 0, M_HANG), 5000, NULL);
     assert(sf_p9c_create(&client, "/f", false) == 0);
     client.timeout_ms = 300;
-    struct timespec t0, t1;
-    clock_gettime(CLOCK_MONOTONIC, &t0);
+    uint64_t start_ns = sf_monotonic_ns();
     assert(sf_p9c_write(&client, "/f", 0, "x", 1) == -EIO);
-    clock_gettime(CLOCK_MONOTONIC, &t1);
-    double waited = (double)(t1.tv_sec - t0.tv_sec) +
-                    (double)(t1.tv_nsec - t0.tv_nsec) / 1e9;
+    double waited = (double)(sf_monotonic_ns() - start_ns) / 1e9;
     assert(waited >= 0.25 && waited < 5);
     assert(client.fd < 0);
     stop(pid);
@@ -735,16 +734,15 @@ static void test_malformed(void)
     assert(sf_p9c_create(&client, "/f", false) == 0);
     client.timeout_ms = 300;
     for (;;) {
-        clock_gettime(CLOCK_MONOTONIC, &t0);
-        if (t0.tv_nsec < 100000000L)
+        start_ns = sf_monotonic_ns();
+        long into = (long)(start_ns % 1000000000u);
+        if (into < 100000000L)
             break;
-        struct timespec pause = {0, 1000000000L - t0.tv_nsec};
+        struct timespec pause = {0, 1000000000L - into};
         nanosleep(&pause, NULL);
     }
     assert(sf_p9c_write(&client, "/f", 0, "x", 1) == -EIO);
-    clock_gettime(CLOCK_MONOTONIC, &t1);
-    waited = (double)(t1.tv_sec - t0.tv_sec) +
-             (double)(t1.tv_nsec - t0.tv_nsec) / 1e9;
+    waited = (double)(sf_monotonic_ns() - start_ns) / 1e9;
     assert(waited >= 0.25 && waited < 0.85);
     assert(client.fd < 0);
     stop(pid);
@@ -756,12 +754,9 @@ static void test_peer_close(void)
 {
     pid_t pid = start(at(SF_P9_TREAD, 0, M_DIE), 5000, NULL);
     assert(sf_p9c_create(&client, "/f", false) == 0);
-    struct timespec t0, t1;
-    clock_gettime(CLOCK_MONOTONIC, &t0);
+    uint64_t start_ns = sf_monotonic_ns();
     assert(op_read() == -EIO && client.fd < 0);
-    clock_gettime(CLOCK_MONOTONIC, &t1);
-    double waited = (double)(t1.tv_sec - t0.tv_sec) +
-                    (double)(t1.tv_nsec - t0.tv_nsec) / 1e9;
+    double waited = (double)(sf_monotonic_ns() - start_ns) / 1e9;
     assert(waited < 2.5); // the timeout is 5 s
     stop(pid);
 #ifndef _WIN32 // POSIX fd numbering: the lowest free one

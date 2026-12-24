@@ -84,9 +84,6 @@ int os_lstat(const char *path, struct os_stat *st);
 #ifndef O_NONBLOCK
 #define O_NONBLOCK 0x100000 // sockets only, through fcntl
 #endif
-#ifndef O_CLOEXEC
-#define O_CLOEXEC 0 // os_open never lets a child inherit
-#endif
 #ifndef F_OK
 #define F_OK 0
 #endif
@@ -114,13 +111,6 @@ struct iovec {
 };
 
 typedef ULONG nfds_t;
-
-#ifndef CLOCK_REALTIME
-#define CLOCK_REALTIME 0
-#endif
-#ifndef CLOCK_MONOTONIC
-#define CLOCK_MONOTONIC 1
-#endif
 
 enum { RLIMIT_FSIZE = 1 };
 typedef uint64_t rlim_t;
@@ -175,8 +165,6 @@ struct rlimit {
 #define setrlimit(...) os_setrlimit(__VA_ARGS__)
 #define kill(...) os_kill(__VA_ARGS__)
 #define waitpid(...) os_waitpid(__VA_ARGS__)
-#undef clock_gettime
-#define clock_gettime(...) os_clock_gettime(__VA_ARGS__)
 // No uid on Windows: the NFS server reports this owner for every file.
 #define getuid() OS_NOBODY
 #define getgid() OS_NOBODY
@@ -210,8 +198,6 @@ int os_getrlimit(int which, struct rlimit *limit);
 int os_setrlimit(int which, const struct rlimit *limit);
 int os_kill(pid_t pid, int sig);
 pid_t os_waitpid(pid_t pid, int *status, int options);
-// CLOCK_MONOTONIC (QueryPerformanceCounter) and CLOCK_REALTIME only.
-int os_clock_gettime(int clock, struct timespec *ts);
 
 // Winsock reports errors through WSAGetLastError; these set errno instead.
 #ifndef OS_IMPL
