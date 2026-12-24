@@ -485,6 +485,43 @@ static void test_limits(const char *sock_path)
     close(client_fd);
 }
 
+#ifndef _WIN32
+// A connect during listen must fail or queue, never harm the listener.
+// NetBSD 11.1 panicked here within a second.
+static void listen_while_connecting(const char *path)
+{
+    struct sockaddr_un address;
+    memset(&address, 0, sizeof address);
+    address.sun_family = AF_UNIX;
+    memcpy(address.sun_path, path, strlen(path));
+    pid_t pids[3];
+    for (size_t i = 0; i < 3; i++) {
+        pids[i] = fork();
+        assert(pids[i] >= 0);
+        if (!pids[i]) {
+            alarm(60);
+            for (;;) {
+                int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+                (void)connect(fd, (const struct sockaddr *)&address,
+                              sizeof address);
+                close(fd);
+            }
+        }
+    }
+    for (unsigned round = 0; round < 300; round++) {
+        int fd = sf_p9_listen(path);
+        assert(fd >= 0);
+        nanosleep(&(struct timespec){0, (long)(round % 20) * 100000}, NULL);
+        assert(close(fd) == 0);
+    }
+    for (size_t i = 0; i < 3; i++) {
+        assert(kill(pids[i], SIGKILL) == 0);
+        assert(waitpid(pids[i], NULL, 0) == pids[i]);
+    }
+    assert(unlink(path) == 0);
+}
+#endif
+
 int main(void)
 {
     char wal_path[] = "/tmp/semfs-p9sock-XXXXXX";
@@ -518,6 +555,9 @@ int main(void)
     assert(fd >= 0 && close(fd) == 0);
     assert(sf_p9_listen(sock_path) < 0);
     assert(unlink(sock_path) == 0);
+#ifndef _WIN32
+    listen_while_connecting(sock_path);
+#endif
 
 #ifdef _WIN32
     char *args[] = {"semfsd", "--wal", wal_path, "--socket", sock_path, NULL};

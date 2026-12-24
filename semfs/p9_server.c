@@ -2,6 +2,7 @@
 #include "p9_server.h"
 
 #include <errno.h>
+#include <stdio.h>
 #include <string.h>
 #ifdef _WIN32
 #include "os.h"
@@ -12,23 +13,35 @@
 #include <unistd.h>
 #endif
 
+// NetBSD 11.1 panics when a connect meets a listen in progress: bind under
+// another name and rename once listening.
+#ifdef __NetBSD__
+#define BIND_SUFFIX ".new"
+#else
+#define BIND_SUFFIX ""
+#endif
+
+static bool remove_socket(const char *path)
+{
+    struct stat st;
+    if (lstat(path, &st) == 0)
+        return S_ISSOCK(st.st_mode) && unlink(path) == 0;
+    return errno == ENOENT;
+}
+
 int sf_p9_listen(const char *path)
 {
     struct sockaddr_un address;
     size_t path_len = path ? strlen(path) : 0;
     // sun_path is 104 bytes on BSD/macOS and 108 on Linux.
-    if (!path_len || path_len >= sizeof address.sun_path)
+    if (!path_len || path_len + sizeof BIND_SUFFIX > sizeof address.sun_path)
         return -1;
     memset(&address, 0, sizeof address);
     address.sun_family = AF_UNIX;
-    memcpy(address.sun_path, path, path_len + 1);
-    struct stat st;
-    if (lstat(path, &st) == 0) {
-        if (!S_ISSOCK(st.st_mode) || unlink(path) < 0)
-            return -1;
-    } else if (errno != ENOENT) {
+    memcpy(address.sun_path, path, path_len);
+    memcpy(address.sun_path + path_len, BIND_SUFFIX, sizeof BIND_SUFFIX);
+    if (!remove_socket(path) || !remove_socket(address.sun_path))
         return -1;
-    }
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0)
         return -1;
@@ -53,9 +66,10 @@ int sf_p9_listen(const char *path)
         close(fd);
         return -1;
     }
-    if (chmod(path, 0600) < 0) {
+    if (chmod(address.sun_path, 0600) < 0 ||
+        (sizeof BIND_SUFFIX > 1 && rename(address.sun_path, path) < 0)) {
         close(fd);
-        unlink(path);
+        unlink(address.sun_path);
         return -1;
     }
 #endif
