@@ -15,7 +15,7 @@ Security problems (for example in `semfs/auth.c` or the sync path): report them 
 - Fail closed: return `bool` or an enum, reject bad input before changing any state, and never write a WAL record that replay would reject.
 - Integers on the wire and on disk are big-endian (9P is little-endian, as its spec requires), written byte by byte. Never `memcpy` a struct to the wire.
 - Zero a struct with `memset`, not `= {0}`: gcc before 4.7 warns about it under `-Wextra`, and old compilers are supported.
-- Match the surrounding style: 4-space indent, `snake_case`, module prefix (`sf_`, `wb_`, `chrono_`), lines up to about 80 columns.
+- Match the surrounding style: 4-space indent, `snake_case`, module prefix (`sf_`), lines up to about 80 columns.
 - Comments say why, not what. A known limit is written as `shortcut: <limit>, <when to replace>`.
 - Keep each change small and about one thing.
 
@@ -36,7 +36,7 @@ If you touched merge, sync or GC code, also run `make -C semfs stress`. If you t
 
 ## Documentation
 
-Formats and protocols are specified in the module docs (`semfs/DESIGN.md`, `wirebus/DESIGN.md`). A change to a format must update the spec in the same patch and must keep old WAL files readable.
+Formats and protocols are specified in `semfs/DESIGN.md`. A change to a format must update the spec in the same patch and must keep old WAL files readable. A new option also goes into `semfs/semfsd.8` or `semfs/semfs_fuse.1`; check them with `mandoc -Tlint`.
 
 ## License
 
