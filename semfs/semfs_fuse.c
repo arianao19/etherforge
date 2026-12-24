@@ -31,6 +31,7 @@
 
 #ifdef _WIN32
 // WinFsp's types, not the CRT's. The owner is the mounting user (uid=-1).
+#undef stat // msvcrt headers make it a macro
 #define stat fuse_stat
 #define off_t fuse_off_t
 #define mode_t fuse_mode_t

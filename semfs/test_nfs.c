@@ -1427,8 +1427,9 @@ static void test_fs_info(const Fh *root, const char *path)
         assert(r32() == OK && rpost(NULL));
         uint64_t tbytes = r64(), fbytes = r64(), abytes = r64();
         uint64_t tfiles = r64(), ffiles = r64(), afiles = r64();
+        // No tfiles > 0: FAT and NTFS have no inode count and report 0.
         assert(tbytes > 0 && fbytes <= tbytes && abytes == fbytes &&
-               tfiles > 0 && ffiles <= tfiles && afiles == ffiles);
+               ffiles <= tfiles && afiles == ffiles);
 #ifdef _WIN32
         (void)path;
         same = true;

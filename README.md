@@ -51,6 +51,7 @@ Tested with the current code on 24 December 2026. "Mounts" means that the mount 
 | OpenBSD 8.0 (VM) | arm64 | clang 22.1.6 | ✅ | ✅ | - (no ASan there) | fuse(4) with base libfuse, NFS |
 | NetBSD 11.1 (VM, emulated) | amd64 | gcc 12.5.0 | ✅ | - | - | pkgsrc fuse + perfused, NFS |
 | Windows 11 build 26300 (PC), native | x86_64 | gcc 14.1 (MSYS2 MINGW64, `CPPFLAGS=-D_WIN32_WINNT=0x0A00`), msvcrt | ✅ | ✅ | - | WinFsp 2.1 |
+| FreeBSD 13.0 (UTM VM) | arm64 | clang 11.0.1 | ✅ | ✅ | - | - |
 | Mac OS X 10.6.8 Snow Leopard (UTM VM) | x86_64 | clang with the 10.6 SDK, built on macOS 27 | ✅ | ✅ | - | - |
 | Debian 8 jessie, 2015 (container) | aarch64 | gcc 4.9.2, glibc 2.19 | ✅ | ✅ | - | - |
 | Ubuntu 14.04, 2014 (container) | aarch64 | gcc 4.8.4, glibc 2.19 | ✅ | ✅ | - | - |
@@ -67,13 +68,14 @@ Tested with earlier versions, before sync moved to TCP, and not repeated yet:
 | Windows Server 2025 (GitHub Actions `windows-latest`), native | x86_64 | gcc 16.2 (MSYS2 UCRT64), UCRT | ✅ | ✅ | - | - (no mount) |
 | Windows 11 build 26300 (PC), native | x86_64 | gcc 16.2 (MSYS2 UCRT64) | ✅ | - | - | ✅ WinFsp 2.1, Client for NFS |
 | OpenBSD 8.0 (GitHub Actions VM) | amd64 | clang 22.1.6 | ✅ | ✅ | - | ✅ fuse(4), base libfuse |
-| FreeBSD 13.0 (UTM VM) | arm64 | clang 11.0.1 | ✅ | ✅ | - | - |
 | Windows XP + Cygwin 2.5.2 (UTM VM) | i386 | gcc 5.4.0, newlib | ✅ | ✅ | - | - |
 | FreeBSD 10.4 userland, 2017 (chroot) | amd64 | clang 3.4.1 | ✅ | ✅ | - | - |
 | FreeBSD 9.3 userland, 2014 (chroot) | amd64 | gcc 4.2.1, clang 3.4.1 | ✅ clang | ✅ gcc, clang | - | - |
 | Debian 12 (container) | aarch64 | gcc 12.2, glibc 2.36 | ✅ | ✅ | - | - |
 
 All rows use `-Werror`. The Snow Leopard binaries were cross-built on macOS 27 (deployment target 10.6, so they take the `mach_absolute_time` path) and run on a real 10.6.8 install. XP needs the Cygwin packages `gcc-core`, `make` and `diffutils`. Property and stress tests are under [Build and test](#build-and-test).
+
+The WAL is one ordinary file, so any local filesystem will do. The test suite passes on ext2, ext3, ext4, tmpfs, APFS, HFS+, UFS, FFS, ZFS and NTFS. On FAT32 and exFAT only the WAL can live there: they hold neither Unix sockets nor file modes, and `semfsd` refuses a sync key that others can read. FAT32 also limits the WAL to 4 GiB. Ten rounds of write and `kill -9` with the WAL on FAT32, exFAT and NTFS under Linux lost nothing. Network filesystems, btrfs and XFS are untested.
 
 Old and special systems (code paths exist, not verified for lack of a test machine):
 
