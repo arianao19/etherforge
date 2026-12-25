@@ -1,4 +1,6 @@
+#ifndef __FreeBSD__ // before 10 it hides MSG_NOSIGNAL from POSIX programs
 #define _POSIX_C_SOURCE 200809L
+#endif
 #define _DARWIN_C_SOURCE // SO_NOSIGPIPE
 #include "p9_client.h"
 
@@ -170,6 +172,8 @@ static bool send_all(SfP9Client *c, const uint8_t *p, size_t len,
     int flags = 0;
 #ifdef MSG_NOSIGNAL
     flags = MSG_NOSIGNAL;
+#elif !defined(SO_NOSIGPIPE) && !defined(_WIN32)
+#error "no way to keep SIGPIPE from killing the program"
 #endif
     while (len) {
         ssize_t n = send(c->fd, p, len, flags);

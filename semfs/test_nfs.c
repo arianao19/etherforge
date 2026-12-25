@@ -1539,6 +1539,8 @@ static void test_commit(const Fh *root)
     assert(fcntl(fds[0], F_SETFL, O_NONBLOCK) == 0);
     SfWal before = wal;
     wal.fd = fds[1];
+    if (!fsync(fds[1])) // Cygwin 2.5: use a closed fd, which refuses both
+        assert(close(fds[1]) == 0);
     assert(commit(&fh) == IO);
     WriteResult w = write_at(&fh, 0, "x", 1, 0);
     assert(w.status == OK && w.committed == 0);

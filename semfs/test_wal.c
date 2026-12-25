@@ -583,12 +583,12 @@ static void test_failed_sync(void)
     append_text(&wal, SF_WAL_PUT, "pa", "1", 1);
     int real = wal.fd, broken[2];
     assert(pipe(broken) == 0);
-    wal.fd = broken[1]; // fsync of a pipe fails
+    assert(close(broken[0]) == 0 && close(broken[1]) == 0);
+    wal.fd = broken[1]; // closed: fsync of an open pipe works in Cygwin 2.5
     assert(!sf_wal_sync(&wal));
     wal.fd = real;
     assert(!sf_wal_sync(&wal) && wal.synced_end == 0);
     assert(!sf_wal_append(&wal, SF_WAL_PUT, "pb", 2, "2", 1, NULL));
-    assert(close(broken[0]) == 0 && close(broken[1]) == 0);
     assert(sf_wal_close(&wal) && sf_wal_open(&wal, path, false, true));
     append_text(&wal, SF_WAL_PUT, "pb", "2", 2);
     assert(sf_wal_sync(&wal) && sf_wal_close(&wal) && unlink(path) == 0);
@@ -806,14 +806,18 @@ static void test_sync_dir(void)
     if (saved >= 0)
         assert(dup2(saved, 0) == 0 && close(saved) == 0);
     // A new WAL whose directory cannot be opened for the sync is refused,
-    // and its fd is not left open (root ignores the mode: skip).
+    // and its fd is not left open (root, and an administrator in Cygwin,
+    // open it whatever the mode: skip).
     char dir[] = "/tmp/semfs-wald-XXXXXX", file[64];
     int tmp_fd = mkstemp(dir);
     assert(tmp_fd >= 0 && close(tmp_fd) == 0 && unlink(dir) == 0);
     assert(mkdir(dir, 0300) == 0);
     snprintf(file, sizeof file, "%s/w", dir);
     SfWal wal;
-    if (geteuid()) {
+    int probe = open(dir, O_RDONLY);
+    if (probe >= 0) {
+        assert(close(probe) == 0);
+    } else {
         assert(!sf_wal_open(&wal, file, true, true));
         assert(lowest_free_fd() == free_fd);
     }

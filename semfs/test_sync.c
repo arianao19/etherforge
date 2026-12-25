@@ -365,8 +365,8 @@ static void test_stream(void)
 
     // Idle: only the 5 s heartbeat is left, and poll may sleep.
     uint64_t beat = sync_a.links[0].beat_at;
-    for (unsigned i = 0; i < 200; i++)
-        pass();
+    for (unsigned i = 0; i < 200 && now_us() - beat < BEAT_US / 2; i++)
+        pass(); // on a slow machine 200 passes outlast the heartbeat
     assert(sync_a.links[0].beat_at == beat && sf_sync_timeout(&sync_a) == 250);
 
     // The connection breaks: go on where the peer acknowledged.

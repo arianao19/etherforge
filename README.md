@@ -38,7 +38,7 @@ The code is C11 (C99 for older compilers) on POSIX, and builds as native Win32 p
 
 The code uses C11 + POSIX.1-2008, with a C99 + POSIX.1-2001 fallback for old systems. Byte order is serialized explicitly, so nothing depends on endianness, and `-D_FILE_OFFSET_BITS=64` forces 64-bit `off_t`. Only the optional FUSE adapter is outside POSIX. On Windows, `semfs/os.h` maps the POSIX calls to Win32 and Winsock; see [Windows](#windows).
 
-Tested with the current code on 24 December 2026. "Mounts" means that the mount script and 20 kills of `semfsd` under a writer (`test_crash.sh`) passed on that mount:
+Tested with the current code on 24 and 25 December 2026. "Mounts" means that the mount script and 20 kills of `semfsd` under a writer (`test_crash.sh`) passed on that mount:
 
 | OS | Architecture | Compiler / libc | `make test` C11 | C99 | ASan + UBSan | Mounts |
 |---|---|---|---|---|---|---|
@@ -51,7 +51,11 @@ Tested with the current code on 24 December 2026. "Mounts" means that the mount 
 | OpenBSD 8.0 (VM) | arm64 | clang 22.1.6 | ✅ | ✅ | - (no ASan there) | fuse(4) with base libfuse, NFS |
 | NetBSD 11.1 (VM, emulated) | amd64 | gcc 12.5.0 | ✅ | - | - | pkgsrc fuse + perfused, NFS |
 | Windows 11 build 26300 (PC), native | x86_64 | gcc 14.1 (MSYS2 MINGW64, `CPPFLAGS=-D_WIN32_WINNT=0x0A00`), msvcrt | ✅ | ✅ | - | WinFsp 2.1 |
+| Windows 11 build 26300 (PC), native | x86_64 | gcc 16.2 (MSYS2 UCRT64), UCRT | ✅ | ✅ | - | WinFsp 2.1; Client for NFS (mount script only) |
+| Windows XP + Cygwin 2.5.2 (UTM VM) | i386 | gcc 5.4.0, newlib | ✅ | ✅ | - | - |
 | FreeBSD 13.0 (UTM VM) | arm64 | clang 11.0.1 | ✅ | ✅ | - | - |
+| FreeBSD 10.4 userland, 2017 (chroot) | amd64 | clang 3.4.1 | ✅ | ✅ | - | - |
+| FreeBSD 9.3 userland, 2014 (chroot) | amd64 | gcc 4.2.1, clang 3.4.1 | ✅ clang | ✅ gcc, clang | - | - |
 | Mac OS X 10.6.8 Snow Leopard (UTM VM) | x86_64 | clang with the 10.6 SDK, built on macOS 27 | ✅ | ✅ | - | - |
 | Debian 8 jessie, 2015 (container) | aarch64 | gcc 4.9.2, glibc 2.19 | ✅ | ✅ | - | - |
 | Ubuntu 14.04, 2014 (container) | aarch64 | gcc 4.8.4, glibc 2.19 | ✅ | ✅ | - | - |
@@ -66,11 +70,7 @@ Tested with earlier versions, before sync moved to TCP, and not repeated yet:
 | OS | Architecture | Compiler / libc | `make test` C11 | C99 | ASan + UBSan | Mounts |
 |---|---|---|---|---|---|---|
 | Windows Server 2025 (GitHub Actions `windows-latest`), native | x86_64 | gcc 16.2 (MSYS2 UCRT64), UCRT | ✅ | ✅ | - | - (no mount) |
-| Windows 11 build 26300 (PC), native | x86_64 | gcc 16.2 (MSYS2 UCRT64) | ✅ | - | - | ✅ WinFsp 2.1, Client for NFS |
 | OpenBSD 8.0 (GitHub Actions VM) | amd64 | clang 22.1.6 | ✅ | ✅ | - | ✅ fuse(4), base libfuse |
-| Windows XP + Cygwin 2.5.2 (UTM VM) | i386 | gcc 5.4.0, newlib | ✅ | ✅ | - | - |
-| FreeBSD 10.4 userland, 2017 (chroot) | amd64 | clang 3.4.1 | ✅ | ✅ | - | - |
-| FreeBSD 9.3 userland, 2014 (chroot) | amd64 | gcc 4.2.1, clang 3.4.1 | ✅ clang | ✅ gcc, clang | - | - |
 | Debian 12 (container) | aarch64 | gcc 12.2, glibc 2.36 | ✅ | ✅ | - | - |
 
 All rows use `-Werror`. The Snow Leopard binaries were cross-built on macOS 27 (deployment target 10.6, so they take the `mach_absolute_time` path) and run on a real 10.6.8 install. XP needs the Cygwin packages `gcc-core`, `make` and `diffutils`. Property and stress tests are under [Build and test](#build-and-test).

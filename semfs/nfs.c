@@ -1042,7 +1042,7 @@ static int nfs_fsstat(Call *c)
     uint32_t status = take_fh(c, &obj, &garbage);
     if (garbage || !args_done(c->x))
         return GARBAGE_ARGS;
-    DiskStat disk;
+    DiskStat disk = {0, 0, 0, 0, 0}; // gcc 5 on i386 warns without
     if (!status && !disk_stat(c->nfs->path, &disk))
         status = NFS3ERR_IO;
     put32(c->o, status);

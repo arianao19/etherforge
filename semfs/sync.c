@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <string.h>
 #ifndef _WIN32
+#include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/stat.h>

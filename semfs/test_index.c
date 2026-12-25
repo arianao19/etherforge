@@ -1799,6 +1799,8 @@ static void test_disk_full(void)
     if (!wrote) {
         assert(wal.valid_end == end);
         expect_value("/r", "data");
+    } else {
+        assert(sf_index_truncate(&index_state, &wal, "/r", 0, NULL));
     }
 
     // Rename is one record: if it does not fit, neither name changes.

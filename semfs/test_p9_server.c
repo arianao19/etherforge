@@ -379,14 +379,20 @@ static void test_limits(const char *sock_path)
         send_version(false);
     }
     // The fifth connects (listen backlog) but is not served until one leaves.
+#ifdef __CYGWIN__ // connect() there returns only once accepted: one leaves first
+    close(slots[0]);
+    slots[0] = -1;
+#endif
     int fifth = client_fd = connect_server(sock_path);
     size_t pos = frame_begin(SF_P9_TVERSION, SF_P9_NOTAG);
     w32(&pos, 8192);
     wstr(&pos, "9P2000");
     send_all(request, frame_end(pos));
     struct pollfd wait = {fifth, POLLIN, 0};
-    assert(poll(&wait, 1, 300) == 0);
-    close(slots[0]);
+    if (slots[0] >= 0) {
+        assert(poll(&wait, 1, 300) == 0);
+        close(slots[0]);
+    }
     assert(poll(&wait, 1, 3000) == 1);
     assert(recv_exact(response, 19) == 19 && response[4] == SF_P9_RVERSION);
     for (unsigned i = 1; i < 4; i++)
@@ -510,6 +516,12 @@ static void listen_while_connecting(const char *path)
     }
     for (unsigned round = 0; round < 300; round++) {
         int fd = sf_p9_listen(path);
+#ifdef __CYGWIN__ // a removed name stays until the client reading it is done
+        if (fd < 0) {
+            nanosleep(&(struct timespec){0, 10000000}, NULL);
+            fd = sf_p9_listen(path);
+        }
+#endif
         assert(fd >= 0);
         nanosleep(&(struct timespec){0, (long)(round % 20) * 100000}, NULL);
         assert(close(fd) == 0);
